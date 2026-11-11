@@ -298,8 +298,25 @@
   ;; is that values that compare equal (via $lua_eq_raw) hash equally —
   ;; specifically Lua's int↔float equivalence at integer values. The usual
   ;; keys come first: a string (its cached hash) and a small integer, hashed
-  ;; as the low ^ high words of its i64 like every integer; the rest is
-  ;; $lua_hash_other.
+  ;; as the low ^ high words of its i64, mixed ($hash_mix), like every
+  ;; integer; the rest is $lua_hash_other.
+  ;;
+  ;; A number's words, scrambled so that every bit of them reaches the low
+  ;; bits the index is taken from (hash & mask). Unmixed, keys that differ
+  ;; only above the mask — x * 65536 + y, multiples of a power of two,
+  ;; halves and tenths (a small float's low mantissa bits are zero), i and
+  ;; i + capacity — share their slots, and a run of consecutive integers
+  ;; fills a run of slots that every other key landing there (a string, a
+  ;; table, -i next to i) has to walk to its end. The price is the perfect
+  ;; hash the identity gave a table of nothing but integers below its
+  ;; capacity: those now collide like any other keys (docs/perf-backlog.md).
+  ;; The two multipliers and three shifts are Wellons' "lowbias32".
+  (func $hash_mix (param $h i32) (result i32)
+    (local.set $h (i32.xor (local.get $h) (i32.shr_u (local.get $h) (i32.const 16))))
+    (local.set $h (i32.mul (local.get $h) (i32.const 2146121005)))    ;; 0x7feb352d
+    (local.set $h (i32.xor (local.get $h) (i32.shr_u (local.get $h) (i32.const 15))))
+    (local.set $h (i32.mul (local.get $h) (i32.const -2073254261)))   ;; 0x846ca68b
+    (i32.xor (local.get $h) (i32.shr_u (local.get $h) (i32.const 16))))
   (func $lua_hash (param $v anyref) (result i32)
     (local $i i32)
     (if (ref.test (ref $LuaString) (local.get $v))
@@ -307,7 +324,7 @@
     (if (ref.test (ref i31) (local.get $v))
       (then
         (local.set $i (i31.get_s (ref.cast (ref i31) (local.get $v))))
-        (return (i32.xor (local.get $i) (i32.shr_s (local.get $i) (i32.const 31))))))
+        (return_call $hash_mix (i32.xor (local.get $i) (i32.shr_s (local.get $i) (i32.const 31))))))
     (if (ref.test (ref $LuaTable) (local.get $v))
       (then (return (i32.mul (struct.get $LuaTable $id (ref.cast (ref $LuaTable) (local.get $v)))
                              (i32.const -1640531527)))))   ;; as in $lua_hash_other
@@ -317,7 +334,7 @@
     (local $f f64)
     (if (ref.is_null (local.get $v)) (then (return (i32.const 0))))
     (if (call $is_int (local.get $v))
-      (then (return (i32.xor
+      (then (return_call $hash_mix (i32.xor
         (i32.wrap_i64 (call $as_int (local.get $v)))
         (i32.wrap_i64 (i64.shr_u (call $as_int (local.get $v)) (i64.const 32)))))))
     (if (call $is_float (local.get $v))
@@ -328,11 +345,11 @@
           (then
             (if (i32.and (f64.ge (local.get $f) (f64.const -9.2233720368547758e+18))
                          (f64.lt (local.get $f) (f64.const  9.2233720368547758e+18)))
-              (then (return (i32.xor
+              (then (return_call $hash_mix (i32.xor
                 (i32.wrap_i64 (i64.trunc_f64_s (local.get $f)))
                 (i32.wrap_i64 (i64.shr_u (i64.trunc_f64_s (local.get $f)) (i64.const 32))))))))
           (else))
-        (return (i32.xor
+        (return_call $hash_mix (i32.xor
           (i32.wrap_i64 (i64.reinterpret_f64 (local.get $f)))
           (i32.wrap_i64 (i64.shr_u (i64.reinterpret_f64 (local.get $f)) (i64.const 32)))))))
     (if (ref.test (ref $LuaBool) (local.get $v))

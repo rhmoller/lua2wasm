@@ -50,3 +50,46 @@ end
 bench("1000 string keys in and out", cycle(function(i) return "k" .. i end))
 bench("1000 sparse ints in and out", cycle(function(i) return i * 1000003 end))
 bench("1000 table keys in and out", cycle(function() return {} end))
+
+-- Number keys by structure: 4096 keys in the hash part, read back N times.
+local function lookups(keyof)
+  return function()
+    local t = {}
+    for i = 1, 4096 do t[keyof(i)] = i end
+    local s = 0
+    for _ = 1, N // 4096 do
+      for i = 1, 4096 do s = s + t[keyof(i)] end
+    end
+    return s
+  end
+end
+bench("scattered ints i*7919", lookups(function(i) return i * 7919 + 100000 end))
+bench("consecutive ids 1e6+i", lookups(function(i) return 1000000 + i end))
+bench("packed x*65536+y", lookups(function(i) return (i // 64) * 65536 + i % 64 end))
+bench("multiples of 4096", lookups(function(i) return i * 4096 end))
+bench("multiples of 2^20", lookups(function(i) return i << 20 end))
+bench("halves i+0.5", lookups(function(i) return i + 0.5 end))
+bench("tenths i*0.1", lookups(function(i) return i * 0.1 end))
+
+-- Other keys in a table that holds a run of consecutive integers (in the
+-- hash part: the run doesn't start at 1).
+bench("200 strings beside 30000 ints", function()
+  local t = {}
+  for i = 1, 30000 do t[10000 + i] = i end
+  local names = {}
+  for i = 1, 200 do names[i] = "name" .. i; t[names[i]] = i end
+  local s = 0
+  for _ = 1, 100 do
+    for i = 1, 200 do s = s + t[names[i]] end
+  end
+  return s
+end)
+bench("t[i] and t[-i], 4000 each", function()
+  local t = {}
+  for i = 5000, 9000 do t[i] = i; t[-i] = -i end
+  local s = 0
+  for _ = 1, 5 do
+    for i = 5000, 9000 do s = s + t[i] - t[-i] end
+  end
+  return s
+end)

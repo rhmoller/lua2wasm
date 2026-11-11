@@ -46,7 +46,8 @@ and parallel GC threads; `wall` is the same run timed by the wall clock
   - `iter.lua`: ipairs / pairs / closure iterators against a numeric for;
   - `strings_sections.lua`: bench/strings.lua's sections, cold;
   - `strings_warm.lua`: the same sections, first run against warmed up;
-  - `hash.lua`: the hash part under insert/delete churn.
+  - `hash.lua`: the hash part under insert/delete churn, and number keys
+    by structure.
 - Compiler switches: `-O0` (boxed fallback), `--loop-chunk=0` (no loop
   outlining). `L2W_FLAGS` passes them through bench.sh, micro.sh, profile.sh,
   diff-test.sh and diff-fuzz.mjs.
@@ -158,6 +159,28 @@ shared shapes.
 see Done): cost fannkuch / particles 2% and up to 13% module size.
 
 ## Done
+
+**Number keys mixed before the index** (2026-11-11). `$lua_hash` gave an
+integer key its own value (low ^ high word) and a float the xor of its
+words, and the index takes the low bits (`hash & mask`). Keys that differ
+only above the mask shared a few slots — 4096 keys read 196k times, in ms
+(`hash.lua`; lua5.5 takes 2.6–5.4): `x * 65536 + y` 548, multiples of 4096
+153, of 2^20 2358, halves 62, tenths 1057 — and a run of consecutive
+integers filled a run of slots that any other key landing in it walked to
+the end: 200 string keys read 20k times beside 30,000 consecutive integers
+264 ms (alone 0.7), `t[i]` with `t[-i]` 123. Now every number's hash goes
+through `$hash_mix` (two multiplies, three xor-shifts): 3.7, 2.3, 4.6, 6.1
+and 6.4; 1.5 and 1.0. The price: the identity was a perfect hash for a table
+of nothing but integers below its capacity, and those now collide like any
+other keys, at up to half load. Scattered and consecutive integers 1.7 → 2.7
+and 2.4 (lua5.5 2.8, 2.6); `ops.lua`'s sparse integer keys (500k in one
+progression, the index 48% full) 14 → 29.5 (17.7); hashtab 0.071 → 0.078 s
+(median of 11, wall — its first section is random integers below 2^20), the
+other benchmarks within 2%. A probe that misses loads the key it didn't
+match; a few hash bits kept in the index entry's spare high bits would spare
+that load — not tried. Closures still hash to 0: they have no id.
+`tests/fixtures/hash_key_spread.lua` guards it, comparing times within one
+run.
 
 **Hash index rebuilds under churn** (2026-11-11). A table's private hash
 index is rebuilt when half full (`$tab_insert_owned`), which drops the
