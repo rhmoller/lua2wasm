@@ -160,6 +160,35 @@ see Done): cost fannkuch / particles 2% and up to 13% module size.
 
 ## Done
 
+**Hash bits in the index entries** (2026-11-12). An index entry was a key's
+position + 1, so a probe had to load the key to learn that the slot held
+another one. Now the entry carries the top six bits of the key's hash above
+the position (`$idx_entry`: 25 bits of position, a table holding at most 2^24
+keys, and the tag in bits 25–30), and `$tab_find_str`, `$tab_index_lookup_h`
+and their probe loops compare the tag first: a slot holding another key costs
+no load of that key, one time in 64 excepted. By the wall clock: hashtab
+0.079 → 0.073 s (median of 21), tilemap 2–4% faster; `ops.lua`'s sparse
+integer keys 30.0 → 27.3 ms (lua5.5 17.7; 14 before the keys were mixed,
+below); 500k keys of one table read back 11.0 → 9.8 ms, overwritten 10.2 →
+8.4, 500k absent ones 13.4 → 12.6, inserting them unchanged. Tables that fit
+in the cache hardly move (`hash.lua`: 1000 string keys in and out 3.1 → 2.7,
+the windows of new keys the same), and strings read 1.6% slower in two A/Bs
+of 15 and 21 runs: inside its noise, but never on the faster side. The gain
+is all in the inlined first probe — with the tag compared only in the probe
+loops nothing moved. What mixing cost the sparse keys is mostly still there,
+so the key load was not the main part of it. The likely rest is the branch on
+the first slot, which in a table larger than the cache waits on an index load
+that missed, and which a mixed index near half full sends both ways. Lowering
+the load fits that: rebuilding at one-third full (the index sized at
+4.5 × live) on top of the tags gave hashtab 0.069 s, the sparse keys 24.5 ms,
+tilemap −4.6%, entities −2.7%, for half as much index again (4.5–9 slots a
+key after a rebuild instead of 3–6) — measured, not landed.
+`tests/diff/cases/hash_index_tags.lua` guards the lookups (one-slot chains,
+shared tags, both ends of the tag, growth, rebuilds); the reach of the
+position field was checked once by hand, a table filled to its 2^24 keys
+reading every one back and overflowing at the same key as before (0.5 GB and
+4 s, so not in the suite).
+
 **Number keys mixed before the index** (2026-11-11). `$lua_hash` gave an
 integer key its own value (low ^ high word) and a float the xor of its
 words, and the index takes the low bits (`hash & mask`). Keys that differ
@@ -176,9 +205,11 @@ other keys, at up to half load. Scattered and consecutive integers 1.7 → 2.7
 and 2.4 (lua5.5 2.8, 2.6); `ops.lua`'s sparse integer keys (500k in one
 progression, the index 48% full) 14 → 29.5 (17.7); hashtab 0.071 → 0.078 s
 (median of 11, wall — its first section is random integers below 2^20), the
-other benchmarks within 2%. A probe that misses loads the key it didn't
-match; a few hash bits kept in the index entry's spare high bits would spare
-that load — not tried. Closures still hash to 0: they have no id.
+other benchmarks within 2%. Also, missed when this landed, `hash.lua`'s
+churn: the windows of new keys 3.4 → 7.2–7.9 (lua5.5 3.6–4.4, and 10–12 at
+w = 400 and 3000), 1000 sparse integers in and out 3.1 → 5.5 (3.3). Hash bits
+in the index entries (above) won back part of the lookup cost, none of the
+churn's. Closures still hash to 0: they have no id.
 `tests/fixtures/hash_key_spread.lua` guards it, comparing times within one
 run.
 

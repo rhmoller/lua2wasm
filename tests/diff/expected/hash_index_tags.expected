@@ -1,0 +1,10 @@
+family	193	distinct tags	61
+one slot, 120 keys	120	120	0
+a third deleted	80	80	0
+the rest inserted	153	153	0
+the deleted back	193	193	0
+tags 0 and 63	6477	6477	0
+growth	70000	33	338724	0
+records	820	980	0
+1	32	33	40	nil	nil
+window	300	0

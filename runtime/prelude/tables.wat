@@ -115,7 +115,8 @@
     ;; 2^24 = 16M slots keeps each (anyref) array at ~128MB on a 64-bit
     ;; host, well under V8's per-array allocation limit. Pcall can then
     ;; catch the error cleanly (heavy.lua relies on this for its
-    ;; "expected error" smoke).
+    ;; "expected error" smoke). An index entry's position field is sized to
+    ;; this limit ($idx_entry).
     (if (i32.gt_u (local.get $cap) (i32.const 16777216))
       (then (call $throw_lit (i32.const 341) (i32.const 14))))   ;; "table overflow"
     (local.set $nv (array.new $TArr (ref.null any) (local.get $cap)))
@@ -128,10 +129,24 @@
         (call $farr_grow (ref.as_non_null (struct.get $LuaTable $fvals (local.get $t)))
                          (local.get $cap) (local.get $len))))))
 
+  ;; An index entry for the key at position $pos whose hash is $full: the
+  ;; position + 1 in the low 25 bits (a table holds at most 2^24 keys:
+  ;; $vals_reserve) and the hash's top six bits above them, as a tag (bit 31
+  ;; stays clear: a live entry is positive). A probe compares the tag before
+  ;; it loads the key — (entry ^ (full >> 1)) & 0xFE000000 is zero for a live
+  ;; entry with the same tag — so a slot holding another key costs no load of
+  ;; that key, one time in 64 excepted. The slot comes from the hash's low
+  ;; bits (at most 26 of them: 2^24 keys, the index up to four times that),
+  ;; the tag from its high ones.
+  (func $idx_entry (param $full i32) (param $pos i32) (result i32)
+    (i32.or (i32.and (i32.shr_u (local.get $full) (i32.const 1)) (i32.const 2113929216))   ;; 0x7E000000
+            (i32.add (local.get $pos) (i32.const 1))))
+
   ;; A fresh index over keys[0..n): power-of-two sized >= 2*(n+1), minimum 8,
   ;; no tombstones. Returns it with its mask.
   (func $shape_index (param $keys (ref $TArr)) (param $n i32) (result (ref $IArr) i32)
     (local $cap i32) (local $mask i32) (local $idx (ref $IArr)) (local $i i32) (local $h i32)
+    (local $full i32)
     (local.set $cap (i32.const 8))
     (block $sized (loop $grow
       (br_if $sized (i32.ge_u (local.get $cap) (i32.shl (i32.add (local.get $n) (i32.const 1)) (i32.const 1))))
@@ -141,12 +156,12 @@
     (local.set $idx (array.new $IArr (i32.const 0) (local.get $cap)))
     (block $done (loop $lp
       (br_if $done (i32.ge_s (local.get $i) (local.get $n)))
-      (local.set $h (i32.and (local.get $mask)
-        (call $lua_hash (array.get $TArr (local.get $keys) (local.get $i)))))
+      (local.set $full (call $lua_hash (array.get $TArr (local.get $keys) (local.get $i))))
+      (local.set $h (i32.and (local.get $mask) (local.get $full)))
       (block $placed (loop $probe
         (if (i32.eqz (array.get $IArr (local.get $idx) (local.get $h)))
           (then
-            (array.set $IArr (local.get $idx) (local.get $h) (i32.add (local.get $i) (i32.const 1)))
+            (array.set $IArr (local.get $idx) (local.get $h) (call $idx_entry (local.get $full) (local.get $i)))
             (br $placed)))
         (local.set $h (i32.and (local.get $mask) (i32.add (local.get $h) (i32.const 1))))
         (br $probe)))
@@ -382,7 +397,7 @@
     (local $sh (ref $Shape))
     (local $idx (ref $IArr)) (local $keys (ref $TArr)) (local $vals (ref null $TArr))
     (local $i i32) (local $j i32) (local $n i32) (local $h i32) (local $mask i32)
-    (local $cap i32) (local $live i32) (local $kk anyref)
+    (local $cap i32) (local $live i32) (local $kk anyref) (local $full i32)
     ;; Only a private (owned) shape is rebuilt; compaction moves keys within
     ;; it and values within this table.
     (local.set $sh (struct.get $LuaTable $shape (local.get $t)))
@@ -428,12 +443,13 @@
                     (then (array.set $FArr (ref.as_non_null (struct.get $LuaTable $fvals (local.get $t))) (local.get $j)
                       (array.get $FArr (ref.as_non_null (struct.get $LuaTable $fvals (local.get $t))) (local.get $i)))))))
               (local.set $kk (array.get $TArr (local.get $keys) (local.get $j)))
-              (local.set $h (i32.and (local.get $mask) (call $lua_hash (local.get $kk))))
+              (local.set $full (call $lua_hash (local.get $kk)))
+              (local.set $h (i32.and (local.get $mask) (local.get $full)))
               (block $place (loop $probe
                 (if (i32.eqz (array.get $IArr (local.get $idx) (local.get $h)))
                   (then
                     (array.set $IArr (local.get $idx) (local.get $h)
-                      (i32.add (local.get $j) (i32.const 1)))
+                      (call $idx_entry (local.get $full) (local.get $j)))
                     (br $place)))
                 (local.set $h (i32.and (local.get $mask)
                   (i32.add (local.get $h) (i32.const 1))))
@@ -478,26 +494,31 @@
     (local.set $slot (array.get $IArr (struct.get $Shape $idx (local.get $sh))
       (i32.and (struct.get $Shape $mask (local.get $sh)) (local.get $full))))
     (if (i32.eqz (local.get $slot)) (then (return (i32.const -1))))
-    (if (i32.gt_s (local.get $slot) (i32.const 0))
-      (then (if (ref.eq (ref.cast (ref null eq) (array.get $TArr (struct.get $Shape $keys (local.get $sh))
-                                                          (i32.sub (local.get $slot) (i32.const 1))))
-                        (local.get $k))
-        (then (return (i32.sub (local.get $slot) (i32.const 1)))))))
+    (if (i32.eqz (i32.and (i32.xor (local.get $slot) (i32.shr_u (local.get $full) (i32.const 1))) (i32.const -33554432)))
+      (then
+        (local.set $slot (i32.sub (i32.and (local.get $slot) (i32.const 33554431)) (i32.const 1)))
+        (if (ref.eq (ref.cast (ref null eq) (array.get $TArr (struct.get $Shape $keys (local.get $sh))
+                                                      (local.get $slot)))
+                    (local.get $k))
+          (then (return (local.get $slot))))))
     (return_call $tab_find_str_probe (local.get $t) (local.get $k) (local.get $full)))
   (func $tab_find_str_probe (param $t (ref $LuaTable)) (param $k (ref $LuaString)) (param $full i32) (result i32)
     (local $idx (ref null $IArr)) (local $keys (ref $TArr)) (local $sh (ref $Shape))
     (local $mask i32) (local $h i32) (local $slot i32) (local $pos i32) (local $sk anyref)
+    (local $ft i32)
     (local.set $sh (struct.get $LuaTable $shape (local.get $t)))
     (local.set $idx (struct.get $Shape $idx (local.get $sh)))
     (local.set $keys (struct.get $Shape $keys (local.get $sh)))
     (local.set $mask (struct.get $Shape $mask (local.get $sh)))
     (local.set $h (i32.and (local.get $mask) (local.get $full)))
+    (local.set $ft (i32.shr_u (local.get $full) (i32.const 1)))
     (loop $probe
       (local.set $slot (array.get $IArr (ref.as_non_null (local.get $idx)) (local.get $h)))
       (if (i32.eqz (local.get $slot)) (then (return (i32.const -1))))
-      (if (i32.gt_s (local.get $slot) (i32.const 0))
+      ;; live, and its tag is this hash's ($idx_entry)
+      (if (i32.eqz (i32.and (i32.xor (local.get $slot) (local.get $ft)) (i32.const -33554432)))
         (then
-          (local.set $pos (i32.sub (local.get $slot) (i32.const 1)))
+          (local.set $pos (i32.sub (i32.and (local.get $slot) (i32.const 33554431)) (i32.const 1)))
           (local.set $sk (array.get $TArr (local.get $keys) (local.get $pos)))
           (if (ref.eq (ref.cast (ref null eq) (local.get $sk)) (local.get $k))
             (then (return (local.get $pos))))
@@ -518,17 +539,19 @@
     (local.set $slot (array.get $IArr (struct.get $Shape $idx (local.get $sh))
       (i32.and (struct.get $Shape $mask (local.get $sh)) (local.get $full))))
     (if (i32.eqz (local.get $slot)) (then (return (i32.const -1))))
-    (if (i32.gt_s (local.get $slot) (i32.const 0))
-      (then (if (ref.eq (ref.cast (ref null eq) (array.get $TArr (struct.get $Shape $keys (local.get $sh))
-                                                          (i32.sub (local.get $slot) (i32.const 1))))
-                        (ref.cast (ref null eq) (local.get $k)))
-        (then (return (i32.sub (local.get $slot) (i32.const 1)))))))
+    (if (i32.eqz (i32.and (i32.xor (local.get $slot) (i32.shr_u (local.get $full) (i32.const 1))) (i32.const -33554432)))
+      (then
+        (local.set $slot (i32.sub (i32.and (local.get $slot) (i32.const 33554431)) (i32.const 1)))
+        (if (ref.eq (ref.cast (ref null eq) (array.get $TArr (struct.get $Shape $keys (local.get $sh))
+                                                      (local.get $slot)))
+                    (ref.cast (ref null eq) (local.get $k)))
+          (then (return (local.get $slot))))))
     (return_call $tab_index_lookup_probe (local.get $t) (local.get $k) (local.get $full)))
   (func $tab_index_lookup_probe (param $t (ref $LuaTable)) (param $k anyref) (param $full i32) (result i32)
     (local $idx (ref $IArr)) (local $keys (ref $TArr))
     (local $mask i32) (local $h i32) (local $slot i32) (local $pos i32)
     (local $is_str i32) (local $by_value i32) (local $sk anyref)
-    (local $sh (ref $Shape))
+    (local $sh (ref $Shape)) (local $ft i32)
     (local.set $sh (struct.get $LuaTable $shape (local.get $t)))
     (local.set $idx (struct.get $Shape $idx (local.get $sh)))
     (local.set $keys (struct.get $Shape $keys (local.get $sh)))
@@ -539,13 +562,15 @@
     ;; small one to an i31), so only a wide integer or a float can equal a key
     ;; that isn't the same object; anything else matches by identity alone.
     (local.set $by_value (i32.or (ref.test (ref $LuaInt) (local.get $k)) (ref.test (ref $LuaFloat) (local.get $k))))
+    (local.set $ft (i32.shr_u (local.get $full) (i32.const 1)))
     (loop $probe
       (local.set $slot (array.get $IArr (local.get $idx) (local.get $h)))
-      ;; 0 = empty -> key absent; <0 = tombstone -> keep probing; >0 = live.
+      ;; 0 = empty -> key absent; <0 = tombstone -> keep probing; >0 = live:
+      ;; the key is only looked at when the entry's tag is this hash's.
       (if (i32.eqz (local.get $slot)) (then (return (i32.const -1))))
-      (if (i32.gt_s (local.get $slot) (i32.const 0))
+      (if (i32.eqz (i32.and (i32.xor (local.get $slot) (local.get $ft)) (i32.const -33554432)))
         (then
-          (local.set $pos (i32.sub (local.get $slot) (i32.const 1)))
+          (local.set $pos (i32.sub (i32.and (local.get $slot) (i32.const 33554431)) (i32.const 1)))
           (local.set $sk (array.get $TArr (local.get $keys) (local.get $pos)))
           ;; Identity first: a hoisted constant key used at both the store and
           ;; the load is the same object, so no hashing or byte compare at all.
@@ -990,9 +1015,9 @@
         (then
           (if (i32.ge_s (local.get $ftomb) (i32.const 0))
             (then  ;; reuse a tombstone — occupied count ($used) unchanged
-              (array.set $IArr (local.get $idx) (local.get $ftomb) (i32.add (local.get $n) (i32.const 1))))
+              (array.set $IArr (local.get $idx) (local.get $ftomb) (call $idx_entry (local.get $full) (local.get $n))))
             (else  ;; consume a fresh empty slot — one more occupied
-              (array.set $IArr (local.get $idx) (local.get $h) (i32.add (local.get $n) (i32.const 1)))
+              (array.set $IArr (local.get $idx) (local.get $h) (call $idx_entry (local.get $full) (local.get $n)))
               (struct.set $Shape $used (local.get $sh)
                 (i32.add (struct.get $Shape $used (local.get $sh)) (i32.const 1)))))
           (return)))

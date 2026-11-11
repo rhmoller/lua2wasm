@@ -153,3 +153,4 @@ pass	named_vararg	Lua 5.5 `...t`: t is a read-only {args..., n = count}; `...` r
 pass	strict_global	Lua 5.5 strict globals: a free name in the scope of a global declaration is a compile error
 pass	goto_into_scope	a goto may not jump into a local's scope: compile error at the label
 pass	global_init	`global x = v` raises when x is already defined; values first, then check+store right to left; function statements redefine builtins
+pass	hash_index_tags	hash-part lookups through tagged index entries: one-slot chains, shared tags, tag extremes, growth, rebuilds, shared shapes
