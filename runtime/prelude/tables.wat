@@ -353,9 +353,14 @@
   ;; keys[0..n-1] keeping only live entries (vals[i] != nil), compacts them
   ;; to the front of keys/vals (in place — positions only ever move left),
   ;; rebuilds the index over them, and resets $n to the live count. The
-  ;; index is sized from the *live* count (next pow2 ≥ 2*(live+1), min 8),
+  ;; index is sized from the *live* count (next pow2 ≥ 3*(live+1), min 8),
   ;; so it grows on a normal insert burst yet shrinks back when the rebuild
-  ;; reclaims dead entries — keeping insert/delete churn O(1) in space.
+  ;; reclaims dead entries — keeping insert/delete churn O(1) in space. And
+  ;; in time: $tab_insert_owned rebuilds at half occupancy, so the new index
+  ;; takes at least live/2 more inserts before the next rebuild. Sized at
+  ;; 2*(live+1) it could come out already at that threshold — a table
+  ;; holding 511 or 4095 live keys while others came and went rebuilt on
+  ;; nearly every insert — and a growing table rebuilt twice per doubling.
   (func $tab_index_rebuild (param $t (ref $LuaTable))
     (local $sh (ref $Shape))
     (local $idx (ref $IArr)) (local $keys (ref $TArr)) (local $vals (ref null $TArr))
@@ -377,11 +382,11 @@
             (then (local.set $live (i32.add (local.get $live) (i32.const 1)))))
           (local.set $i (i32.add (local.get $i) (i32.const 1)))
           (br $cnt)))))
-    ;; cap = smallest power of two ≥ 2*(live+1), at least 8.
+    ;; cap = smallest power of two ≥ 3*(live+1), at least 8.
     (local.set $cap (i32.const 8))
     (block $sized (loop $grow
       (br_if $sized (i32.ge_u (local.get $cap)
-        (i32.shl (i32.add (local.get $live) (i32.const 1)) (i32.const 1))))
+        (i32.mul (i32.add (local.get $live) (i32.const 1)) (i32.const 3))))
       (local.set $cap (i32.shl (local.get $cap) (i32.const 1)))
       (br $grow)))
     (local.set $mask (i32.sub (local.get $cap) (i32.const 1)))
@@ -932,8 +937,8 @@
   ;; Append a new key to a table's private shape and its value to $vals, then
   ;; probe-insert it into the index, reusing the first tombstone in the probe
   ;; chain if any (so churn doesn't grow $used). The index is kept under 50%
-  ;; occupancy (keys + tombstones = $used): a rebuild doubles it and drops
-  ;; lazily-deleted entries.
+  ;; occupancy (keys + tombstones = $used): a rebuild drops lazily-deleted
+  ;; entries and sizes it for the keys left ($tab_index_rebuild).
   (func $tab_insert_owned (param $t (ref $LuaTable)) (param $k anyref) (param $v anyref) (param $full i32)
     (local $sh (ref $Shape)) (local $n i32) (local $mask i32) (local $idx (ref $IArr))
     (local $keys (ref $TArr)) (local $nk (ref $TArr)) (local $h i32) (local $slot i32) (local $ftomb i32)

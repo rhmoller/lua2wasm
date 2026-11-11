@@ -143,3 +143,4 @@ for_gen_stepped	tests/fixtures/for_gen_stepped.lua
 array_append	tests/fixtures/array_append.lua
 outline_nested	tests/fixtures/outline_nested.lua
 hash_key_kinds	tests/fixtures/hash_key_kinds.lua
+hash_churn	tests/fixtures/hash_churn.lua

@@ -45,7 +45,8 @@ and parallel GC threads; `wall` is the same run timed by the wall clock
   - `ops.lua`: per-operation costs on optimized code (third run timed);
   - `iter.lua`: ipairs / pairs / closure iterators against a numeric for;
   - `strings_sections.lua`: bench/strings.lua's sections, cold;
-  - `strings_warm.lua`: the same sections, first run against warmed up.
+  - `strings_warm.lua`: the same sections, first run against warmed up;
+  - `hash.lua`: the hash part under insert/delete churn.
 - Compiler switches: `-O0` (boxed fallback), `--loop-chunk=0` (no loop
   outlining). `L2W_FLAGS` passes them through bench.sh, micro.sh, profile.sh,
   diff-test.sh and diff-fuzz.mjs.
@@ -157,6 +158,23 @@ shared shapes.
 see Done): cost fannkuch / particles 2% and up to 13% module size.
 
 ## Done
+
+**Hash index rebuilds under churn** (2026-11-11). A table's private hash
+index is rebuilt when half full (`$tab_insert_owned`), which drops the
+entries deleted since; `$tab_index_rebuild` sized the new one at the next
+power of two from 2 × (live + 1) up — which can be the very size that is half
+full again. A table holding 511 live keys (or 1023, 4095 ...) while others
+came and went rebuilt on nearly every insert, O(live) each time, and a table
+that only grew rebuilt twice per doubling. Now 3 × (live + 1): at least
+live / 2 inserts until the next rebuild, and the same sizes as before for a
+growing table. `hash.lua`, 200k inserts each deleting the key inserted w
+earlier (ms by the wall clock, lua5.5 in brackets): w = 511 225.7 → 3.4
+(3.7), 1023 447 → 3.5 (3.7), 4095 1894 → 3.4 (3.9); w = 400 and 3000, which
+never rebuilt early, 4.6 → 3.4 and 4.1 → 3.4. 1000 keys leaving and coming
+back, 500 present: strings 30.0 → 3.2 (6.0), sparse integers 24.8 → 3.1
+(3.4), tables 31.3 → 3.4 (4.8). hashtab 0.076 → 0.070 s (median of 21,
+wall), tilemap 0.184 → 0.175. `tests/fixtures/hash_churn.lua` guards it,
+comparing times within one run.
 
 **A cache of short strings** (item 3 of the 2026-10-09 list). Every
 string is two GC objects, and a program that keeps them pays the scavenger
