@@ -25,6 +25,13 @@ typedef struct {
     int idx; /* parent's local-slot or upvalue-slot */
 } UpvalueRef;
 
+/* A local slot's name and the line that declares it (diagnostics only). */
+typedef struct {
+    const char *name;
+    size_t len;
+    int line;
+} SlotDecl;
+
 /* ---------- variable references ----------
  * Resolved at parse time to one of these three kinds.
  */
@@ -328,6 +335,7 @@ struct LuaFunc {
      * child closure. The common case (captured[i] == 0) lets codegen store
      * the local as a plain wasm `anyref`, skipping the box. */
     unsigned char *captured;
+    SlotDecl *decls; /* [n_locals]: each slot's name and declaration line */
 };
 
 /* ---------- node pool ----------

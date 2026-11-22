@@ -1060,6 +1060,7 @@ int codegen_module(const ParseResult *pr, const char *src_name,
 
     CG c = {.w = out, .pr = pr, .ok = 1};
     wat_init(&c.ol_pending);
+    ex_begin(&c);
     /* Numeric/call specialization is on by default (opt >= 1); -O0 selects the
      * boxed fallback. Behaviour is identical either way — only code shape and
      * speed differ — so goldens are shared across levels. */
@@ -1153,6 +1154,7 @@ int codegen_module(const ParseResult *pr, const char *src_name,
 
     wat_append(out, ")\n");
 
+    ex_finish(&c);
     if (!c.ok) snprintf(err, errlen, "%s", c.err);
     strpool_free(&c.strs);
     strpool_free(&c.kstrs);

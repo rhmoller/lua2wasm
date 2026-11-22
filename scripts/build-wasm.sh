@@ -35,6 +35,7 @@ APP_SRC=(
     src/codegen/arrays.c
     src/codegen/stmt.c
     src/codegen/outline.c
+    src/codegen/explain.c
     src/codegen/module.c
     src/builtins.c
     src/xalloc.c

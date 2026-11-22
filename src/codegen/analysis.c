@@ -230,14 +230,25 @@ typedef struct {
     CG *c;
     unsigned char *out;
     int changed;
-    NumTy ty; /* the int / float analysis: NT_INT or NT_FLOAT */
+    NumTy ty;     /* the int / float analysis: NT_INT or NT_FLOAT */
+    SlotWhy *why; /* --explain: the first reason each slot was dropped (NULL: off) */
 } SlotPass;
 
-static void slot_kill(SlotPass *p, int slot) {
+/* Drop `slot` because of the store at `line` (`value`: the stored expression,
+ * for WHY_VALUE). */
+static void slot_kill_why(SlotPass *p, int slot, WhyKind kind, int line, const Expr *value) {
     if (slot >= 0 && slot < p->c->cur_n_locals && p->out[slot]) {
         p->out[slot] = 0;
         p->changed = 1;
+        if (p->why) p->why[slot] = (SlotWhy){.kind = kind, .line = line, .value = value};
     }
+}
+
+/* Why `local a, b = ...` doesn't store a single expression into name j. */
+static WhyKind local_store_why(const Stmt *s, int j) {
+    int nv = s->as.local.n_values;
+    if (j < nv) return WHY_MULTI;
+    return nv > 0 && is_multival_tail(s->as.local.values[nv - 1]) ? WHY_MULTI : WHY_NO_VALUE;
 }
 
 /* Lua 5.4+: integer init and step make a numeric for an integer loop,
@@ -267,7 +278,9 @@ static void typed_kill_stmt(const Stmt *s, void *ctx) {
         for (int j = 0; j < nn; j++) {
             int is_close = s->as.local.attribs && s->as.local.attribs[j] == 2;
             if (!is_close && nv == nn && expr_has_ty(c, s->as.local.values[j], p->ty)) continue;
-            slot_kill(p, s->as.local.local_idxs[j]);
+            WhyKind why = is_close ? WHY_CLOSE : nv == nn ? WHY_VALUE
+                                                          : local_store_why(s, j);
+            slot_kill_why(p, s->as.local.local_idxs[j], why, s->line, why == WHY_VALUE ? s->as.local.values[j] : NULL);
         }
         break;
     }
@@ -277,17 +290,20 @@ static void typed_kill_stmt(const Stmt *s, void *ctx) {
             const AssignTarget *t = &s->as.assign.targets[j];
             if (t->kind != TGT_VAR || t->as.var.kind != VAR_LOCAL) continue;
             if (nt == 1 && nv == 1 && expr_has_ty(c, s->as.assign.values[0], p->ty)) continue;
-            slot_kill(p, t->as.var.idx);
+            int single = nt == 1 && nv == 1;
+            slot_kill_why(p, t->as.var.idx, single ? WHY_VALUE : WHY_MULTI, s->line,
+                          single ? s->as.assign.values[0] : NULL);
         }
         break;
     }
     case STMT_FOR_NUM:
-        if (p->ty != NT_INT || !int_for_loop(c, s)) slot_kill(p, s->as.for_num.local_idx);
+        if (p->ty != NT_INT || !int_for_loop(c, s)) slot_kill_why(p, s->as.for_num.local_idx, WHY_FOR_NUM, s->line, NULL);
         break;
     case STMT_FOR_GEN:
-        for (int j = 0; j < s->as.for_gen.n_names; j++) slot_kill(p, s->as.for_gen.local_idxs[j]);
+        for (int j = 0; j < s->as.for_gen.n_names; j++)
+            slot_kill_why(p, s->as.for_gen.local_idxs[j], WHY_FOR_GEN, s->line, NULL);
         break;
-    case STMT_LOCAL_FUNC: slot_kill(p, s->as.local_func.local_idx); break;
+    case STMT_LOCAL_FUNC: slot_kill_why(p, s->as.local_func.local_idx, WHY_LOCAL_FUNC, s->line, NULL); break;
     default: break;
     }
 }
@@ -316,7 +332,7 @@ void compute_int_slots(CG *c, const Block *body, int n_locals, int n_params,
     int saved_n = c->cur_n_locals;
     c->cur_is_int = out;
     c->cur_n_locals = n_locals;
-    SlotPass p = {.c = c, .out = out, .changed = 1, .ty = NT_INT};
+    SlotPass p = {.c = c, .out = out, .changed = 1, .ty = NT_INT, .why = c->why_target};
     while (p.changed) {
         p.changed = 0;
         walk_stmts(body, typed_kill_stmt, &p);
@@ -342,7 +358,7 @@ void compute_float_slots(CG *c, const Block *body, int n_locals, int n_params,
     int saved_n = c->cur_n_locals;
     c->cur_is_float = out;
     c->cur_n_locals = n_locals;
-    SlotPass p = {.c = c, .out = out, .changed = 1, .ty = NT_FLOAT};
+    SlotPass p = {.c = c, .out = out, .changed = 1, .ty = NT_FLOAT, .why = c->why_target};
     while (p.changed) {
         p.changed = 0;
         walk_stmts(body, typed_kill_stmt, &p);
@@ -688,16 +704,19 @@ static void maybe_kill_stmt(const Stmt *s, void *ctx) {
         for (int j = 0; j < nn; j++) {
             int slot = s->as.local.local_idxs[j];
             if (s->as.local.attribs && s->as.local.attribs[j] == 2) {
-                slot_kill(p, slot);
+                slot_kill_why(p, slot, WHY_CLOSE, s->line, NULL);
                 continue;
             }
             /* A leading value, or a trailing call whose FIRST value lands on
              * exactly the last name (`local m = sqrt(x)`): a single store. */
             int single = j < n_lead || (last_call && j == nv - 1 && nn == nv);
-            if (single && key_store_ok(c, slot, s->as.local.values[j]) &&
-                expr_numeric_plausible(s->as.local.values[j]))
+            if (!single) {
+                slot_kill_why(p, slot, local_store_why(s, j), s->line, NULL);
                 continue;
-            slot_kill(p, slot);
+            }
+            const Expr *v = s->as.local.values[j];
+            if (!key_store_ok(c, slot, v)) slot_kill_why(p, slot, WHY_KEY_CALL, s->line, v);
+            else if (!expr_numeric_plausible(v)) slot_kill_why(p, slot, WHY_VALUE, s->line, v);
         }
         break;
     }
@@ -706,18 +725,22 @@ static void maybe_kill_stmt(const Stmt *s, void *ctx) {
         for (int j = 0; j < nt; j++) {
             AssignTarget *t = &s->as.assign.targets[j];
             if (t->kind != TGT_VAR || t->as.var.kind != VAR_LOCAL) continue;
-            if (nt == 1 && nv == 1 && key_store_ok(c, t->as.var.idx, s->as.assign.values[0]) &&
-                expr_numeric_plausible(s->as.assign.values[0]))
+            if (nt != 1 || nv != 1) {
+                slot_kill_why(p, t->as.var.idx, WHY_MULTI, s->line, NULL);
                 continue;
-            slot_kill(p, t->as.var.idx);
+            }
+            const Expr *v = s->as.assign.values[0];
+            if (!key_store_ok(c, t->as.var.idx, v)) slot_kill_why(p, t->as.var.idx, WHY_KEY_CALL, s->line, v);
+            else if (!expr_numeric_plausible(v)) slot_kill_why(p, t->as.var.idx, WHY_VALUE, s->line, v);
         }
         break;
     }
-    case STMT_FOR_NUM: slot_kill(p, s->as.for_num.local_idx); break;
+    case STMT_FOR_NUM: slot_kill_why(p, s->as.for_num.local_idx, WHY_FOR_NUM, s->line, NULL); break;
     case STMT_FOR_GEN:
-        for (int j = 0; j < s->as.for_gen.n_names; j++) slot_kill(p, s->as.for_gen.local_idxs[j]);
+        for (int j = 0; j < s->as.for_gen.n_names; j++)
+            slot_kill_why(p, s->as.for_gen.local_idxs[j], WHY_FOR_GEN, s->line, NULL);
         break;
-    case STMT_LOCAL_FUNC: slot_kill(p, s->as.local_func.local_idx); break;
+    case STMT_LOCAL_FUNC: slot_kill_why(p, s->as.local_func.local_idx, WHY_LOCAL_FUNC, s->line, NULL); break;
     default: break;
     }
 }
@@ -744,7 +767,7 @@ void compute_maybe_slots(CG *c, const Block *body, int n_locals, int n_params,
     int saved_n = c->cur_n_locals;
     c->cur_n_locals = n_locals;
     c->maybe_key_only = u.key;
-    SlotPass p = {.c = c, .out = out, .changed = 1};
+    SlotPass p = {.c = c, .out = out, .changed = 1, .why = c->why_target};
     while (p.changed) {
         p.changed = 0;
         walk_stmts(body, maybe_kill_stmt, &p);

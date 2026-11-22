@@ -382,6 +382,33 @@ exports the host-call ABI for embedders (see [Embedding for
 scripting](#embedding-for-scripting-the-host-call-abi)); it keeps the whole
 stdlib live, so it's the opposite of tree-shaking.
 
+**Why is this slow?** `--explain` prints, on stderr, the operations, calls
+and global reads that took a slow path, grouped by the line whose change would
+fix them and ranked by how many run in loops, with a fix for each. Without
+`-o` it compiles only for the report; `--explain=json` gives one JSON object
+per entry and a summary line.
+
+```txt
+$ ./build/lua2wasm --explain sum.lua
+lua2wasm --explain: sum.lua
+sum.lua:1: 1. mixed-number: `s` holds both integers (line 1) and floats (line 3)
+    1 checked operation, it runs in loops
+    at line 3
+    fix: store a float at line 1 (`0.0`, not `0`), or keep the two kinds in separate variables
+
+operations: 50.0% typed (1 typed, 1 checked, 0 generic)
+calls: 0.0% direct (0 direct, 1 indirect)
+global lookups: 1, 0 in loops
+```
+
+An operand is followed back through locals to where its type was lost (a
+table read, a call the compiler can't see into, a parameter of a function
+only called through its closure, an integer store into a float accumulator,
+a local that starts as nil, ...). *Typed* operations run as inline `i64`/`f64`
+instructions; *checked* ones test a tag first (maybe-typed values);
+*generic* ones call the runtime helper. The report never changes the module
+(`test_explain`).
+
 Run under Node:
 
 ```sh

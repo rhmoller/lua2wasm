@@ -31,6 +31,21 @@
  * knob: the CLI's --loop-chunk=N sets it. */
 extern int codegen_loop_chunk;
 
+/* --explain: when `mode` is set, codegen_module appends to `out` a report of
+ * the operations, calls and global reads that took a slow path, grouped by
+ * the line that caused them and ranked by how many run in loops, plus totals
+ * (src/codegen/explain.c). `path` names the source in the report. The module
+ * it emits is the same either way. */
+enum { EXPLAIN_OFF = 0,
+       EXPLAIN_TEXT,
+       EXPLAIN_JSON };
+typedef struct {
+    int mode;
+    const char *path;
+    WatBuilder *out;
+} ExplainOpts;
+extern ExplainOpts codegen_explain;
+
 int codegen_module(const ParseResult *pr, const char *src_name,
                    int tree_shake, int opt, int embed_api, WatBuilder *out,
                    char *errbuf, size_t errbuf_len);

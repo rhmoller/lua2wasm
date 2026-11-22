@@ -23,6 +23,7 @@ set(COMPILER_SOURCES
     src/codegen/arrays.c
     src/codegen/stmt.c
     src/codegen/outline.c
+    src/codegen/explain.c
     src/codegen/module.c
     src/builtins.c
     src/xalloc.c
@@ -173,6 +174,14 @@ add_test(
             ${CMAKE_BINARY_DIR}
 )
 # Compile-time checks reference Lua makes (strict globals, goto into a scope).
+# --explain: report goldens, and the report leaves the module unchanged.
+add_test(
+    NAME test_explain
+    COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_explain.sh
+            $<TARGET_FILE:lua2wasm>
+            ${CMAKE_SOURCE_DIR}
+            ${CMAKE_BINARY_DIR}
+)
 add_test(
     NAME test_compile_checks
     COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_compile_checks.sh

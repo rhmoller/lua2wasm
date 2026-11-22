@@ -24,6 +24,7 @@ typedef struct {
     int main_n_locals;
     /* Escape-analysis bitmap for top-level locals; see LuaFunc.captured. */
     unsigned char *main_captured;
+    SlotDecl *main_decls; /* [main_n_locals]; see LuaFunc.decls */
     FuncTable funcs;
     GlobalTable globals;
     char error[256];

@@ -253,6 +253,7 @@ static void emit_maybe_math_call(CG *c, const Expr *e, MathBuiltin mk, const MCe
         cg_error(c, "internal: math builtin global not found");
         return;
     }
+    ex_call(c, e, CALL_DIRECT); /* inline behind an identity guard */
     int k = c->mt_depth;
     MCell cv = mcell_tmp(k); /* the callee, never the destination (d may be the arg) */
     mt_alloc(c, 1);
@@ -353,6 +354,7 @@ void emit_maybe_lower(CG *c, const Expr *e, const MCell *d, int depth) {
         break;
     case EXPR_BINOP:
         if (maybe_arith_op(e->as.binop.op)) {
+            ex_op(c, e, OPC_TESTED);
             MCell a, b;
             int k = emit_maybe_operands(c, e->as.binop.lhs, e->as.binop.rhs, &a, &b, depth);
             emit_maybe_arith(c, e->as.binop.op, &a, &b, d, depth);
@@ -377,6 +379,8 @@ void emit_maybe_lower(CG *c, const Expr *e, const MCell *d, int depth) {
         int kint = !kstr && expr_is_int(c, key);
         int kmaybe = !kstr && !kint && key->kind == EXPR_VAR && key->as.var.kind == VAR_LOCAL &&
                      slot_is_maybe(c, key->as.var.idx);
+        ex_index(c, e, kint || kmaybe ? IDX_ARRAY : kstr ? IDX_CONST
+                                                         : IDX_KEY);
         if (kint || kmaybe) { /* the array part probed inline (arrays.c) */
             MCell kc = kmaybe ? mcell_slot(key->as.var.idx) : (MCell){0};
             emit_expr(c, e->as.index.table, depth);
@@ -407,6 +411,7 @@ void emit_maybe_lower(CG *c, const Expr *e, const MCell *d, int depth) {
             return;
         }
         if (e->as.unop.op == UN_NEG) {
+            ex_op(c, e, OPC_TESTED);
             int k = c->mt_depth;
             MCell a;
             if (!operand_immediate(c, e->as.unop.operand, NULL, &a)) {
@@ -470,6 +475,7 @@ static void emit_mixed_cell_cmp(CG *c, const CmpOp *op, const Expr *e, const MCe
  * mixed compare, and everything else through the generic helper +
  * $lua_truthy. */
 void emit_maybe_cmp_block(CG *c, const Expr *e, int depth) {
+    ex_op(c, e, OPC_TESTED);
     const CmpOp *op = cmp_op(e->as.binop.op);
     MCell a, b;
     emit_line(c, depth, "(block (result i32)\n");

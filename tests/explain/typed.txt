@@ -1,0 +1,6 @@
+lua2wasm --explain: tests/explain/typed.lua
+nothing to report
+
+operations: 100.0% typed (8 typed, 0 checked, 0 generic)
+calls: 75.0% direct (3 direct, 1 indirect)
+global lookups: 1, 0 in loops

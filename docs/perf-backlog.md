@@ -48,6 +48,10 @@ and parallel GC threads; `wall` is the same run timed by the wall clock
   - `strings_warm.lua`: the same sections, first run against warmed up;
   - `hash.lua`: the hash part under insert/delete churn, and number keys
     by structure.
+- `lua2wasm --explain FILE.lua` — which operations, calls and global reads
+  of a program took a slow path, why, and how much of it runs in loops
+  (`--explain=json` for scripts): where specialization gave up, before any
+  profiling.
 - Compiler switches: `-O0` (boxed fallback), `--loop-chunk=0` (no loop
   outlining). `L2W_FLAGS` passes them through bench.sh, micro.sh, profile.sh,
   diff-test.sh and diff-fuzz.mjs.

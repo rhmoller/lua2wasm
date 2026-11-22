@@ -1657,22 +1657,36 @@ void body_begin(CG *c, Body *b, const NumTy *param_seed) {
     c->cur_func_slot = b->func_slot;
     c->cur_upval_func = b->upval_func;
     c->cur_is_int = c->cur_is_float = c->cur_is_maybe = NULL;
+    c->cur_why_int = c->cur_why_float = c->cur_why_maybe = NULL;
     b->isint = b->isfloat = b->ismaybe = NULL;
+    b->why_int = b->why_float = b->why_maybe = NULL;
     b->ibox = ibox_row(c, b->func_idx);
     if (c->opt_int) {
         /* The analyses recognize direct calls (expr_is_int on EXPR_CALL needs
          * the binding maps, set just above), so a slot assigned the result of
          * an int-returning call is itself typed int. */
         size_t n = (size_t)b->n_locals;
+        if (c->ex) {
+            b->why_int = xcalloc(n + 1, sizeof(SlotWhy));
+            b->why_float = xcalloc(n + 1, sizeof(SlotWhy));
+            b->why_maybe = xcalloc(n + 1, sizeof(SlotWhy));
+        }
         b->isint = xcalloc(n, 1);
+        c->why_target = b->why_int;
         compute_int_slots(c, b->body, b->n_locals, b->n_params, b->captured, b->isint, param_seed);
         c->cur_is_int = b->isint;
         b->isfloat = xcalloc(n, 1);
+        c->why_target = b->why_float;
         compute_float_slots(c, b->body, b->n_locals, b->n_params, b->captured, b->isfloat, param_seed);
         c->cur_is_float = b->isfloat;
         b->ismaybe = xcalloc(n, 1);
+        c->why_target = b->why_maybe;
         compute_maybe_slots(c, b->body, b->n_locals, b->n_params, b->captured, b->ismaybe);
+        c->why_target = NULL;
         c->cur_is_maybe = b->ismaybe;
+        c->cur_why_int = b->why_int;
+        c->cur_why_float = b->why_float;
+        c->cur_why_maybe = b->why_maybe;
     }
     c->mt_depth = 0;
     /* Lowering also fires on opaque operands with no maybe slot in sight, so
@@ -1768,7 +1782,11 @@ void body_end(CG *c, Body *b) {
     free(b->isint);
     free(b->isfloat);
     free(b->ismaybe);
+    free(b->why_int);
+    free(b->why_float);
+    free(b->why_maybe);
     c->cur_is_int = c->cur_is_float = c->cur_is_maybe = NULL;
+    c->cur_why_int = c->cur_why_float = c->cur_why_maybe = NULL;
     c->cur_captured = NULL;
     c->cur_n_locals = c->cur_n_params = 0;
     c->cur_func_idx = -1;

@@ -315,6 +315,7 @@ static CmpKind cmp_numeric_kind(CG *c, const Expr *e) {
  * i32. An int-vs-float one is an f64 compare when the integer is a literal
  * that converts exactly, else the exact mixed helper. */
 static void emit_cmp_i32(CG *c, const Expr *e, int depth, CmpKind kind) {
+    ex_op(c, e, OPC_NATIVE);
     const CmpOp *op = cmp_op(e->as.binop.op);
     const Expr *l = e->as.binop.lhs, *r = e->as.binop.rhs;
     if (kind == CMP_INT_FLOAT || kind == CMP_FLOAT_INT) {
@@ -444,6 +445,8 @@ static void emit_binop(CG *c, const Expr *e, int depth) {
         cg_error(c, "internal: unhandled binary operator");
         return;
     }
+    /* --explain counts the numeric operators; `==` / `~=` on anything is not one. */
+    if (op != BIN_EQ && op != BIN_NEQ) ex_op(c, e, OPC_GENERIC);
     emit_expr(c, e->as.binop.lhs, depth);
     emit_expr(c, e->as.binop.rhs, depth);
     emit_linef(c, depth, "(call %s)\n", helper);
@@ -454,6 +457,7 @@ static void emit_unop(CG *c, const Expr *e, int depth) {
         emit_maybe_boxed(c, e, depth);
         return;
     }
+    if (e->as.unop.op == UN_NEG || e->as.unop.op == UN_BNOT) ex_op(c, e, OPC_GENERIC);
     emit_expr(c, e->as.unop.operand, depth);
     emit_indent(c, depth);
     switch (e->as.unop.op) {
@@ -567,6 +571,7 @@ static void emit_typed_args(CG *c, const Expr *e, const FuncSig *sg, int depth) 
  * args). The result lands as the entry's declared type: raw i64/f64 when K has a
  * numeric ret_ty, otherwise a single anyref. Callers ensure args are typed-ok. */
 void emit_typed_direct_call1(CG *c, const Expr *e, const LuaFunc *K, int depth) {
+    ex_call(c, e, CALL_DIRECT);
     const FuncSig *sg = target_sig(c, K);
     emit_linef(c, depth, "(call $user_%d_da1\n", K->func_idx);
     emit_line(c, depth + 1, "(ref.cast (ref $LuaClosure)\n");
@@ -720,6 +725,7 @@ void emit_call_array(CG *c, const Expr *e, int depth) {
          * (Frame push/pop is skipped — a known function needs no __call walk;
          * error positions inside it fall back to the caller's frame, matching
          * the project's "error position not tracked" stance.) */
+        ex_call(c, e, CALL_DIRECT);
         emit_linef(c, depth, "(call $user_%d_da\n", dt->func_idx);
         emit_line(c, depth + 1, "(ref.cast (ref $LuaClosure)\n");
         emit_expr(c, e->as.call.callee, depth + 2);
@@ -728,6 +734,7 @@ void emit_call_array(CG *c, const Expr *e, int depth) {
         emit_line(c, depth, ")\n");
         return;
     }
+    ex_call(c, e, CALL_INDIRECT);
     if (e->kind == EXPR_METHOD_CALL) emit_park_receiver(c, e, depth);
     emit_line(c, depth, "(call $lua_call_any\n");
     emit_callee(c, e, depth + 1);
@@ -744,6 +751,7 @@ void emit_fast_call(CG *c, const Expr *e, int depth) {
     Expr *const *args;
     size_t na;
     call_arg_list(e, &args, &na);
+    ex_call(c, e, CALL_INDIRECT);
     if (e->kind == EXPR_METHOD_CALL) emit_park_receiver(c, e, depth);
     emit_line(c, depth, "(call $lua_call1\n");
     emit_callee(c, e, depth + 1);
@@ -809,6 +817,7 @@ static void emit_tail_dispatch(CG *c, int line, const char *entry_call, const ch
 
 /* A tail call through the callee's $code: the arguments as an array. */
 void emit_tail_call(CG *c, const Expr *e, int depth) {
+    ex_call(c, e, CALL_INDIRECT);
     emit_tail_callee(c, e, depth);
     emit_line(c, depth, "(local.set $tmp_args\n");
     emit_call_args_array(c, e, depth + 1);
@@ -832,6 +841,7 @@ void emit_fast_tail_call(CG *c, const Expr *e, int depth) {
     Expr *const *args;
     size_t na;
     call_arg_list(e, &args, &na);
+    ex_call(c, e, CALL_INDIRECT);
     emit_tail_callee(c, e, depth);
     if (e->kind == EXPR_METHOD_CALL) emit_line(c, depth, "(local.set $ta0 (local.get $tmp_any))\n"), k = 1;
     for (size_t i = 0; i < na; i++, k++) {
@@ -888,6 +898,7 @@ static void emit_index_expr(CG *c, const Expr *e, int depth) {
         /* `t.name` / `t["lit"]`: the hoisted key global goes straight to the
          * hash part (strings never live in the array part), through the
          * site's inline cache when the specializer is on. */
+        ex_index(c, e, IDX_CONST);
         char icb[48];
         const char *ic = ic_new(c, icb, sizeof icb);
         emit_line(c, depth, ic ? "(call $lua_index_ic\n" : "(call $lua_index_sk\n");
@@ -901,6 +912,7 @@ static void emit_index_expr(CG *c, const Expr *e, int depth) {
         slot_is_maybe(c, e->as.index.key->as.var.idx)) {
         /* Maybe-typed key: the cell goes over unboxed; an int probes the
          * array part inline, anything else boxes on the slow path. */
+        ex_index(c, e, IDX_ARRAY);
         MCell k = mcell_slot(e->as.index.key->as.var.idx);
         int n = emit_ix_get_open(c, depth);
         emit_expr(c, e->as.index.table, depth + 1);
@@ -908,12 +920,14 @@ static void emit_index_expr(CG *c, const Expr *e, int depth) {
         return;
     }
     if (c->opt_int && expr_is_int(c, e->as.index.key)) {
+        ex_index(c, e, IDX_ARRAY);
         int n = emit_ix_get_open(c, depth);
         emit_expr(c, e->as.index.table, depth + 1);
         emit_int_expr(c, e->as.index.key, depth + 1);
         emit_ix_get_close(c, n, NULL, e->line, depth);
         return;
     }
+    ex_index(c, e, IDX_KEY);
     emit_line(c, depth, "(call $lua_index\n");
     emit_expr(c, e->as.index.table, depth + 1);
     emit_expr(c, e->as.index.key, depth + 1);
@@ -1071,6 +1085,7 @@ void emit_int_expr(CG *c, const Expr *e, int depth) {
         }
         return;
     case EXPR_UNOP:
+        ex_op(c, e, OPC_NATIVE);
         if (e->as.unop.op == UN_NEG) {
             emit_line(c, depth, "(i64.sub (i64.const 0)\n");
             emit_int_expr(c, e->as.unop.operand, depth + 1);
@@ -1082,6 +1097,7 @@ void emit_int_expr(CG *c, const Expr *e, int depth) {
         }
         return;
     case EXPR_BINOP: {
+        ex_op(c, e, OPC_NATIVE);
         const char *op = NULL, *fn = NULL;
         switch (e->as.binop.op) {
         case BIN_ADD: op = "i64.add"; break;
@@ -1135,11 +1151,13 @@ void emit_float_expr(CG *c, const Expr *e, int depth) {
         emit_linef(c, depth, "(local.get $L%d)\n", e->as.var.idx);
         return;
     case EXPR_UNOP: /* UN_NEG */
+        ex_op(c, e, OPC_NATIVE);
         emit_line(c, depth, "(f64.neg\n");
         emit_num_as_f64(c, e->as.unop.operand, depth + 1);
         emit_line(c, depth, ")\n");
         return;
     case EXPR_BINOP: {
+        ex_op(c, e, OPC_NATIVE);
         const char *op = "f64.add";
         switch (e->as.binop.op) {
         case BIN_ADD: op = "f64.add"; break;
@@ -1193,7 +1211,10 @@ void emit_expr(CG *c, const Expr *e, int depth) {
     case EXPR_INT: emit_int_literal(c, e->as.i_val, depth); break;
     case EXPR_FLOAT: emit_float_literal(c, e->as.f_val, depth); break;
     case EXPR_STRING: emit_string_literal(c, e->as.s.bytes, e->as.s.len, depth); break;
-    case EXPR_VAR: emit_var_read(c, e->as.var.kind, e->as.var.idx, depth); break;
+    case EXPR_VAR:
+        if (e->as.var.kind == VAR_GLOBAL || e->as.var.kind == VAR_BUILTIN) ex_global(c, e);
+        emit_var_read(c, e->as.var.kind, e->as.var.idx, depth);
+        break;
     case EXPR_CALL: emit_call(c, e, depth); break;
     case EXPR_BINOP: emit_binop(c, e, depth); break;
     case EXPR_UNOP: emit_unop(c, e, depth); break;

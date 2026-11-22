@@ -84,7 +84,10 @@ static void usage(const char *prog) {
             "  --force-tree-shake  prune un-named builtins even when the program uses\n"
             "                      _G/load (unsafe: dynamic _G lookups may return nil)\n"
             "  --embed-api         export the host-call ABI (lua_call/lua_get_global/...)\n"
-            "                      for embedders; keeps the whole stdlib live (no tree-shake)\n",
+            "                      for embedders; keeps the whole stdlib live (no tree-shake)\n"
+            "  --explain[=json]    report, on stderr, the operations and calls that take a slow\n"
+            "                      path, ranked by the change that speeds up the most in loops;\n"
+            "                      without -o, only the report is produced\n",
             prog);
 }
 
@@ -112,6 +115,7 @@ int main(int argc, char **argv) {
     int no_dce = 0;
     int embed_api = 0;
     int opt = 1; /* numeric/call specialization on by default; -O0 disables */
+    int explain = EXPLAIN_OFF;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             out = argv[++i];
@@ -119,6 +123,10 @@ int main(int argc, char **argv) {
             tree_shake = 1;
         } else if (strcmp(argv[i], "--embed-api") == 0) {
             embed_api = 1;
+        } else if (strcmp(argv[i], "--explain") == 0 || strcmp(argv[i], "--explain=text") == 0) {
+            explain = EXPLAIN_TEXT;
+        } else if (strcmp(argv[i], "--explain=json") == 0) {
+            explain = EXPLAIN_JSON;
         } else if (strcmp(argv[i], "--no-dce") == 0) {
             no_dce = 1;
         } else if (strncmp(argv[i], "--loop-chunk=", 13) == 0) {
@@ -142,7 +150,7 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (!in || !out) {
+    if (!in || (!out && !explain)) {
         usage(argv[0]);
         return 2;
     }
@@ -230,10 +238,23 @@ int main(int argc, char **argv) {
 
     WatBuilder w;
     wat_init(&w);
+    WatBuilder report;
+    wat_init(&report);
+    codegen_explain = (ExplainOpts){.mode = explain, .path = in, .out = &report};
     char err[256] = {0};
     if (!codegen_module(&pr, src_name, tree_shake, opt, embed_api, &w, err, sizeof(err))) {
         fprintf(stderr, "%s\n", err);
         return 1;
+    }
+    if (explain) fputs(wat_cstr(&report), stderr);
+    wat_free(&report);
+    if (!out) {
+        wat_free(&w);
+        parse_result_free(&pr);
+        node_pool_free(&pool);
+        tokenlist_free(&toks);
+        free(src);
+        return 0;
     }
 
     /* Emit a binary module when the output ends in .wasm, otherwise WAT text. */

@@ -111,6 +111,37 @@ typedef struct {
     int has_site; /* a direct-call site somewhere targets this function */
 } FuncSig;
 
+/* --explain: why a slot analysis dropped a local (the first store that
+ * contradicted it). */
+typedef enum {
+    WHY_NONE = 0,
+    WHY_VALUE,      /* a single store of `value`, which isn't of the type */
+    WHY_NO_VALUE,   /* `local x` with no value: it starts as nil */
+    WHY_MULTI,      /* a store of several values, or of a call's results */
+    WHY_CLOSE,      /* a <close> variable */
+    WHY_FOR_GEN,    /* a variable of a generic for */
+    WHY_FOR_NUM,    /* the control variable of a numeric for (not an integer loop) */
+    WHY_LOCAL_FUNC, /* `local function` */
+    WHY_KEY_CALL,   /* (maybe) a table-key-only local stored from a call */
+} WhyKind;
+typedef struct {
+    WhyKind kind;
+    int line;
+    const Expr *value; /* WHY_VALUE / WHY_KEY_CALL: the stored expression */
+} SlotWhy;
+
+/* --explain: what one operation, call, global read or table read compiled
+ * to (explain.c). */
+enum { OPC_NATIVE,
+       OPC_TESTED,
+       OPC_GENERIC }; /* operators */
+enum { CALL_DIRECT,
+       CALL_INDIRECT }; /* calls */
+enum { IDX_CONST,
+       IDX_ARRAY,
+       IDX_KEY }; /* table reads */
+typedef struct Explain Explain;
+
 /* The wasm functions one Lua function compiles to. */
 typedef enum {
     ENTRY_GENERIC, /* $user_N: (closure, argument array) -> result array — the closure's $code */
@@ -237,6 +268,12 @@ typedef struct {
     unsigned char **ibox_fn;
     unsigned char *ibox_main;
     int n_ibox_fn;
+    /* --explain (explain.c): the report being built (NULL: off); while a body's
+     * analyses run, where they record why slots are dropped (why_target); and
+     * the reasons for the body being emitted, per analysis. */
+    Explain *ex;
+    SlotWhy *why_target;
+    const SlotWhy *cur_why_int, *cur_why_float, *cur_why_maybe;
     char err[256];
     int ok;
 } CG;
@@ -253,7 +290,8 @@ typedef struct Body {
     const unsigned char *ibox;                /* captured slots held in an $IBox (NULL: none) */
     int n_close;                              /* to-be-closed locals */
     int is_vararg;
-    int outline; /* runs once: its outermost loops become resumable functions (outline.c) */
+    int outline;                              /* runs once: its outermost loops become resumable functions (outline.c) */
+    SlotWhy *why_int, *why_float, *why_maybe; /* --explain: why each slot was dropped (NULL: off) */
 } Body;
 
 /* How a body keeps local slot i: the wasm local(s) body_declare_locals gives it. */
@@ -500,6 +538,26 @@ void emit_ix_get_cell(CG *c, const MCell *cell, const MCell *d, int line, int de
 void emit_ix_set(CG *c, const char *tb, IxKey k, const char *v, int depth);
 void emit_ix_set_f(CG *c, const char *tb, const char *ki, const char *f, int depth);
 void emit_len_cell(CG *c, const MCell *d, int depth);
+
+/* ----- explain.c ----- */
+void ex_begin(CG *c);
+void ex_finish(CG *c);
+void ex_record_op(CG *c, const Expr *e, int cls);
+void ex_record_call(CG *c, const Expr *e, int cls);
+void ex_record_index(CG *c, const Expr *e, int cls);
+void ex_record_global(CG *c, const Expr *e);
+static inline void ex_op(CG *c, const Expr *e, int cls) {
+    if (c->ex) ex_record_op(c, e, cls);
+}
+static inline void ex_call(CG *c, const Expr *e, int cls) {
+    if (c->ex) ex_record_call(c, e, cls);
+}
+static inline void ex_index(CG *c, const Expr *e, int cls) {
+    if (c->ex) ex_record_index(c, e, cls);
+}
+static inline void ex_global(CG *c, const Expr *e) {
+    if (c->ex) ex_record_global(c, e);
+}
 
 /* ----- module.c ----- */
 const char *slab_ref(const char *text);

@@ -1,0 +1,38 @@
+lua2wasm --explain: tests/explain/report.lua
+tests/explain/report.lua:22: 1. global: `count` is a global variable, looked up by name in _G at each use
+    1 checked operation, 2 global lookups, 2 in loops; 1 also has another cause
+    at lines 22, 24
+    fix: declare it `local`
+tests/explain/report.lua:2: 2. mixed-return: the result of lerp isn't typed: its `return`s don't all give one kind of number for the arguments it gets
+    1 checked operation, it runs in loops; 1 also has another cause
+    at line 14
+    fix: pass it typed arguments, and return only integers or only floats from it
+tests/explain/report.lua:16: 3. nil-start: `best` is declared without a value, so it starts as nil
+    1 generic operation, it runs in loops; 1 also has another cause
+    at line 18
+    fix: give it a number where it is declared
+tests/explain/report.lua:13: 4. table-read: `p.x` is read from a table, so its type is checked when it is used
+    3 checked operations, all in loops; 1 also has another cause
+    at lines 13, 14, through `sum`
+    fix: nothing to change; a field that doesn't change can be read into a local before the loop
+tests/explain/report.lua:18: 5. table-read: `p.y` is read from a table, so its type is checked when it is used
+    1 generic operation, it runs in loops; 1 also has another cause
+    at line 18
+    fix: nothing to change; a field that doesn't change can be read into a local before the loop
+tests/explain/report.lua:22: 6. call-result: the result of `math.floor(...)`, a call the compiler can't see into, is checked when used
+    1 checked operation, it runs in loops; 1 also has another cause
+    at line 22
+    fix: nothing to change; a result that doesn't change can be computed before the loop
+tests/explain/report.lua:2: 7. mixed-parameter: callers of lerp pass `b` values of different kinds, or non-numbers
+    3 checked operations, none in loops; 2 also have another cause
+    at line 3
+    fix: pass the same kind of number from every call site
+tests/explain/report.lua:2: 8. mixed-parameter: callers of lerp pass `a` values of different kinds, or non-numbers
+    2 checked operations, none in loops; 2 also have another cause
+    at line 3
+    fix: pass the same kind of number from every call site
+
+operations: 20.0% typed (2 typed, 7 checked, 1 generic)
+calls: 50.0% direct (2 direct, 2 indirect)
+table reads: 6 by constant key, 1 by integer key, 0 by computed key
+global lookups: 5, 2 in loops

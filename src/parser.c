@@ -121,6 +121,9 @@ typedef struct {
      * upvalue by some descendant function. Set lazily during name
      * resolution; consumed when the LuaFunc is finalised. */
     unsigned char captured[MAX_LOCALS_PER_FN];
+    /* Name and declaration line of each slot (indexed by slot, which is never
+     * reused), for diagnostics such as --explain. */
+    SlotDecl decls[MAX_LOCALS_PER_FN];
 } FuncFrame;
 
 typedef struct {
@@ -227,12 +230,21 @@ static int frame_mark(FuncFrame *f) { return f->local_count; }
  * map is, and it lives in codegen, which this front-end change can't fix.) */
 static void frame_rewind(FuncFrame *f, int mark) { f->local_count = mark; }
 
-static int frame_declare(FuncFrame *f, const char *name, size_t name_len) {
+static int frame_declare(FuncFrame *f, const char *name, size_t name_len, int line) {
     if (f->local_count >= MAX_LOCALS_PER_FN) return -1;
     int slot = f->next_slot++;
+    if (slot < MAX_LOCALS_PER_FN) f->decls[slot] = (SlotDecl){.name = name, .len = name_len, .line = line};
     f->locals[f->local_count++] = (LocalSlot){
         .name = name, .name_len = name_len, .slot = slot, .attrib = 0};
     return slot;
+}
+
+/* A frame's slot declarations as a pool array of n entries; slots past the
+ * frame's table (sibling blocks never reuse slots) get no name. */
+static SlotDecl *copy_decls(NodePool *pool, const FuncFrame *f, int n) {
+    SlotDecl *d = node_pool_alloc(pool, sizeof(SlotDecl) * (size_t)n);
+    for (int i = 0; i < n; i++) d[i] = i < MAX_LOCALS_PER_FN ? f->decls[i] : (SlotDecl){.name = "?", .len = 1};
+    return d;
 }
 
 /* Declare a global name (NULL: the collective `global *`) in the current
@@ -912,7 +924,7 @@ static Stmt *parse_local(Parser *p) {
         const Token *name = advance(p);
         /* Declare the name in the current scope BEFORE parsing the body, so
          * the body can recursively reference itself. */
-        int slot = frame_declare(cur_frame(p), name->start, name->len);
+        int slot = frame_declare(cur_frame(p), name->start, name->len, name->line);
         if (slot < 0) {
             set_error(p, "too many locals");
             return NULL;
@@ -999,7 +1011,7 @@ static Stmt *parse_local(Parser *p) {
     int *local_idxs = node_pool_alloc(p->pool, sizeof(int) * n_names);
     int any_attrib = 0;
     for (int i = 0; i < n_names; i++) {
-        int slot = frame_declare(cur_frame(p), names_buf[i]->start, names_buf[i]->len);
+        int slot = frame_declare(cur_frame(p), names_buf[i]->start, names_buf[i]->len, names_buf[i]->line);
         if (slot < 0) {
             set_error(p, "too many locals");
             ib_free(&vals);
@@ -1291,7 +1303,7 @@ static Stmt *parse_for(Parser *p) {
         }
         expect(p, TOK_KW_DO, "do");
         int mark = frame_mark(cur_frame(p));
-        int slot = frame_declare(cur_frame(p), first->start, first->len);
+        int slot = frame_declare(cur_frame(p), first->start, first->len, first->line);
         if (slot < 0) {
             set_error(p, "too many locals");
             return NULL;
@@ -1344,7 +1356,7 @@ static Stmt *parse_for(Parser *p) {
     const char **names_arr = node_pool_alloc(p->pool, sizeof(char *) * n_names);
     size_t *lens_arr = node_pool_alloc(p->pool, sizeof(size_t) * n_names);
     for (int i = 0; i < n_names; i++) {
-        int slot = frame_declare(cur_frame(p), names_toks[i]->start, names_toks[i]->len);
+        int slot = frame_declare(cur_frame(p), names_toks[i]->start, names_toks[i]->len, names_toks[i]->line);
         if (slot < 0) {
             set_error(p, "too many locals");
             ib_free(&names);
@@ -1803,7 +1815,7 @@ static LuaFunc *parse_function_body_ex(Parser *p, int line, int with_self) {
     int n_params = 0;
     if (with_self) {
         /* implicit `self` for : method definitions */
-        frame_declare(cur_frame(p), "self", 4);
+        frame_declare(cur_frame(p), "self", 4, line);
         n_params++;
     }
     expect(p, TOK_LPAREN, "( in function declaration");
@@ -1818,7 +1830,7 @@ static LuaFunc *parse_function_body_ex(Parser *p, int line, int with_self) {
                  * declared by a `local <const>` the body starts with (below). */
                 if (peek(p)->kind == TOK_IDENT) {
                     const Token *vn = advance(p);
-                    f->vararg_slot = frame_declare(f, vn->start, vn->len);
+                    f->vararg_slot = frame_declare(f, vn->start, vn->len, vn->line);
                     if (f->vararg_slot < 0) {
                         set_error(p, "too many locals");
                         break;
@@ -1834,7 +1846,7 @@ static LuaFunc *parse_function_body_ex(Parser *p, int line, int with_self) {
                 break;
             }
             const Token *pn = advance(p);
-            if (frame_declare(cur_frame(p), pn->start, pn->len) < 0) {
+            if (frame_declare(cur_frame(p), pn->start, pn->len, pn->line) < 0) {
                 set_error(p, "too many params");
                 break;
             }
@@ -1869,6 +1881,7 @@ static LuaFunc *parse_function_body_ex(Parser *p, int line, int with_self) {
     if (fn->n_locals) {
         fn->captured = node_pool_alloc(p->pool, (size_t)fn->n_locals);
         memcpy(fn->captured, cur_frame(p)->captured, (size_t)fn->n_locals);
+        fn->decls = copy_decls(p->pool, cur_frame(p), fn->n_locals);
     } else {
         fn->captured = NULL;
     }
@@ -1908,6 +1921,7 @@ ParseResult parse(const TokenList *tokens, NodePool *pool) {
     if (r.main_n_locals) {
         r.main_captured = node_pool_alloc(pool, (size_t)r.main_n_locals);
         memcpy(r.main_captured, p.frames[0].captured, (size_t)r.main_n_locals);
+        r.main_decls = copy_decls(pool, &p.frames[0], r.main_n_locals);
     }
     r.funcs.count = (size_t)p.n_funcs;
     if (p.n_funcs) {

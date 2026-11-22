@@ -43,6 +43,8 @@ node --experimental-wasm-exnref runtime/host.mjs out.wasm
 ```
 
 Multi-file: `-m util.lua` makes `require("util")` work (baked in at compile time).
+`--explain` (no `-o` needed) reports what took a slow path and why, ranked by loop
+work (`src/codegen/explain.c`; goldens in `tests/explain/`, `test_explain`).
 Compatibility scorecard over the official Lua suite: `scripts/smoke-official-tests.sh`.
 
 ## Freestanding wasm build (the compiler, compiled to wasm)

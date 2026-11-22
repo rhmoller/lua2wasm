@@ -1,0 +1,50 @@
+lua2wasm --explain: tests/explain/causes.lua
+tests/explain/causes.lua:2: 1. mixed-number: `s` holds both integers (line 2) and floats (line 4)
+    5 checked operations, all in loops; 2 also have another cause
+    at lines 4, 8, 16, 19
+    fix: store a float at line 2 (`0.0`, not `0`), or keep the two kinds in separate variables
+tests/explain/causes.lua:12: 2. generic-for: `v` is a variable of a generic `for`, which is never typed
+    2 checked operations, all in loops; 1 also has another cause
+    at line 12, through `acc`
+    fix: over an array, `for i = 1, #t do local v = t[i] ... end` keeps the index an integer
+tests/explain/causes.lua:12: 3. generic-for: `k` is a variable of a generic `for`, which is never typed
+    1 checked operation, it runs in loops; 1 also has another cause
+    at line 12
+    fix: over an array, `for i = 1, #t do local v = t[i] ... end` keeps the index an integer
+tests/explain/causes.lua:15: 4. argument-count: `add` takes 2 parameters, and this call passes a different number
+    1 indirect call, it runs in loops
+    at line 15
+    fix: pass exactly 2 arguments (`nil` for a missing one)
+tests/explain/causes.lua:16: 5. float-for: `x` controls a numeric `for` whose start or step isn't a proven integer
+    1 checked operation, it runs in loops; 1 also has another cause
+    at line 16
+    fix: count with integers and compute the float from the counter
+tests/explain/causes.lua:18: 6. multiple-values: `q` is assigned as one of several values (a multiple assignment or a call's results)
+    1 checked operation, it runs in loops; 1 also has another cause
+    at line 19
+    fix: assign it on its own: `local q = f()` keeps the first result
+tests/explain/causes.lua:15: 7. call-result: the result of `add(...)`, a call the compiler can't see into, is checked when used
+    1 checked operation, it runs in loops; 1 also has another cause
+    at line 15
+    fix: nothing to change; a result that doesn't change can be computed before the loop
+tests/explain/causes.lua:15: 8. call-result: the result of `f(...)`, a call the compiler can't see into, is checked when used
+    1 checked operation, it runs in loops; 1 also has another cause
+    at line 15
+    fix: nothing to change; a result that doesn't change can be computed before the loop
+tests/explain/causes.lua:15: 9. unknown-callee: `f` holds a function the compiler can't pin down (a parameter, or a reassigned local)
+    1 indirect call, it runs in loops
+    at line 15
+    fix: nothing to change
+tests/explain/causes.lua:13: 10. indirect-parameter: `a` is a parameter of add, which is only called through its closure, so it isn't typed
+    1 checked operation, none in loops; 1 also has another cause
+    at line 13
+    fix: call add directly, as a local function, with exactly its parameters
+tests/explain/causes.lua:13: 11. indirect-parameter: `b` is a parameter of add, which is only called through its closure, so it isn't typed
+    1 checked operation, none in loops; 1 also has another cause
+    at line 13
+    fix: call add directly, as a local function, with exactly its parameters
+
+operations: 18.2% typed (2 typed, 9 checked, 0 generic)
+calls: 16.7% direct (1 direct, 5 indirect)
+table reads: 1 by constant key, 0 by integer key, 0 by computed key
+global lookups: 3, 0 in loops
