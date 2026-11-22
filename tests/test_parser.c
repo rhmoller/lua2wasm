@@ -1,6 +1,7 @@
 #include "../src/lexer.h"
 #include "../src/parser.h"
 #include "../third_party/munit/munit.h"
+#include <stdio.h>
 #include <string.h>
 
 static MunitResult test_print_sum_shape(const MunitParameter params[], void *fixture) {
@@ -380,6 +381,53 @@ static MunitResult test_for_control_var_const(const MunitParameter params[], voi
     return MUNIT_OK;
 }
 
+/* Slots are never reused, so sibling blocks can declare far more slots than
+ * there are locals in scope at once. Every per-slot table must cover all of
+ * them: a capture past slot 255 used to be written past the end of the
+ * frame's fixed 256-entry bitmap. Main chunk and a function: 400 sibling
+ * blocks, only the last local captured, and each slot named for itself. */
+static void many_slots_src(char *buf, size_t cap, int in_function) {
+    size_t n = 0;
+    if (in_function) n += (size_t)snprintf(buf + n, cap - n, "local function f()\n");
+    for (int i = 0; i < 400; i++) n += (size_t)snprintf(buf + n, cap - n, "do local x%d = %d end\n", i, i);
+    n += (size_t)snprintf(buf + n, cap - n, "do local last = 1; local g = function() return last end end\n");
+    if (in_function) snprintf(buf + n, cap - n, "end\n");
+}
+
+static void check_many_slots(int n_locals, const unsigned char *captured, const SlotDecl *decls) {
+    munit_assert_int(n_locals, >=, 402);
+    for (int i = 0; i < 400; i++) {
+        munit_assert_int(captured[i], ==, 0);
+        char want[16];
+        snprintf(want, sizeof want, "x%d", i);
+        munit_assert_size(decls[i].len, ==, strlen(want));
+        munit_assert_memory_equal(decls[i].len, decls[i].name, want);
+    }
+    munit_assert_int(captured[400], ==, 1); /* last */
+    munit_assert_memory_equal(4, decls[400].name, "last");
+    munit_assert_int(captured[401], ==, 0); /* g */
+}
+
+static MunitResult test_many_sibling_slots(const MunitParameter params[], void *fixture) {
+    (void)params; (void)fixture;
+    static char src[32768];
+    for (int in_function = 0; in_function < 2; in_function++) {
+        many_slots_src(src, sizeof src, in_function);
+        TokenList t = lex(src);
+        NodePool pool; node_pool_init(&pool);
+        ParseResult r = parse(&t, &pool);
+        munit_assert_true(r.ok);
+        if (in_function) {
+            const LuaFunc *f = r.funcs.items[0];
+            check_many_slots(f->n_locals, f->captured, f->decls);
+        } else {
+            check_many_slots(r.main_n_locals, r.main_captured, r.main_decls);
+        }
+        parse_result_free(&r); node_pool_free(&pool); tokenlist_free(&t);
+    }
+    return MUNIT_OK;
+}
+
 static MunitTest tests[] = {
     { "/print_sum_shape",   test_print_sum_shape,   NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/precedence",        test_precedence,        NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
@@ -397,6 +445,7 @@ static MunitTest tests[] = {
     { "/malformed_paren_no_crash", test_malformed_paren_no_crash,       NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/global_contextual_keyword", test_global_contextual_keyword,     NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/for_control_var_const",     test_for_control_var_const,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
+    { "/many_sibling_slots",        test_many_sibling_slots,            NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { NULL, NULL, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 };
 

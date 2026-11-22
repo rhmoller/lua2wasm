@@ -118,13 +118,18 @@ typedef struct {
     int vararg_slot;
     const char *vararg_name;
     size_t vararg_name_len;
-    /* Escape-analysis: captured[s] == 1 iff slot s is referenced as an
-     * upvalue by some descendant function. Set lazily during name
-     * resolution; consumed when the LuaFunc is finalised. */
-    unsigned char captured[MAX_LOCALS_PER_FN];
-    /* Name and declaration line of each slot (indexed by slot, which is never
-     * reused), for diagnostics such as --explain. */
-    SlotDecl decls[MAX_LOCALS_PER_FN];
+    /* Per slot, [0, next_slot), grown as slots are declared: slots are never
+     * reused, so sibling blocks can declare any number of them although at
+     * most MAX_LOCALS_PER_FN are in scope at once. The buffers stay with the
+     * frame from one function to the next and are freed with the parser.
+     *   captured[s] == 1 iff slot s is referenced as an upvalue by some
+     *   descendant function (escape analysis; set during name resolution,
+     *   consumed when the LuaFunc is finalised);
+     *   decls[s]: its name and declaration line, for diagnostics such as
+     *   --explain. */
+    unsigned char *captured;
+    SlotDecl *decls;
+    int slot_cap;
     /* The function of a chunk given to load: names resolve as at the top of
      * a chunk of its own, never to the enclosing function's locals. */
     int barrier;
@@ -225,7 +230,15 @@ static void frame_init(FuncFrame *f) {
     f->n_upvalues = 0;
     f->is_vararg = 0;
     f->vararg_slot = -1;
-    memset(f->captured, 0, sizeof(f->captured));
+    if (f->slot_cap) memset(f->captured, 0, (size_t)f->slot_cap);
+}
+
+static void frame_free(FuncFrame *f) {
+    free(f->captured);
+    free(f->decls);
+    f->captured = NULL;
+    f->decls = NULL;
+    f->slot_cap = 0;
 }
 
 static int frame_mark(FuncFrame *f) { return f->local_count; }
@@ -246,17 +259,23 @@ static void frame_rewind(FuncFrame *f, int mark) { f->local_count = mark; }
 static int frame_declare(FuncFrame *f, const char *name, size_t name_len, int line) {
     if (f->local_count >= MAX_LOCALS_PER_FN) return -1;
     int slot = f->next_slot++;
-    if (slot < MAX_LOCALS_PER_FN) f->decls[slot] = (SlotDecl){.name = name, .len = name_len, .line = line};
+    if (slot >= f->slot_cap) {
+        int cap = f->slot_cap ? f->slot_cap * 2 : 64;
+        f->captured = xrealloc(f->captured, (size_t)cap);
+        memset(f->captured + f->slot_cap, 0, (size_t)(cap - f->slot_cap));
+        f->decls = xrealloc(f->decls, sizeof(SlotDecl) * (size_t)cap);
+        f->slot_cap = cap;
+    }
+    f->decls[slot] = (SlotDecl){.name = name, .len = name_len, .line = line};
     f->locals[f->local_count++] = (LocalSlot){
         .name = name, .name_len = name_len, .slot = slot, .attrib = 0};
     return slot;
 }
 
-/* A frame's slot declarations as a pool array of n entries; slots past the
- * frame's table (sibling blocks never reuse slots) get no name. */
+/* A frame's slot declarations, [0, n), as a pool array. */
 static SlotDecl *copy_decls(NodePool *pool, const FuncFrame *f, int n) {
     SlotDecl *d = node_pool_alloc(pool, sizeof(SlotDecl) * (size_t)n);
-    for (int i = 0; i < n; i++) d[i] = i < MAX_LOCALS_PER_FN ? f->decls[i] : (SlotDecl){.name = "?", .len = 1};
+    memcpy(d, f->decls, sizeof(SlotDecl) * (size_t)n);
     return d;
 }
 
@@ -2220,6 +2239,7 @@ ParseResult parse(const TokenList *tokens, NodePool *pool) {
     ib_free(&p.labels);
     ib_free(&p.gotos);
     ib_free(&p.loads);
+    for (int i = 0; i < MAX_FRAME_DEPTH; i++) frame_free(&p.frames[i]);
     r.n_chunks = p.chunks.count;
     r.chunks = p.chunks.data; /* owned by the result: the AST points into them */
     return r;
