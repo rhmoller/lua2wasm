@@ -27,6 +27,10 @@ typedef struct {
     SlotDecl *main_decls; /* [main_n_locals]; see LuaFunc.decls */
     FuncTable funcs;
     GlobalTable globals;
+    /* The chunks of load() calls compiled at parse time: their source and
+     * tokens, which the AST points into (freed by parse_result_free). */
+    void *chunks;
+    size_t n_chunks;
     char error[256];
     int ok;
 } ParseResult;

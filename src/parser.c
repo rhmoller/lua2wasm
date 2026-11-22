@@ -85,9 +85,10 @@ typedef enum {
 typedef struct {
     const char *name;
     size_t name_len;
-    int slot;      /* wasm local index inside this function (-1: a global) */
-    int attrib;    /* 0 = none, 1 = <const>, 2 = <close> (milestone 23) */
-    DeclKind kind; /* zero-initialized: a local */
+    int slot;               /* wasm local index inside this function (-1: a global) */
+    int attrib;             /* 0 = none, 1 = <const>, 2 = <close> (milestone 23) */
+    DeclKind kind;          /* zero-initialized: a local */
+    const Expr *const_init; /* a <const> local's single initializer (for load's chunk text) */
 } LocalSlot;
 
 /* A label still visible, and a forward goto not yet matched to one, with the
@@ -124,6 +125,9 @@ typedef struct {
     /* Name and declaration line of each slot (indexed by slot, which is never
      * reused), for diagnostics such as --explain. */
     SlotDecl decls[MAX_LOCALS_PER_FN];
+    /* The function of a chunk given to load: names resolve as at the top of
+     * a chunk of its own, never to the enclosing function's locals. */
+    int barrier;
 } FuncFrame;
 
 typedef struct {
@@ -149,6 +153,14 @@ typedef struct {
     size_t fn_labels, fn_gotos;
     size_t blk_gotos;
     int blk_nactvar;
+
+    /* load() of a chunk the compiler can read (static_load): each call site
+     * and the expression that replaces it, applied once the whole program is
+     * parsed (apply_static_loads); and the lexed chunks, which the AST points
+     * into. next_barrier marks the next function frame as a chunk's. */
+    ItemBuf loads;  /* StaticLoad */
+    ItemBuf chunks; /* LoadedChunk * */
+    int next_barrier;
 
     char error[256];
     int ok;
@@ -207,6 +219,7 @@ static int expect(Parser *p, TokKind k, const char *what) {
 /* ----- frame operations ----- */
 
 static void frame_init(FuncFrame *f) {
+    f->barrier = 0;
     f->local_count = 0;
     f->next_slot = 0;
     f->n_upvalues = 0;
@@ -399,7 +412,7 @@ static int resolve_in_frame(Parser *p, int frame_idx, const char *name, size_t n
         *ro = d->attrib == 1;
         return resolve_global(p, name, name_len, out_kind, out_idx);
     }
-    if (frame_idx == 0) {
+    if (frame_idx == 0 || f->barrier) {
         /* A free name: global by the chunk's implicit `global *`, unless a
          * global declaration in scope voids it. _ENV is never free (in
          * reference Lua it is the chunk's upvalue). */
@@ -706,6 +719,265 @@ static Expr *parse_primary(Parser *p) {
     }
 }
 
+/* ----- load() of a chunk the compiler can read -----
+ * `load(s)` where s is known at compile time — a string literal, `..` of
+ * such strings and integer literals, or a <const> local holding one — is
+ * compiled like any other code: the chunk is parsed as `function(...) <s>
+ * end` in a frame of its own (the barrier: it sees globals, not the caller's
+ * locals, as in reference Lua). A chunk that doesn't parse becomes a call
+ * returning (nil, message), and so does a mode that excludes text. Nothing
+ * else is (an env argument, a reader function, a string known only at run
+ * time): those keep the runtime load, which has no compiler. The call is
+ * replaced only once the whole program is parsed and nothing in it can
+ * replace `load` itself (apply_static_loads). */
+typedef struct {
+    Expr *call;
+    Expr *repl;
+} StaticLoad;
+typedef struct {
+    char *src;
+    TokenList toks;
+} LoadedChunk;
+
+typedef struct {
+    char *b;
+    size_t n, cap;
+} SBuf;
+static void sb_add(SBuf *sb, const char *s, size_t n) {
+    if (sb->n + n + 1 > sb->cap) {
+        sb->cap = (sb->n + n + 1) * 2;
+        sb->b = xrealloc(sb->b, sb->cap);
+    }
+    memcpy(sb->b + sb->n, s, n);
+    sb->n += n;
+    sb->b[sb->n] = '\0';
+}
+
+/* A <const> local of the current function with a single initializer. */
+static const Expr *const_local_init(const Parser *p, int slot) {
+    const FuncFrame *f = &p->frames[p->frame_depth];
+    for (int i = f->local_count - 1; i >= 0; i--)
+        if (f->locals[i].kind == DECL_LOCAL && f->locals[i].slot == slot)
+            return f->locals[i].attrib == 1 ? f->locals[i].const_init : NULL;
+    return NULL;
+}
+
+/* Append the compile-time string value of e; 0 when it has none. */
+static int fold_string(const Parser *p, const Expr *e, SBuf *sb, int depth) {
+    if (depth > 64) return 0;
+    switch (e->kind) {
+    case EXPR_STRING: sb_add(sb, e->as.s.bytes, e->as.s.len); return 1;
+    case EXPR_INT: {
+        char nb[32];
+        int n = snprintf(nb, sizeof nb, "%lld", (long long)e->as.i_val);
+        sb_add(sb, nb, (size_t)n);
+        return 1;
+    }
+    case EXPR_BINOP:
+        return e->as.binop.op == BIN_CONCAT && fold_string(p, e->as.binop.lhs, sb, depth + 1) &&
+               fold_string(p, e->as.binop.rhs, sb, depth + 1);
+    case EXPR_VAR: {
+        if (e->as.var.kind != VAR_LOCAL) return 0;
+        const Expr *init = const_local_init(p, e->as.var.idx);
+        return init && fold_string(p, init, sb, depth + 1);
+    }
+    default: return 0;
+    }
+}
+
+static int is_const_or_nil(const Expr *e) { return e->kind == EXPR_STRING || e->kind == EXPR_NIL; }
+
+/* Parse `text` as one expression in a frame of its own; NULL with *err set
+ * (lexer or parser message) when it doesn't parse to the end. */
+static Expr *parse_detached(Parser *p, const char *text, size_t len, char *err, size_t errcap) {
+    /* Each chunk on its own, so the parser can point at its tokens while a
+     * load inside it adds another. */
+    LoadedChunk *ch = xcalloc(1, sizeof(LoadedChunk));
+    *(LoadedChunk **)ib_push(&p->chunks) = ch;
+    ch->src = xmalloc(len + 1);
+    memcpy(ch->src, text, len);
+    ch->src[len] = '\0';
+    ch->toks = lex(ch->src);
+    if (!ch->toks.ok) {
+        snprintf(err, errcap, "%s", ch->toks.err);
+        return NULL;
+    }
+    /* What a failed parse must not leave behind. */
+    const TokenList *toks = p->toks;
+    size_t pos = p->pos;
+    int n_funcs = p->n_funcs, frame_depth = p->frame_depth, cur_fn = p->cur_fn;
+    size_t labels = p->labels.count, gotos = p->gotos.count, fn_labels = p->fn_labels, fn_gotos = p->fn_gotos,
+           blk_gotos = p->blk_gotos;
+    int blk_nactvar = p->blk_nactvar;
+    p->toks = &ch->toks;
+    p->pos = 0;
+    p->next_barrier = 1;
+    Expr *e = parse_expr(p);
+    if (p->ok && peek(p)->kind != TOK_EOF) set_error(p, "'<eof>' expected");
+    if (!p->ok) {
+        snprintf(err, errcap, "%s", p->error);
+        p->ok = 1;
+        p->error[0] = '\0';
+        p->n_funcs = n_funcs;
+        e = NULL;
+    }
+    p->next_barrier = 0;
+    p->frame_depth = frame_depth;
+    p->cur_fn = cur_fn;
+    p->labels.count = labels;
+    p->gotos.count = gotos;
+    p->fn_labels = fn_labels;
+    p->fn_gotos = fn_gotos;
+    p->blk_gotos = blk_gotos;
+    p->blk_nactvar = blk_nactvar;
+    p->toks = toks;
+    p->pos = pos;
+    return e;
+}
+
+/* `[string "first line..."]:N: msg`, from our "line N: msg". */
+static void load_error_msg(const char *chunk, size_t clen, const char *err, char *out, size_t cap) {
+    size_t n = 0;
+    while (n < clen && chunk[n] != '\n' && chunk[n] != '\r') n++;
+    int cut = n > 40 || n < clen;
+    if (n > 40) n = 37;
+    int line = 1;
+    const char *msg = err;
+    if (strncmp(err, "line ", 5) == 0 && err[5] >= '0' && err[5] <= '9') {
+        line = 0;
+        for (msg = err + 5; *msg >= '0' && *msg <= '9'; msg++) line = line * 10 + (*msg - '0');
+        if (msg[0] == ':' && msg[1] == ' ') msg += 2;
+    }
+    snprintf(out, cap, "[string \"%.*s%s\"]:%d: %s", (int)n, chunk, cut ? "..." : "", line, msg);
+}
+
+/* A Lua string literal of `s`, for a generated chunk. */
+static void sb_quote(SBuf *sb, const char *s) {
+    sb_add(sb, "\"", 1);
+    for (; *s; s++) {
+        char esc[8];
+        unsigned char ch = (unsigned char)*s;
+        if (ch == '"' || ch == '\\') snprintf(esc, sizeof esc, "\\%c", ch);
+        else if (ch < 0x20 || ch >= 0x7f) snprintf(esc, sizeof esc, "\\%03u", ch);
+        else snprintf(esc, sizeof esc, "%c", ch);
+        sb_add(sb, esc, strlen(esc));
+    }
+    sb_add(sb, "\"", 1);
+}
+
+static void static_load(Parser *p, Expr *call) {
+    const Expr *callee = call->as.call.callee;
+    size_t na = call->as.call.nargs;
+    if (callee->kind != EXPR_VAR || callee->as.var.kind != VAR_BUILTIN || callee->as.var.name_len != 4 ||
+        memcmp(callee->as.var.name, "load", 4) != 0 || na < 1 || na > 3)
+        return;
+    Expr **a = call->as.call.args;
+    if ((na > 1 && !is_const_or_nil(a[1])) || (na > 2 && !is_const_or_nil(a[2]))) return;
+    SBuf chunk = {0};
+    if (!fold_string(p, a[0], &chunk, 0)) {
+        free(chunk.b);
+        return;
+    }
+    char err[300] = "";
+    Expr *repl = NULL;
+    int text_mode = 1;
+    if (na > 2 && a[2]->kind == EXPR_STRING) {
+        text_mode = 0;
+        for (size_t i = 0; i < a[2]->as.s.len; i++) text_mode |= a[2]->as.s.bytes[i] == 't';
+    }
+    if (!text_mode) {
+        snprintf(err, sizeof err, "attempt to load a text chunk (mode is '%.*s')", (int)a[2]->as.s.len,
+                 a[2]->as.s.bytes);
+    } else {
+        SBuf text = {0};
+        sb_add(&text, "function(...) ", 14);
+        sb_add(&text, chunk.n ? chunk.b : "", chunk.n);
+        sb_add(&text, "\nend", 4);
+        char perr[256];
+        repl = parse_detached(p, text.b, text.n, perr, sizeof perr);
+        if (!repl) load_error_msg(chunk.n ? chunk.b : "", chunk.n, perr, err, sizeof err);
+        free(text.b);
+    }
+    free(chunk.b);
+    if (!repl) {
+        SBuf text = {0};
+        sb_add(&text, "(function() return nil, ", 24);
+        sb_quote(&text, err);
+        sb_add(&text, " end)()", 7);
+        char perr[256];
+        repl = parse_detached(p, text.b, text.n, perr, sizeof perr);
+        free(text.b);
+        if (!repl) return; /* cannot happen: the text above always parses */
+    }
+    *(StaticLoad *)ib_push(&p->loads) = (StaticLoad){.call = call, .repl = repl};
+}
+
+/* Can the program make `load` something else? Assigning it, declaring it
+ * global, or reaching the environment by a name the compiler can't read
+ * (`_G[k] = v`, `_G.load = f`, `rawset(_G, ...)`). Then the calls keep the
+ * runtime load. Reads and writes of `_G.name` for other names are fine. */
+typedef struct {
+    const Parser *p;
+    int open;
+} LoadCheck;
+static int names_env(const Expr *e) {
+    return e->kind == EXPR_VAR && e->as.var.kind != VAR_LOCAL && e->as.var.kind != VAR_UPVAL &&
+           ((e->as.var.name_len == 2 && memcmp(e->as.var.name, "_G", 2) == 0) ||
+            (e->as.var.name_len == 4 && memcmp(e->as.var.name, "_ENV", 4) == 0));
+}
+static int env_field(const Expr *table, const Expr *key) {
+    return names_env(table) && key->kind == EXPR_STRING && !(key->as.s.len == 4 && memcmp(key->as.s.bytes, "load", 4) == 0);
+}
+static void load_check_expr(const Expr *e, void *ctx) {
+    LoadCheck *lc = ctx;
+    if (e->kind == EXPR_INDEX && env_field(e->as.index.table, e->as.index.key)) return;
+    if (names_env(e)) lc->open = 1;
+    for_each_subexpr(e, load_check_expr, ctx);
+}
+static void load_check_stmt(const Stmt *s, void *ctx) {
+    LoadCheck *lc = ctx;
+    if (s->kind == STMT_ASSIGN) {
+        for (int i = 0; i < s->as.assign.n_targets; i++) {
+            const AssignTarget *t = &s->as.assign.targets[i];
+            if (t->kind == TGT_VAR && t->as.var.kind == VAR_BUILTIN &&
+                strcmp(builtin_name(t->as.var.idx), "load") == 0)
+                lc->open = 1;
+            if (t->kind == TGT_VAR && t->as.var.kind == VAR_GLOBAL) {
+                const GlobalDecl *g = &lc->p->globals[t->as.var.idx];
+                if (g->name_len == 4 && memcmp(g->name, "load", 4) == 0) lc->open = 1;
+            }
+            if (t->kind == TGT_INDEX) {
+                if (env_field(t->as.index.table, t->as.index.key)) continue; /* `_G.x = v` */
+                load_check_expr(t->as.index.table, ctx);
+                load_check_expr(t->as.index.key, ctx);
+            }
+        }
+        for (int i = 0; i < s->as.assign.n_values; i++) load_check_expr(s->as.assign.values[i], ctx);
+        return;
+    }
+    if (s->kind == STMT_GLOBAL)
+        for (int i = 0; i < s->as.global_decl.n_names; i++) {
+            const GlobalDecl *g = &lc->p->globals[s->as.global_decl.global_idxs[i]];
+            if (g->name_len == 4 && memcmp(g->name, "load", 4) == 0) lc->open = 1;
+        }
+    for_each_own_expr(s, load_check_expr, ctx);
+}
+
+static void apply_static_loads(Parser *p, const Block *main) {
+    if (!p->loads.count) return;
+    LoadCheck lc = {.p = p};
+    walk_stmts(main, load_check_stmt, &lc);
+    for (int i = 0; i < p->n_funcs && !lc.open; i++) walk_stmts(&p->funcs[i]->body, load_check_stmt, &lc);
+    if (lc.open) return;
+    StaticLoad *ls = p->loads.data;
+    for (size_t i = 0; i < p->loads.count; i++) {
+        int paren = ls[i].call->paren, line = ls[i].call->line;
+        *ls[i].call = *ls[i].repl;
+        ls[i].call->paren |= paren;
+        ls[i].call->line = line;
+    }
+}
+
 /* primary + postfix (call/dot/bracket) chain — used in expressions AND
  * for assignment-target parsing. */
 static Expr *parse_prefix_chain(Parser *p) {
@@ -733,6 +1005,8 @@ static Expr *parse_prefix_chain(Parser *p) {
             call->as.call.callee = e;
             call->as.call.nargs = args.count;
             call->as.call.args = ib_finish(&args, p->pool);
+            static_load(p, call);
+            if (!p->ok) return NULL;
             e = call;
         } else if (k == TOK_DOT) {
             advance(p);
@@ -771,6 +1045,8 @@ static Expr *parse_prefix_chain(Parser *p) {
             call->as.call.nargs = 1;
             call->as.call.args = node_pool_alloc(p->pool, sizeof(Expr *));
             call->as.call.args[0] = arg;
+            static_load(p, call);
+            if (!p->ok) return NULL;
             e = call;
         } else if (k == TOK_COLON) {
             /* method call: recv:name(args) | recv:name "str" | recv:name {tbl} */
@@ -1021,6 +1297,8 @@ static Stmt *parse_local(Parser *p) {
         if (attribs_buf[i]) {
             FuncFrame *f = cur_frame(p);
             f->locals[f->local_count - 1].attrib = attribs_buf[i];
+            if (attribs_buf[i] == 1 && n_values == n_names)
+                f->locals[f->local_count - 1].const_init = ((Expr **)vals.data)[i];
             any_attrib = 1;
         }
     }
@@ -1811,6 +2089,8 @@ static LuaFunc *parse_function_body_ex(Parser *p, int line, int with_self) {
     p->cur_fn = func_idx;
     p->frame_depth++;
     frame_init(cur_frame(p));
+    cur_frame(p)->barrier = p->next_barrier;
+    p->next_barrier = 0;
 
     int n_params = 0;
     if (with_self) {
@@ -1896,6 +2176,8 @@ ParseResult parse(const TokenList *tokens, NodePool *pool) {
     frame_init(&p.frames[0]);
     ib_init(&p.labels, sizeof(LabelRec));
     ib_init(&p.gotos, sizeof(GotoRec));
+    ib_init(&p.loads, sizeof(StaticLoad));
+    ib_init(&p.chunks, sizeof(LoadedChunk *));
     /* Pre-declare stdlib library tables and well-known globals so user code can name them. */
     globals_declare(&p, "math", 4);
     globals_declare(&p, "string", 6);
@@ -1913,6 +2195,7 @@ ParseResult parse(const TokenList *tokens, NodePool *pool) {
 
     Block main = {0};
     parse_block1(&p, &main, TOK_EOF);
+    if (p.ok) apply_static_loads(&p, &main);
 
     ParseResult r = {0};
     r.ok = p.ok;
@@ -1936,10 +2219,22 @@ ParseResult parse(const TokenList *tokens, NodePool *pool) {
     if (!p.ok) memcpy(r.error, p.error, sizeof(r.error));
     ib_free(&p.labels);
     ib_free(&p.gotos);
+    ib_free(&p.loads);
+    r.n_chunks = p.chunks.count;
+    r.chunks = p.chunks.data; /* owned by the result: the AST points into them */
     return r;
 }
 
 void parse_result_free(ParseResult *r) {
+    LoadedChunk **ch = r->chunks;
+    for (size_t i = 0; i < r->n_chunks; i++) {
+        tokenlist_free(&ch[i]->toks);
+        free(ch[i]->src);
+        free(ch[i]);
+    }
+    free(r->chunks);
+    r->chunks = NULL;
+    r->n_chunks = 0;
     free(r->funcs.items);
     r->funcs.items = NULL;
     r->funcs.count = 0;

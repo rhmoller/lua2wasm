@@ -369,11 +369,6 @@ typedef struct {
     int negate;
 } CmpOp;
 
-/* Visitors for the statement traversal (analysis.c). */
-typedef void (*BlockVisit)(const Block *b, void *ctx);
-typedef void (*StmtVisit)(const Stmt *s, void *ctx);
-typedef void (*ExprVisit)(const Expr *e, void *ctx);
-
 /* The math builtins a lowered tree can inline (maybe.c). */
 typedef enum { MB_NONE = 0,
                MB_SQRT,
@@ -433,10 +428,6 @@ void emit_kstr_globals(CG *c);
 void emit_mkey_globals(CG *c);
 
 /* ----- analysis.c ----- */
-void for_each_nested_block(const Stmt *s, BlockVisit fn, void *ctx);
-void walk_stmts(const Block *b, StmtVisit fn, void *ctx);
-void for_each_own_expr(const Stmt *s, ExprVisit fn, void *ctx);
-void for_each_subexpr(const Expr *e, ExprVisit fn, void *ctx);
 int slot_is_int(const CG *c, int slot);
 int expr_is_int(CG *c, const Expr *e);
 int slot_is_float(const CG *c, int slot);

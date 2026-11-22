@@ -160,3 +160,6 @@ pass	frozen_lib_metatable	read-only stdlib: getmetatable("").__index.upper = f c
 pass	frozen_builtin_assign	read-only stdlib: reassigning tostring / function type() is seen after, not before
 pass	frozen_lib_arg	read-only stdlib: a library table passed to a function can be rawset through
 pass	frozen_reads	read-only stdlib: frozen reads of library functions and builtins give the same results and errors
+pass	load_static	load() of a compile-time string is compiled: scope barrier, varargs, upvalues, goto, syntax errors, modes
+pass	load_replaced	a program that assigns load keeps calling its own function
+pass	load_replaced_env	_G[computed] = f can replace load: calls keep the runtime path
