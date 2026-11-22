@@ -34,6 +34,6 @@ tests/explain/report.lua:2: 8. mixed-parameter: callers of lerp pass `a` values 
 
 operations: 20.0% typed (2 typed, 7 checked, 1 generic)
 calls: 50.0% direct (2 direct, 2 indirect)
-table reads: 6 by constant key, 1 by integer key, 0 by computed key
-global lookups: 5, 2 in loops
+table reads: 5 by constant key, 1 by integer key, 0 by computed key
+global lookups: 2, 1 in loops
 tree-shaking: on: the program names every builtin it can reach, so 54 of 96 are left out

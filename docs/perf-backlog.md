@@ -164,6 +164,23 @@ see Done): cost fannkuch / particles 2% and up to 13% module size.
 
 ## Done
 
+**Read-only stdlib** (2026-11-22). In a globally closed program that never
+stores into the stdlib, `math.max(...)` and `print(...)` read the builtin's
+closure global (`$g_builtin_math_max`) instead of probing `_G` and then the
+library table; the call itself still goes through `$lua_call1`, so frames and
+error positions are as before. What thaws a name: an assignment to it (a
+function statement included), any store into a library table, a library
+table used as a value (`local m = math`, an argument, a method receiver),
+`package` (its `loaded` holds every library), and for `string`, any mention
+of `getmetatable` or `debug` (`getmetatable("").__index` is the string
+table) — `compute_frozen` in module.c; each rule has a `frozen_*` diff case
+that fails without it. A loop of `math.max` + `string.byte` + `type`: 0.42 →
+0.19 s (lua5.5 0.49). By the wall clock, best of three A/B: tilemap 0.39 →
+0.27 s, vectors 0.60 → 0.53, entities 0.55 → 0.53; the rest within noise.
+Not done: calling the builtin's entry directly (a `call` instead of the
+`call_ref` through the closure) would need the arguments evaluated before
+the frame push, as `$lua_call1` does, and was not measured.
+
 **Hash bits in the index entries** (2026-11-12). An index entry was a key's
 position + 1, so a probe had to load the key to learn that the slot held
 another one. Now the entry carries the top six bits of the key's hash above

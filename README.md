@@ -243,6 +243,10 @@ the table-field and string-heavy programs started at:
   probe the array part in place, `t[#t + 1] = v` and `#t` skip the generic
   path, and a generic `for` over `ipairs` / `pairs` steps the table itself
   instead of calling the iterator.
+- **The stdlib is read-only when nothing writes it**: in a globally closed
+  program that never stores into a library or reassigns a builtin,
+  `math.max(x, y)` and `print(...)` read the builtin's closure directly, with
+  no `_G` probe or field lookup (tilemap 30% faster).
 - **Strings are cheap to build**: a long `..` result is lazy until read
   ([design note](docs/design/25-string-ropes.md)), so appending in a loop
   doesn't copy the whole string each time; short strings made at run time go

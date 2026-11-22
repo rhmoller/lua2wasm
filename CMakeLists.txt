@@ -174,6 +174,13 @@ add_test(
             ${CMAKE_BINARY_DIR}
 )
 # Compile-time checks reference Lua makes (strict globals, goto into a scope).
+add_test(
+    NAME test_frozen_stdlib
+    COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_frozen_stdlib.sh
+            $<TARGET_FILE:lua2wasm>
+            ${CMAKE_SOURCE_DIR}
+            ${CMAKE_BINARY_DIR}
+)
 # --explain: report goldens, and the report leaves the module unchanged.
 add_test(
     NAME test_explain

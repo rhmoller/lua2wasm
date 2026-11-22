@@ -889,6 +889,11 @@ void emit_function_expr(CG *c, const LuaFunc *fn, int depth) {
 
 /* ----- table operations ----- */
 static void emit_index_expr(CG *c, const Expr *e, int depth) {
+    int fb = frozen_builtin_of(c, e);
+    if (fb >= 0) { /* `math.floor` of a library table nothing stores into: the closure */
+        emit_linef(c, depth, "(global.get $g_%s)\n", builtin_func_name(fb) + 1);
+        return;
+    }
     /* `t[k]`. Use the runtime $lua_index helper instead of an inline
      * (ref.cast (ref $LuaTable) …) so that strings transparently route
      * through the string library and other-typed receivers throw a
@@ -1211,10 +1216,16 @@ void emit_expr(CG *c, const Expr *e, int depth) {
     case EXPR_INT: emit_int_literal(c, e->as.i_val, depth); break;
     case EXPR_FLOAT: emit_float_literal(c, e->as.f_val, depth); break;
     case EXPR_STRING: emit_string_literal(c, e->as.s.bytes, e->as.s.len, depth); break;
-    case EXPR_VAR:
+    case EXPR_VAR: {
+        int fb = frozen_builtin_of(c, e);
+        if (fb >= 0) { /* a builtin nothing reassigns: its closure */
+            emit_linef(c, depth, "(global.get $g_%s)\n", builtin_func_name(fb) + 1);
+            break;
+        }
         if (e->as.var.kind == VAR_GLOBAL || e->as.var.kind == VAR_BUILTIN) ex_global(c, e);
         emit_var_read(c, e->as.var.kind, e->as.var.idx, depth);
         break;
+    }
     case EXPR_CALL: emit_call(c, e, depth); break;
     case EXPR_BINOP: emit_binop(c, e, depth); break;
     case EXPR_UNOP: emit_unop(c, e, depth); break;

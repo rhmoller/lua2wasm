@@ -478,6 +478,140 @@ static void ts_mark_stmt(const Stmt *s, void *ctx) {
     }
 }
 
+/* ----- read-only library tables -----
+ * In a globally closed program the stdlib can only change through the names
+ * the program writes: an assignment to a builtin's or library's name, a store
+ * into a library table, or a library table handed out as a value (`local m =
+ * math`, `setmetatable(string, ...)`, `obj:method` on it) that something could
+ * then store into. Where none of those happens, `math.floor` and `print` are
+ * the closures $stdlib_init installed for as long as the program runs, so a
+ * read of one is the builtin's closure global instead of a _G probe plus a
+ * field lookup. compute_frozen marks those: frozen_lib by global index (the
+ * library tables), frozen_builtin by builtin index (the top-level names). */
+typedef struct {
+    CG *c;
+    unsigned char *lib, *builtin;
+} Freeze;
+
+/* Thaw whatever the global / builtin `name` names. */
+static void thaw_name(Freeze *f, const char *name, size_t len) {
+    const ParseResult *pr = f->c->pr;
+    for (size_t g = 0; g < pr->globals.count; g++)
+        if (pr->globals.items[g].name_len == len && memcmp(pr->globals.items[g].name, name, len) == 0) f->lib[g] = 0;
+    int b = lookup_builtin(name, len);
+    if (b >= 0) f->builtin[b] = 0;
+}
+
+static void thaw_var(Freeze *f, VarKind kind, int idx) {
+    const ParseResult *pr = f->c->pr;
+    if (kind == VAR_GLOBAL) thaw_name(f, pr->globals.items[idx].name, pr->globals.items[idx].name_len);
+    else if (kind == VAR_BUILTIN) {
+        const char *n = builtin_name(idx);
+        thaw_name(f, n, strlen(n));
+    }
+}
+
+/* `lib.key` with a library table read only for one of its fields. */
+static int is_lib_field_read(const CG *c, const Expr *e) {
+    if (e->kind != EXPR_INDEX || e->as.index.key->kind != EXPR_STRING) return 0;
+    const Expr *t = e->as.index.table;
+    if (t->kind != EXPR_VAR || t->as.var.kind != VAR_GLOBAL) return 0;
+    const GlobalDecl *g = &c->pr->globals.items[t->as.var.idx];
+    return class_for_global(g->name, g->name_len) >= 0;
+}
+
+static void freeze_expr(const Expr *e, void *ctx) {
+    Freeze *f = ctx;
+    if (is_lib_field_read(f->c, e)) return; /* reads `lib.key`: neither escapes */
+    if (e->kind == EXPR_VAR) {
+        const ParseResult *pr = f->c->pr;
+        if (e->as.var.kind == VAR_GLOBAL) {
+            /* A library table as a value: it can be stored into from anywhere. */
+            const GlobalDecl *g = &pr->globals.items[e->as.var.idx];
+            if (class_for_global(g->name, g->name_len) >= 0) f->lib[e->as.var.idx] = 0;
+        }
+    }
+    for_each_subexpr(e, freeze_expr, ctx);
+}
+
+static void freeze_stmt(const Stmt *s, void *ctx) {
+    Freeze *f = ctx;
+    for_each_own_expr(s, freeze_expr, ctx); /* an index target's table is a value use */
+    switch (s->kind) {
+    case STMT_ASSIGN:
+        for (int i = 0; i < s->as.assign.n_targets; i++) {
+            const AssignTarget *t = &s->as.assign.targets[i];
+            if (t->kind == TGT_VAR) thaw_var(f, t->as.var.kind, t->as.var.idx);
+        }
+        break;
+    case STMT_GLOBAL:
+        for (int i = 0; i < s->as.global_decl.n_names; i++) {
+            const GlobalDecl *g = &f->c->pr->globals.items[s->as.global_decl.global_idxs[i]];
+            thaw_name(f, g->name, g->name_len);
+        }
+        break;
+    default: break;
+    }
+}
+
+static int names_var(const Expr *e, const char *name) {
+    return e->kind == EXPR_VAR && e->as.var.name_len == strlen(name) && memcmp(e->as.var.name, name, e->as.var.name_len) == 0;
+}
+
+/* Does the program mention `name` (a global or builtin) anywhere? */
+typedef struct {
+    const char *name;
+    int found;
+} Mention;
+static void mention_expr(const Expr *e, void *ctx) {
+    Mention *m = ctx;
+    if (e->kind == EXPR_VAR && e->as.var.kind != VAR_LOCAL && e->as.var.kind != VAR_UPVAL && names_var(e, m->name))
+        m->found = 1;
+    for_each_subexpr(e, mention_expr, ctx);
+}
+static void mention_stmt(const Stmt *s, void *ctx) { for_each_own_expr(s, mention_expr, ctx); }
+static int program_mentions(const ParseResult *pr, const char *name) {
+    Mention m = {.name = name};
+    walk_stmts(&pr->main_body, mention_stmt, &m);
+    for (size_t i = 0; i < pr->funcs.count && !m.found; i++) walk_stmts(&pr->funcs.items[i]->body, mention_stmt, &m);
+    return m.found;
+}
+
+static void compute_frozen(CG *c, int closed) {
+    const ParseResult *pr = c->pr;
+    int nb = builtin_count();
+    c->frozen_lib = xcalloc(pr->globals.count + 1, 1);
+    c->frozen_builtin = xcalloc((size_t)nb + 1, 1);
+    /* package.loaded holds every library table: any use of `package` thaws them all. */
+    if (!closed || program_mentions(pr, "package")) return;
+    for (size_t g = 0; g < pr->globals.count; g++)
+        c->frozen_lib[g] = class_for_global(pr->globals.items[g].name, pr->globals.items[g].name_len) >= 0;
+    for (int b = 0; b < nb; b++) c->frozen_builtin[b] = builtin_class(b) == BLT_TOPLEVEL;
+    Freeze f = {.c = c, .lib = c->frozen_lib, .builtin = c->frozen_builtin};
+    walk_stmts(&pr->main_body, freeze_stmt, &f);
+    for (size_t i = 0; i < pr->funcs.count; i++) walk_stmts(&pr->funcs.items[i]->body, freeze_stmt, &f);
+    /* Strings' metatable __index is the string table: getmetatable("") or
+     * debug.getmetatable("") hands it out. */
+    if (program_mentions(pr, "getmetatable") || program_mentions(pr, "debug")) thaw_name(&f, "string", 6);
+}
+
+/* The builtin a read of `lib.key` (e) or of a top-level name (e) is, when
+ * that name is frozen (compute_frozen); -1 otherwise. */
+int frozen_builtin_of(const CG *c, const Expr *e) {
+    if (!c->frozen_lib) return -1;
+    if (e->kind == EXPR_VAR && e->as.var.kind == VAR_BUILTIN)
+        return c->frozen_builtin[e->as.var.idx] ? e->as.var.idx : -1;
+    if (!is_lib_field_read(c, e) || !c->frozen_lib[e->as.index.table->as.var.idx]) return -1;
+    const GlobalDecl *g = &c->pr->globals.items[e->as.index.table->as.var.idx];
+    int cls = class_for_global(g->name, g->name_len);
+    const Expr *k = e->as.index.key;
+    for (int b = 0; b < builtin_count(); b++)
+        if ((int)builtin_class(b) == cls && strlen(builtin_lib_key(b)) == k->as.s.len &&
+            memcmp(builtin_lib_key(b), k->as.s.bytes, k->as.s.len) == 0 && builtin_lib_key(b)[0] != '_')
+            return b;
+    return -1;
+}
+
 /* Map a global name to a BuiltinClass if it's one of the pre-declared
  * library tables. Returns -1 otherwise. */
 static int class_for_global(const char *name, size_t name_len) {
@@ -1159,6 +1293,7 @@ int codegen_module(const ParseResult *pr, const char *src_name,
     /* Which functions run once (outline.c): a global or a pcall'd function
      * only counts when nothing can reach it by name at run time. */
     if (c.opt_int) compute_run_once(&c, pr, !escaped && !embed_api);
+    if (c.opt_int) compute_frozen(&c, !escaped && !embed_api);
     int effective_tree_shake = tree_shake || !escaped;
     int ts_removed = 0, ts_total = 0; /* for --explain: what a tree-shake leaves out */
     for (int i = 0; i < nb; i++) {
@@ -1214,6 +1349,8 @@ int codegen_module(const ParseResult *pr, const char *src_name,
     strpool_free(&c.kstrs);
     free(c.kstr_list);
     free(live);
+    free(c.frozen_lib);
+    free(c.frozen_builtin);
     free(gref);
     free_func_bindings(&c);
     free_signatures(&c);

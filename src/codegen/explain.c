@@ -705,6 +705,8 @@ void ex_record_op(CG *c, const Expr *e, int cls) {
 void ex_record_call(CG *c, const Expr *e, int cls) {
     Site *s = site_begin(c, e, SITE_CALL, cls);
     if (!s || cls == CALL_DIRECT || !c->opt_int) return;
+    /* A builtin nothing can replace is called through its closure without a lookup. */
+    if (e->kind == EXPR_CALL && frozen_builtin_of(c, e->as.call.callee) >= 0) return;
     Cause k;
     call_cause(c, e, &k);
     site_add_cause(s, &k);
@@ -866,7 +868,10 @@ static void cause_text(const Cause *k, char *why, size_t wc, char *fix, size_t f
         const char *dot = NULL;
         for (const char *q = n; *q; q++)
             if (*q == '.') dot = q;
-        snprintf(why, wc, "`%s` is a library function, looked up by name and called through its closure", n);
+        snprintf(why, wc,
+                 "`%s` is a library function the program can change (it stores into the library, uses it as a "
+                 "value, or reaches the stdlib by name), so it is looked up at each call",
+                 n);
         snprintf(fix, fc, "copy it into a local before the loop to save the lookup: `local %s = %s`", dot ? dot + 1 : n,
                  n);
         break;

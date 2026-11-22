@@ -154,3 +154,9 @@ pass	strict_global	Lua 5.5 strict globals: a free name in the scope of a global 
 pass	goto_into_scope	a goto may not jump into a local's scope: compile error at the label
 pass	global_init	`global x = v` raises when x is already defined; values first, then check+store right to left; function statements redefine builtins
 pass	hash_index_tags	hash-part lookups through tagged index entries: one-slot chains, shared tags, tag extremes, growth, rebuilds, shared shapes
+pass	frozen_lib_store	read-only stdlib: a store into string thaws it, later calls see the new function
+pass	frozen_lib_alias	read-only stdlib: `local m = math` lets m.floor = f change math.floor
+pass	frozen_lib_metatable	read-only stdlib: getmetatable("").__index.upper = f changes string.upper
+pass	frozen_builtin_assign	read-only stdlib: reassigning tostring / function type() is seen after, not before
+pass	frozen_lib_arg	read-only stdlib: a library table passed to a function can be rawset through
+pass	frozen_reads	read-only stdlib: frozen reads of library functions and builtins give the same results and errors

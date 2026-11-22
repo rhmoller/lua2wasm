@@ -46,6 +46,4 @@ tests/explain/causes.lua:13: 11. indirect-parameter: `b` is a parameter of add, 
 
 operations: 18.2% typed (2 typed, 9 checked, 0 generic)
 calls: 16.7% direct (1 direct, 5 indirect)
-table reads: 1 by constant key, 0 by integer key, 0 by computed key
-global lookups: 3, 0 in loops
 tree-shaking: on: the program names every builtin it can reach, so 70 of 96 are left out

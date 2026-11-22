@@ -287,6 +287,10 @@ typedef struct {
     /* A forced tree-shake of a program that can reach builtins by name:
      * removed builtins get stubs that raise ($builtin_removed). */
     int stub_removed;
+    /* Read-only stdlib names (module.c, compute_frozen): by global index, the
+     * library tables nothing can store into; by builtin index, the top-level
+     * builtins nothing reassigns. NULL: none (-O0, or not globally closed). */
+    unsigned char *frozen_lib, *frozen_builtin;
     char err[256];
     int ok;
 } CG;
@@ -575,6 +579,7 @@ static inline void ex_global(CG *c, const Expr *e) {
 
 /* ----- module.c ----- */
 const char *slab_ref(const char *text);
+int frozen_builtin_of(const CG *c, const Expr *e);
 int fn_frame_weight(CG *c, const LuaFunc *fn);
 
 #endif
