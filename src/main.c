@@ -82,7 +82,7 @@ static void usage(const char *prog) {
             "  -O1                 enable numeric/call specialization (default)\n"
             "  --no-dce            keep unreachable functions/globals (no dead-code elimination)\n"
             "  --force-tree-shake  prune un-named builtins even when the program uses\n"
-            "                      _G/load (unsafe: dynamic _G lookups may return nil)\n"
+            "                      _G/load (a pruned one raises an error naming it)\n"
             "  --embed-api         export the host-call ABI (lua_call/lua_get_global/...)\n"
             "                      for embedders; keeps the whole stdlib live (no tree-shake)\n"
             "  --explain[=json]    report, on stderr, the operations and calls that take a slow\n"

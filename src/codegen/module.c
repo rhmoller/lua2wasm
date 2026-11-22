@@ -374,6 +374,7 @@ typedef struct {
      * and DCE drops the runtime wholesale. Conservative: it only keeps a call an
      * exact reachability analysis would drop, never drops one it would keep. */
     int needs_runtime;
+    TreeShakeEscape esc; /* where the program escaped (the first such mention, and how many) */
 } LiveSet;
 
 static void ts_mark_expr(LiveSet *L, const Expr *e);
@@ -426,7 +427,13 @@ static void ts_mark_expr(LiveSet *L, const Expr *e) {
     if (!e) return;
     switch (e->kind) {
     case EXPR_VAR:
-        if (var_escapes(e->as.var.kind, e->as.var.name, e->as.var.name_len)) L->escaped = 1;
+        if (var_escapes(e->as.var.kind, e->as.var.name, e->as.var.name_len)) {
+            L->escaped = 1;
+            if (!L->esc.count++) {
+                L->esc.line = e->line;
+                snprintf(L->esc.name, sizeof L->esc.name, "%.*s", (int)e->as.var.name_len, e->as.var.name);
+            }
+        }
         ts_mark_var(L, e->as.var.kind, e->as.var.idx);
         break;
     case EXPR_FUNCTION: ts_mark_block(L, &e->as.func_expr.func->body); break;
@@ -485,7 +492,8 @@ static int class_for_global(const char *name, size_t name_len) {
 }
 
 static void compute_live_set(const ParseResult *pr, int n_builtins, unsigned char *live,
-                             unsigned char *gref, int *out_escaped, int *out_needs_runtime) {
+                             unsigned char *gref, int *out_escaped, int *out_needs_runtime,
+                             TreeShakeEscape *out_esc) {
     LiveSet L = {.live = live,
                  .gref = gref,
                  .n_builtins = n_builtins,
@@ -495,6 +503,7 @@ static void compute_live_set(const ParseResult *pr, int n_builtins, unsigned cha
         ts_mark_block(&L, &pr->funcs.items[i]->body);
     if (out_escaped) *out_escaped = L.escaped;
     if (out_needs_runtime) *out_needs_runtime = L.needs_runtime;
+    if (out_esc) *out_esc = L.esc;
 
     /* Strings carry an implicit metatable whose __index is the `string`
      * library, so any method-call / field-index that could land on a string
@@ -658,7 +667,26 @@ static void emit_std_handles(CG *c) {
 
 /* A function-bearing library (math/string/io/table/utf8/debug/os) in $tab:
  * its builtins, then its plain-value fields. */
-static void emit_builtin_library(CG *c, BuiltinClass cls, int nb) {
+/* Install a stub for removed builtin `key` (of library `lib`, NULL for a
+ * top-level one) into the table `tab`: a closure of $builtin_removed whose
+ * upvalue is the message its call raises. */
+static void emit_removed_stub(CG *c, const char *tab, const char *lib, const char *key) {
+    char msg[200], kb[160], val[320];
+    snprintf(msg, sizeof msg,
+             "'%s%s%s' was not compiled into this module: the program never names it, and "
+             "--force-tree-shake removed it",
+             lib ? lib : "", lib ? "." : "", key);
+    const char *m = kstr_expr(c, msg, strlen(msg), kb, sizeof kb);
+    snprintf(val, sizeof val,
+             "(struct.new $LuaClosure (ref.func $builtin_removed) (array.new_fixed $UpvalArr 1 (struct.new $Box %s))"
+             " (i32.const 256) (ref.func $fast_adapter))",
+             m);
+    emit_tab_set_str(c, tab, key, strlen(key), val);
+}
+
+/* `live`: the library's functions are compiled in (else each gets a stub,
+ * for a library a forced tree-shake removed). */
+static void emit_builtin_library(CG *c, BuiltinClass cls, int nb, const char *lib, int live) {
     wat_append(c->w, "    (local.set $tab (call $tab_new))\n");
     for (int bi = 0; bi < nb; bi++) {
         if (builtin_class(bi) != cls) continue;
@@ -669,7 +697,8 @@ static void emit_builtin_library(CG *c, BuiltinClass cls, int nb) {
          * as table keys on the library — codegen installs them
          * elsewhere on the right host objects. */
         if (key[0] == '_') continue;
-        emit_tab_set_global(c, "$tab", key, strlen(key), builtin_func_name(bi) + 1);
+        if (live) emit_tab_set_global(c, "$tab", key, strlen(key), builtin_func_name(bi) + 1);
+        else emit_removed_stub(c, "(local.get $tab)", lib, key);
     }
     if (cls == BLT_LIB_MATH) {
         emit_tab_set_str(c, "(local.get $tab)", "pi", 2,
@@ -681,7 +710,7 @@ static void emit_builtin_library(CG *c, BuiltinClass cls, int nb) {
         emit_tab_set_str(c, "(local.get $tab)", "mininteger", 10,
                          "(call $make_int (i64.const -9223372036854775808))");
     }
-    if (cls == BLT_LIB_IO) emit_std_handles(c);
+    if (cls == BLT_LIB_IO && live) emit_std_handles(c);
     if (cls == BLT_LIB_UTF8) {
         /* utf8.charpattern: the Lua-pattern string that matches one
          * UTF-8 codepoint. Binary content; strpool_add and data-segment
@@ -708,7 +737,15 @@ static void emit_library_tables(CG *c, const unsigned char *gref, int nb) {
             continue;
         }
         if (glen == 2 && memcmp(gname, "_G", 2) == 0) continue; /* installed above */
-        if (!gref[gi]) continue;                                /* tree-shake: library not referenced */
+        if (!gref[gi]) {                                        /* tree-shake: library not referenced */
+            int cls = class_for_global(gname, glen);
+            if (!c->stub_removed || cls < 0) continue;
+            char lib[32];
+            snprintf(lib, sizeof lib, "%.*s", (int)glen, gname);
+            emit_builtin_library(c, (BuiltinClass)cls, nb, lib, 0);
+            emit_tab_set_str(c, G, gname, glen, "(local.get $tab)");
+            continue;
+        }
         if (glen == 7 && memcmp(gname, "package", 7) == 0) {
             emit_package_table(c);
         } else if (glen == 9 && memcmp(gname, "coroutine", 9) == 0) {
@@ -722,7 +759,7 @@ static void emit_library_tables(CG *c, const unsigned char *gref, int nb) {
              * the same helper the live-set pass uses. */
             int cls = class_for_global(gname, glen);
             if (cls < 0) continue;
-            emit_builtin_library(c, (BuiltinClass)cls, nb);
+            emit_builtin_library(c, (BuiltinClass)cls, nb, NULL, 1);
         }
         emit_tab_set_str(c, G, gname, glen, "(local.get $tab)");
     }
@@ -938,6 +975,7 @@ static void emit_embed_api(CG *c) {
  * $builtin_type) that happen to share a Lua-visible name. */
 static void emit_builtin_globals(CG *c, const unsigned char *live, int nb) {
     wat_append(c->w, "\n  (elem declare func");
+    if (c->stub_removed) wat_append(c->w, " $builtin_removed");
     for (int i = 0; i < nb; i++) {
         if (!live[i]) continue;
         wat_appendf(c->w, " %s", builtin_func_name(i));
@@ -983,9 +1021,12 @@ static void emit_stdlib_init(CG *c, const unsigned char *live, const unsigned ch
      * leaving the original closure intact. */
     for (int bi = 0; bi < nb; bi++) {
         if (builtin_class(bi) != BLT_TOPLEVEL) continue;
-        if (!live[bi]) continue;
         const char *key = builtin_name(bi);
         if (key[0] == '_') continue; /* internal-only (e.g. _ipairs_iter) */
+        if (!live[bi]) {
+            if (c->stub_removed) emit_removed_stub(c, "(ref.as_non_null (global.get $g_globals))", NULL, key);
+            continue;
+        }
         char val[128];
         int vn = snprintf(val, sizeof(val), "(global.get $g_%s)",
                           builtin_func_name(bi) + 1);
@@ -1103,7 +1144,8 @@ int codegen_module(const ParseResult *pr, const char *src_name,
      * break dynamic _G lookups). When it observes no runtime state, $main skips
      * the eager $stdlib_init call (independent of opt; DCE then drops it). */
     int escaped = 0, needs_runtime = 0;
-    compute_live_set(pr, nb, live, gref, &escaped, &needs_runtime);
+    TreeShakeEscape esc = {0};
+    compute_live_set(pr, nb, live, gref, &escaped, &needs_runtime, &esc);
     if (embed_api) {
         /* The host-call ABI reaches any global by name and invokes arbitrary
          * Lua functions, so the whole stdlib must stay live and $g_globals must
@@ -1118,10 +1160,22 @@ int codegen_module(const ParseResult *pr, const char *src_name,
      * only counts when nothing can reach it by name at run time. */
     if (c.opt_int) compute_run_once(&c, pr, !escaped && !embed_api);
     int effective_tree_shake = tree_shake || !escaped;
+    int ts_removed = 0, ts_total = 0; /* for --explain: what a tree-shake leaves out */
+    for (int i = 0; i < nb; i++) {
+        if (builtin_name(i)[0] == '_' || builtin_lib_key(i)[0] == '_') continue;
+        ts_total++;
+        ts_removed += !live[i];
+    }
     if (!effective_tree_shake) {
         for (int i = 0; i < nb; i++) live[i] = 1;
         for (size_t i = 0; i < pr->globals.count; i++) gref[i] = 1;
     }
+    /* Forced on a program that can reach builtins by name: each removed one
+     * leaves a stub that raises a message naming it ($builtin_removed). */
+    c.stub_removed = effective_tree_shake && escaped;
+    if (c.ex) ex_tree_shake(&c, !escaped ? TS_ON : tree_shake ? TS_FORCED
+                                                              : TS_OFF,
+                            &esc, ts_removed, ts_total);
 
     /* Route the stdlib bootstrap through the append-only $tab_bootstrap_set
      * only when it pays off: the program must write no tables of its own (else

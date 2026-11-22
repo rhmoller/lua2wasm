@@ -141,6 +141,16 @@ enum { IDX_CONST,
        IDX_ARRAY,
        IDX_KEY }; /* table reads */
 typedef struct Explain Explain;
+/* Tree-shaking (module.c): on (the program is globally closed), off (it can
+ * reach builtins by name), or forced off-limits (--force-tree-shake). */
+enum { TS_ON,
+       TS_OFF,
+       TS_FORCED };
+typedef struct {
+    int line; /* the first mention of _G / _ENV / load / require */
+    char name[16];
+    int count; /* how many there are */
+} TreeShakeEscape;
 
 /* The wasm functions one Lua function compiles to. */
 typedef enum {
@@ -274,6 +284,9 @@ typedef struct {
     Explain *ex;
     SlotWhy *why_target;
     const SlotWhy *cur_why_int, *cur_why_float, *cur_why_maybe;
+    /* A forced tree-shake of a program that can reach builtins by name:
+     * removed builtins get stubs that raise ($builtin_removed). */
+    int stub_removed;
     char err[256];
     int ok;
 } CG;
@@ -546,6 +559,7 @@ void ex_record_op(CG *c, const Expr *e, int cls);
 void ex_record_call(CG *c, const Expr *e, int cls);
 void ex_record_index(CG *c, const Expr *e, int cls);
 void ex_record_global(CG *c, const Expr *e);
+void ex_tree_shake(CG *c, int state, const TreeShakeEscape *esc, int removed, int total);
 static inline void ex_op(CG *c, const Expr *e, int cls) {
     if (c->ex) ex_record_op(c, e, cls);
 }

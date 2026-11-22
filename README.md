@@ -373,8 +373,12 @@ an un-named builtin at runtime. When the program *does* open one of those escape
 hatches the full runtime is kept, so dynamic `_G["name"]` lookups still work.
 Strings are special-cased: any method call or field index keeps the `string`
 library live (it's the string metatable's `__index`). Pass `--force-tree-shake`
-to *force* pruning even when the program isn't closed (it can make dynamic `_G`
-lookups of un-named builtins return nil). As a further win, a
+to *force* pruning even when the program isn't closed: a builtin it removes is
+replaced by a stub, so a dynamic `_G` lookup of it still finds a function, whose
+call raises `'os.time' was not compiled into this module: the program never
+names it, and --force-tree-shake removed it`. `--explain` says whether
+tree-shaking is on, and when it is off, which `_G`/`_ENV`/`load`/`require`
+mention (with its line) keeps it off. As a further win, a
 program that writes no tables of its own has `_G` and the library tables populated
 by an append-only bootstrap insert, so the table grow/rehash write path is
 dead-code eliminated entirely. `--no-dce` disables the DCE pass. `--embed-api`

@@ -129,6 +129,8 @@ struct Explain {
     int n_fn;
     const void **in_loop; /* open addressing: the expressions a loop body evaluates */
     int in_loop_cap, in_loop_n;
+    int ts_state, ts_removed, ts_total; /* tree-shaking (ex_tree_shake) */
+    TreeShakeEscape ts_esc;
 };
 
 /* ----- small text helpers ----- */
@@ -723,6 +725,38 @@ void ex_record_global(CG *c, const Expr *e) {
     site_add_cause(s, &k);
 }
 
+void ex_tree_shake(CG *c, int state, const TreeShakeEscape *esc, int removed, int total) {
+    c->ex->ts_state = state;
+    c->ex->ts_esc = *esc;
+    c->ex->ts_removed = removed;
+    c->ex->ts_total = total;
+}
+
+/* The tree-shaking line: what it removed, or what keeps it from removing. */
+static void tree_shake_text(const Explain *ex, char *out, size_t cap) {
+    const TreeShakeEscape *e = &ex->ts_esc;
+    char more[48] = "";
+    if (e->count > 1) snprintf(more, sizeof more, " (and %d more)", e->count - 1);
+    switch (ex->ts_state) {
+    case TS_ON:
+        snprintf(out, cap, "on: the program names every builtin it can reach, so %d of %d are left out",
+                 ex->ts_removed, ex->ts_total);
+        break;
+    case TS_OFF:
+        snprintf(out, cap,
+                 "off: `%s` at line %d%s can reach builtins by name, so all %d are kept; "
+                 "--force-tree-shake would leave out %d",
+                 e->name, e->line, more, ex->ts_total, ex->ts_removed);
+        break;
+    default:
+        snprintf(out, cap,
+                 "forced: %d of %d builtins left out although `%s` at line %d%s can reach them by name; "
+                 "calling a removed one raises an error that names it",
+                 ex->ts_removed, ex->ts_total, e->name, e->line, more);
+        break;
+    }
+}
+
 void ex_begin(CG *c) {
     if (!codegen_explain.mode || !codegen_explain.out) return;
     c->ex = xcalloc(1, sizeof(Explain));
@@ -1057,9 +1091,18 @@ static void ex_report(CG *c) {
                     "{\"summary\":{\"operations\":{\"typed\":%d,\"checked\":%d,\"generic\":%d},"
                     "\"calls\":{\"direct\":%d,\"indirect\":%d},"
                     "\"table_reads\":{\"constant_key\":%d,\"integer_key\":%d,\"computed_key\":%d},"
-                    "\"global_lookups\":{\"total\":%d,\"in_loops\":%d}}}\n",
+                    "\"global_lookups\":{\"total\":%d,\"in_loops\":%d},",
                     ops[OPC_NATIVE], ops[OPC_TESTED], ops[OPC_GENERIC], calls[CALL_DIRECT], calls[CALL_INDIRECT],
                     idx[IDX_CONST], idx[IDX_ARRAY], idx[IDX_KEY], globals, globals_loop);
+        static const char *const TS[] = {"on", "off", "forced"};
+        wat_appendf(w, "\"tree_shaking\":{\"state\":\"%s\",\"removed\":%d,\"builtins\":%d", TS[ex->ts_state],
+                    ex->ts_removed, ex->ts_total);
+        if (ex->ts_state != TS_ON) {
+            wat_append(w, ",\"blocked_by\":");
+            json_str(w, ex->ts_esc.name);
+            wat_appendf(w, ",\"line\":%d,\"mentions\":%d", ex->ts_esc.line, ex->ts_esc.count);
+        }
+        wat_append(w, "}}}\n");
     } else {
         wat_append(w, "\n");
         if (n_ops)
@@ -1072,6 +1115,9 @@ static void ex_report(CG *c) {
             wat_appendf(w, "table reads: %d by constant key, %d by integer key, %d by computed key\n", idx[IDX_CONST],
                         idx[IDX_ARRAY], idx[IDX_KEY]);
         if (globals) wat_appendf(w, "global lookups: %d, %d in loops\n", globals, globals_loop);
+        char ts[320];
+        tree_shake_text(ex, ts, sizeof ts);
+        wat_appendf(w, "tree-shaking: %s\n", ts);
     }
     free(en);
 }

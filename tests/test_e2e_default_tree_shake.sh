@@ -78,3 +78,25 @@ if [[ "$C_SZ" -ge "$O_SZ" ]]; then
     exit 1
 fi
 echo "ok: default tree-shake fires when closed ($C_SZ B), keeps runtime for _G ($O_SZ B)"
+
+# 5. Forced tree-shake of a program that reaches builtins by name: a removed
+#    builtin is a stub whose call raises a message naming it (not a call of
+#    nil); a removed library's table holds such stubs. Unforced, the same
+#    program keeps everything and has no stubs.
+FORCED="$BUILD_DIR/dts_forced.lua"
+cat >"$FORCED" <<'LUA'
+print(pcall(_G["o" .. "s"].time))
+print(pcall(_G["to" .. "number"], "1"))
+print(type(_G.os))
+LUA
+"$BIN" --force-tree-shake "$FORCED" -o "$BUILD_DIR/dts_forced.wasm"
+FORCED_OUT="$(node --experimental-wasm-exnref "$HOST" "$BUILD_DIR/dts_forced.wasm")"
+FORCED_WANT="false	dts_forced:1: 'os.time' was not compiled into this module: the program never names it, and --force-tree-shake removed it
+false	dts_forced:2: 'tonumber' was not compiled into this module: the program never names it, and --force-tree-shake removed it
+table"
+[[ "$FORCED_OUT" == "$FORCED_WANT" ]] || { echo "FAIL: forced stubs: want:"$'\n'"$FORCED_WANT"$'\n'"got:"$'\n'"$FORCED_OUT" >&2; exit 1; }
+"$BIN" "$FORCED" -o "$BUILD_DIR/dts_unforced.wat"
+if grep -qF 'builtin_removed)' "$BUILD_DIR/dts_unforced.wat"; then
+    echo "FAIL: an unforced build installed removed-builtin stubs" >&2
+    exit 1
+fi

@@ -128,6 +128,17 @@
       (struct.get $LuaClosure $code (local.get $c)))))
   (elem declare func $fast_adapter)
 
+  ;; A builtin that --force-tree-shake removed although the program can reach
+  ;; builtins by name: codegen installs one in its place, its first upvalue
+  ;; holding the message ("'string.format' was not compiled into this module:
+  ;; ..."), and calling it raises that message instead of calling nil.
+  (func $builtin_removed (type $LuaFn)
+    (param $self (ref $LuaClosure)) (param $args (ref $ArgArr)) (result (ref $ArgArr))
+    (call $throw_at_top (ref.cast (ref $LuaString)
+      (struct.get $Box $v (array.get $UpvalArr
+        (struct.get $LuaClosure $upvals (local.get $self)) (i32.const 0)))))
+    (unreachable))
+
   ;; Call `f` with $n (<= 4) arguments for one result: the $lua_call_any of
   ;; single-value call sites. A closure goes through its fast entry with the
   ;; same frame bookkeeping; anything else (__call, a non-callable) takes the

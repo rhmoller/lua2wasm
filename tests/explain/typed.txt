@@ -4,3 +4,4 @@ nothing to report
 operations: 100.0% typed (8 typed, 0 checked, 0 generic)
 calls: 75.0% direct (3 direct, 1 indirect)
 global lookups: 1, 0 in loops
+tree-shaking: on: the program names every builtin it can reach, so 94 of 96 are left out

@@ -1,0 +1,19 @@
+lua2wasm --explain: tests/explain/open.lua
+tests/explain/open.lua:6: 1. call-result: the result of `_G.math.max(...)`, a call the compiler can't see into, is checked when used
+    1 checked operation, it runs in loops
+    at line 6, through `total`
+    fix: nothing to change; a result that doesn't change can be computed before the loop
+tests/explain/open.lua:6: 2. field-call: `_G.math.max` is a function read from a table
+    1 indirect call, it runs in loops
+    at line 6
+    fix: nothing to change; a hot helper can be a local function called directly
+tests/explain/open.lua:4: 3. field-call: `_G[...]` is a function read from a table
+    1 indirect call, none in loops
+    at line 4
+    fix: nothing to change; a hot helper can be a local function called directly
+
+operations: 0.0% typed (0 typed, 1 checked, 0 generic)
+calls: 0.0% direct (0 direct, 3 indirect)
+table reads: 2 by constant key, 0 by integer key, 1 by computed key
+global lookups: 3, 1 in loops
+tree-shaking: off: `_G` at line 4 (and 1 more) can reach builtins by name, so all 96 are kept; --force-tree-shake would leave out 78
