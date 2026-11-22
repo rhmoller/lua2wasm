@@ -135,18 +135,15 @@
         (local.set $r
           (call $call_mm1 (local.get $mm) (local.get $v) (ref.null any) (ref.null any) (i32.const 1)))
         (if (i32.eqz (ref.test (ref $LuaString) (local.get $r)))
-          (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 508) (i32.const 33)) (i32.const 0))))))
+          (then (throw $LuaError (call $raised (call $lit (i32.const 471) (i32.const 33))))))
         (return (ref.cast (ref $LuaString) (local.get $r)))))
     (if (ref.is_null (local.get $v))
-      (then (return (struct.new $LuaString
-        (array.new_data $LuaArr $str_data (i32.const 0) (i32.const 3)) (i32.const 0)))))
+      (then (return (call $lit (i32.const 0) (i32.const 3)))))
     (if (ref.test (ref $LuaBool) (local.get $v))
       (then (return (if (result (ref $LuaString))
         (struct.get $LuaBool $b (ref.cast (ref $LuaBool) (local.get $v)))
-        (then (struct.new $LuaString
-          (array.new_data $LuaArr $str_data (i32.const 3) (i32.const 4)) (i32.const 0)))
-        (else (struct.new $LuaString
-          (array.new_data $LuaArr $str_data (i32.const 7) (i32.const 5)) (i32.const 0)))))))
+        (then (call $lit (i32.const 3) (i32.const 4)))
+        (else (call $lit (i32.const 7) (i32.const 5)))))))
     (if (ref.test (ref $LuaString) (local.get $v))
       (then (return (ref.cast (ref $LuaString) (local.get $v)))))
     (if (call $is_int (local.get $v))
@@ -154,23 +151,21 @@
     (if (call $is_float (local.get $v))
       (then (return (struct.new $LuaString
         (call $float_to_bytes (call $as_float (local.get $v))) (i32.const 0)))))
-    ;; tables and functions: "type: 0x<addr>". The data segment layout (see
-    ;; codegen) is: niltruefalse<float>numberstringtablefunction...
-    ;;               0    3    7   12     19    25   31   36
-    ;; Tables use their unique $id so distinct tables stringify distinctly,
-    ;; matching reference. Closures have no per-object id, so they share a
-    ;; constant address (the "function:" prefix is what callers check; their
-    ;; mutual distinctness is a documented minor gap).
+    ;; tables and functions: "type: 0x<addr>", the type name from the literal
+    ;; slab (LITERAL_SLAB in src/codegen/module.c). Tables use their unique $id
+    ;; so distinct tables stringify distinctly, matching reference. Closures
+    ;; have no per-object id, so they share a constant address (the
+    ;; "function:" prefix is what callers check; their mutual distinctness is
+    ;; a documented minor gap).
     (if (ref.test (ref $LuaTable) (local.get $v))
       (then (return (call $obj_addr_string (call $objtypename (local.get $v))
         (struct.get $LuaTable $id (ref.cast (ref $LuaTable) (local.get $v)))))))   ;; "table" or __name
     (if (ref.test (ref $LuaClosure) (local.get $v))
       (then (return (call $obj_addr_string
-        (array.new_data $LuaArr $str_data (i32.const 36) (i32.const 8))
+        (array.new_data $LuaArr $str_data (i32.const 29) (i32.const 8))
         (call $host_obj_id (local.get $v))))))   ;; "function"
     ;; Unknown type: nil placeholder so we never trap.
-    (struct.new $LuaString
-      (array.new_data $LuaArr $str_data (i32.const 0) (i32.const 3)) (i32.const 0)))
+    (call $lit (i32.const 0) (i32.const 3)))
 
   ;; Per Lua, `..` only accepts string or number operands directly;
   ;; anything else falls through to $arith_mm with $g_mkey_concat in
@@ -454,7 +449,7 @@
                      (param $b anyref) (param $sb (ref null $LuaArr)) (param $n i64) (result anyref)
     (local $bs (ref $LuaBufStr)) (local $buf (ref null $StrBuf))
     (if (i64.gt_u (local.get $n) (i64.const 2147483647))
-      (then (call $throw_lit (i32.const 297) (i32.const 9))))     ;; "too large"
+      (then (call $throw_lit (i32.const 260) (i32.const 9))))     ;; "too large"
     (if (ref.test (ref $LuaBufStr) (local.get $a))
       (then
         (local.set $bs (ref.cast (ref $LuaBufStr) (local.get $a)))
@@ -599,15 +594,15 @@
   (func $bytes_of_lit (param $idx i32) (result (ref $LuaArr))
     (block $r (result (ref $LuaArr))
       (if (i32.eq (local.get $idx) (i32.const 0))
-        (then (br $r (array.new_data $LuaArr $str_data (i32.const 19) (i32.const 6)))))
+        (then (br $r (array.new_data $LuaArr $str_data (i32.const 12) (i32.const 6)))))
       (if (i32.eq (local.get $idx) (i32.const 1))
-        (then (br $r (array.new_data $LuaArr $str_data (i32.const 25) (i32.const 6)))))
+        (then (br $r (array.new_data $LuaArr $str_data (i32.const 18) (i32.const 6)))))
       (if (i32.eq (local.get $idx) (i32.const 2))
-        (then (br $r (array.new_data $LuaArr $str_data (i32.const 31) (i32.const 5)))))
+        (then (br $r (array.new_data $LuaArr $str_data (i32.const 24) (i32.const 5)))))
       (if (i32.eq (local.get $idx) (i32.const 3))
-        (then (br $r (array.new_data $LuaArr $str_data (i32.const 36) (i32.const 8)))))
+        (then (br $r (array.new_data $LuaArr $str_data (i32.const 29) (i32.const 8)))))
       (if (i32.eq (local.get $idx) (i32.const 7))
-        (then (br $r (array.new_data $LuaArr $str_data (i32.const 44) (i32.const 7)))))
+        (then (br $r (array.new_data $LuaArr $str_data (i32.const 37) (i32.const 7)))))
       (if (i32.eq (local.get $idx) (i32.const 19))
         (then (br $r (array.new_data $LuaArr $str_data (i32.const 0) (i32.const 3)))))   ;; nil
       ;; Every caller passes one of the constants above (0/1/2/3/7/19, the

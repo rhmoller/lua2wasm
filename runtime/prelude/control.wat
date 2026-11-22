@@ -10,19 +10,13 @@
   ;; Raise "bad 'for' <what> (number expected, got <type>)" at the loop's own
   ;; line. $off/$len address the "bad 'for' <what> (" prefix in the slab.
   (func $for_error (param $v anyref) (param $off i32) (param $len i32) (param $line i32)
-    (throw $LuaError (call $raised (call $prefix_error_msg
-      (ref.as_non_null (global.get $g_src_name))
-      (local.get $line)
-      (ref.cast (ref $LuaString) (call $lua_concat
-        (call $lua_concat
-          (struct.new $LuaString
-            (array.new_data $LuaArr $str_data (local.get $off) (local.get $len)) (i32.const 0))
-          (struct.new $LuaString
-            (array.new_data $LuaArr $str_data (i32.const 950) (i32.const 21)) (i32.const 0)))
-        (call $lua_concat
-          (struct.new $LuaString (call $basic_type_bytes (local.get $v)) (i32.const 0))
-          (struct.new $LuaString
-            (array.new_data $LuaArr $str_data (i32.const 1207) (i32.const 1)) (i32.const 0)))))))))
+    (call $throw_msg_at
+      (call $str_cat3
+        (call $str_cat (call $lit (local.get $off) (local.get $len))
+                       (call $lit (i32.const 876) (i32.const 21)))   ;; "number expected, got "
+        (struct.new $LuaString (call $basic_type_bytes (local.get $v)) (i32.const 0))
+        (call $lit (i32.const 1136) (i32.const 1)))   ;; ")"
+      (local.get $line)))
 
   ;; The limit of an integer numeric-for (Lua's forlimit): any value is
   ;; accepted as long as it converts to a number (numeric strings included).
@@ -36,7 +30,7 @@
     (local $c anyref) (local $f f64) (local $p i64)
     (local.set $c (call $coerce_num (local.get $lim)))
     (if (ref.is_null (local.get $c))
-      (then (call $for_error (local.get $lim) (i32.const 1149) (i32.const 17) (local.get $line))))
+      (then (call $for_error (local.get $lim) (i32.const 1078) (i32.const 17) (local.get $line))))
     (if (call $is_int (local.get $c))
       (then (local.set $p (call $as_int (local.get $c))))
       (else
@@ -78,7 +72,7 @@
         (local.set $i (call $as_int (local.get $init)))
         (local.set $s (call $as_int (local.get $step)))
         (if (i64.eqz (local.get $s))
-          (then (call $throw_lit_at (i32.const 75) (i32.const 18) (local.get $line))))
+          (then (call $throw_lit_at (i32.const 44) (i32.const 18) (local.get $line))))
         (call $for_limit (local.get $lim) (local.get $i) (local.get $s) (local.get $line))
         (local.set $skip)
         (local.set $p)
@@ -86,18 +80,18 @@
         (return)))
     (local.set $c (call $coerce_num (local.get $lim)))
     (if (ref.is_null (local.get $c))
-      (then (call $for_error (local.get $lim) (i32.const 1149) (i32.const 17) (local.get $line))))
+      (then (call $for_error (local.get $lim) (i32.const 1078) (i32.const 17) (local.get $line))))
     (local.set $fl (call $as_float (local.get $c)))
     (local.set $c (call $coerce_num (local.get $step)))
     (if (ref.is_null (local.get $c))
-      (then (call $for_error (local.get $step) (i32.const 1166) (i32.const 16) (local.get $line))))
+      (then (call $for_error (local.get $step) (i32.const 1095) (i32.const 16) (local.get $line))))
     (local.set $fs (call $as_float (local.get $c)))
     (local.set $c (call $coerce_num (local.get $init)))
     (if (ref.is_null (local.get $c))
-      (then (call $for_error (local.get $init) (i32.const 1182) (i32.const 25) (local.get $line))))
+      (then (call $for_error (local.get $init) (i32.const 1111) (i32.const 25) (local.get $line))))
     (local.set $fi (call $as_float (local.get $c)))
     (if (f64.eq (local.get $fs) (f64.const 0))
-      (then (call $throw_lit_at (i32.const 75) (i32.const 18) (local.get $line))))
+      (then (call $throw_lit_at (i32.const 44) (i32.const 18) (local.get $line))))
     (call $make_float (local.get $fi))
     (call $make_float (local.get $fl))
     (call $make_float (local.get $fs))
@@ -134,20 +128,12 @@
     (if (i32.eqz (call $lua_truthy (local.get $v))) (then (return)))
     (if (ref.is_null (call $get_metamethod (local.get $v)
                        (ref.as_non_null (global.get $g_mkey_close))))
-      (then (throw $LuaError (call $raised (call $prefix_error_msg
-        (ref.as_non_null (global.get $g_src_name))
-        (local.get $line)
-        (ref.cast (ref $LuaString) (call $lua_concat
-          (call $lua_concat
-            (struct.new $LuaString   ;; "variable '"
-              (array.new_data $LuaArr $str_data (i32.const 1082) (i32.const 9)) (i32.const 0))
-            (struct.new $LuaString (array.new_fixed $LuaArr 1 (i32.const 39)) (i32.const 0)))
-          (call $lua_concat
-            (call $lua_concat (local.get $name)
-              (struct.new $LuaString   ;; "' "
-                (array.new_fixed $LuaArr 2 (i32.const 39) (i32.const 32)) (i32.const 0)))
-            (struct.new $LuaString   ;; "got a non-closable value"
-              (array.new_data $LuaArr $str_data (i32.const 1091) (i32.const 24)) (i32.const 0)))))))))))
+      (then (call $throw_msg_at
+        (call $str_cat3
+          (call $lit (i32.const 1008) (i32.const 10))   ;; "variable '"
+          (local.get $name)
+          (call $lit (i32.const 1018) (i32.const 26)))   ;; "' got a non-closable value"
+        (local.get $line)))))
 
   ;; Append a value to the to-be-closed stack after validating it at the
   ;; declaration (nil/false accepted and stored, but never closed).
@@ -173,16 +159,11 @@
                  (ref.is_null (call $get_metamethod (local.get $mm)
                                 (ref.as_non_null (global.get $g_mkey_call)))))
       (then
-        (local.set $msg (ref.cast (ref $LuaString) (call $lua_concat
-          (call $lua_concat
-            (struct.new $LuaString   ;; "attempt to call a "
-              (array.new_data $LuaArr $str_data (i32.const 1231) (i32.const 18)) (i32.const 0))
-            (struct.new $LuaString (call $objtypename (local.get $mm)) (i32.const 0)))
-          (struct.new $LuaString   ;; " value (metamethod 'close')"
-            (array.new_data $LuaArr $str_data (i32.const 1249) (i32.const 27)) (i32.const 0)))))
-        (if (local.get $line)
-          (then (local.set $msg (call $prefix_error_msg
-            (ref.as_non_null (global.get $g_src_name)) (local.get $line) (local.get $msg)))))
+        (local.set $msg (call $str_cat3
+          (call $lit (i32.const 1160) (i32.const 18))   ;; "attempt to call a "
+          (struct.new $LuaString (call $objtypename (local.get $mm)) (i32.const 0))
+          (call $lit (i32.const 1178) (i32.const 27))))   ;; " value (metamethod 'close')"
+        (if (local.get $line) (then (call $throw_msg_at (local.get $msg) (local.get $line))))
         (throw $LuaError (call $raised (local.get $msg)))))
     (drop (call $lua_call_any (local.get $mm)
       (if (result (ref $ArgArr)) (ref.is_null (local.get $err))

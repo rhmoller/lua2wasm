@@ -250,7 +250,7 @@
   (func $lua_tabset_sk (param $tv anyref) (param $k (ref $LuaString)) (param $v anyref)
     (local $t (ref $LuaTable)) (local $full i32) (local $i i32) (local $mt (ref null $LuaTable))
     (if (i32.eqz (ref.test (ref $LuaTable) (local.get $tv)))
-      (then (call $throw_lit (i32.const 237) (i32.const 24))))   ;; "attempt to index a value"
+      (then (call $throw_lit (i32.const 200) (i32.const 24))))   ;; "attempt to index a value"
     (local.set $t (ref.cast (ref $LuaTable) (local.get $tv)))
     (local.set $full (struct.get $LuaString $hash (local.get $k)))
     (local.set $mt (struct.get $LuaTable $meta (local.get $t)))
@@ -282,7 +282,7 @@
   ;; the caller's source line so user code sees a real message instead
   ;; of a wasm ref.cast trap.
   (func $lua_index (param $v anyref) (param $k anyref) (param $line i32) (result anyref)
-    (local $err anyref) (local $tab anyref)
+    (local $tab anyref)
     (if (ref.test (ref $LuaTable) (local.get $v))
       (then (return (call $tab_get
         (ref.cast (ref $LuaTable) (local.get $v)) (local.get $k)))))
@@ -301,15 +301,10 @@
             (ref.cast (ref $LuaTable) (local.get $tab)) (local.get $k)))))
         (return (ref.null any))))
     ;; Other types (nil, number, boolean, ...): "attempt to index a value",
-    ;; matching the write path ($lua_tabset) and rawget. We carry the index
-    ;; expression's own source line ($line) rather than the topmost frame's,
-    ;; so build the message directly instead of via $throw_lit.
-    (local.set $err (struct.new $LuaString
-      (array.new_data $LuaArr $str_data (i32.const 237) (i32.const 24)) (i32.const 0)))
-    (throw $LuaError (call $raised (call $prefix_error_msg
-      (ref.as_non_null (global.get $g_src_name))
-      (local.get $line)
-      (ref.cast (ref $LuaString) (local.get $err))))))
+    ;; matching the write path ($lua_tabset) and rawget, at the index
+    ;; expression's own source line ($line) rather than the topmost frame's.
+    (call $throw_lit_at (i32.const 200) (i32.const 24) (local.get $line))
+    (unreachable))
 
   (func $get_metamethod (param $v anyref) (param $key (ref $LuaString)) (result anyref)
     (local $t (ref $LuaTable)) (local $mt (ref null $LuaTable))
@@ -326,7 +321,7 @@
   (func $lua_tabset_ik (param $tv anyref) (param $k i64) (param $v anyref)
     (local $t (ref $LuaTable))
     (if (i32.eqz (ref.test (ref $LuaTable) (local.get $tv)))
-      (then (call $throw_lit (i32.const 237) (i32.const 24))))   ;; "attempt to index a value"
+      (then (call $throw_lit (i32.const 200) (i32.const 24))))   ;; "attempt to index a value"
     (local.set $t (ref.cast (ref $LuaTable) (local.get $tv)))
     (if (ref.is_null (struct.get $LuaTable $meta (local.get $t)))
       (then (call $tab_set_ik (local.get $t) (local.get $k) (local.get $v)) (return)))
@@ -351,7 +346,7 @@
   (func $lua_tabset_sk_f (param $tv anyref) (param $k (ref $LuaString)) (param $f f64)
     (local $t (ref $LuaTable)) (local $full i32) (local $i i32) (local $mt (ref null $LuaTable))
     (if (i32.eqz (ref.test (ref $LuaTable) (local.get $tv)))
-      (then (call $throw_lit (i32.const 237) (i32.const 24))))   ;; "attempt to index a value"
+      (then (call $throw_lit (i32.const 200) (i32.const 24))))   ;; "attempt to index a value"
     (local.set $t (ref.cast (ref $LuaTable) (local.get $tv)))
     (local.set $full (struct.get $LuaString $hash (local.get $k)))
     (local.set $mt (struct.get $LuaTable $meta (local.get $t)))
@@ -378,7 +373,7 @@
   (func $lua_tabset_ik_f (param $tv anyref) (param $k i64) (param $f f64)
     (local $t (ref $LuaTable))
     (if (i32.eqz (ref.test (ref $LuaTable) (local.get $tv)))
-      (then (call $throw_lit (i32.const 237) (i32.const 24))))   ;; "attempt to index a value"
+      (then (call $throw_lit (i32.const 200) (i32.const 24))))   ;; "attempt to index a value"
     (local.set $t (ref.cast (ref $LuaTable) (local.get $tv)))
     (if (i32.eqz (ref.is_null (struct.get $LuaTable $meta (local.get $t))))
       (then (call $lua_tabset (local.get $tv) (call $make_int (local.get $k)) (call $make_float (local.get $f)))
@@ -514,7 +509,7 @@
       ;; value's metatable (rare; objects with __index/__newindex but no
       ;; backing table). For now require a table.
       (if (i32.eqz (ref.test (ref $LuaTable) (local.get $v)))
-        (then (call $throw_lit (i32.const 237) (i32.const 24))))   ;; "attempt to index a value"
+        (then (call $throw_lit (i32.const 200) (i32.const 24))))   ;; "attempt to index a value"
       (local.set $t (ref.cast (ref $LuaTable) (local.get $v)))
       ;; No metatable -> always a raw set (the common case; skips the presence
       ;; check entirely).
@@ -542,5 +537,5 @@
       (local.set $v (local.get $mm))
       (local.set $depth (i32.add (local.get $depth) (i32.const 1)))
       (if (i32.gt_s (local.get $depth) (i32.const 200))
-        (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 541) (i32.const 42)) (i32.const 0))))))
+        (then (throw $LuaError (call $raised (call $lit (i32.const 504) (i32.const 42))))))
       (br $top))))

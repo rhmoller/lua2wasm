@@ -190,9 +190,9 @@
               (call $args_at (local.get $args) (i32.const 3))))))
     ;; Initial position must be >= 1 and final position <= #s ("out of bounds").
     (if (i64.lt_s (local.get $posi) (i64.const 1))
-      (then (call $throw_lit (i32.const 846) (i32.const 13))))   ;; "out of bounds"
+      (then (call $throw_lit (i32.const 772) (i32.const 13))))   ;; "out of bounds"
     (if (i64.gt_s (local.get $posj) (i64.extend_i32_s (local.get $n)))
-      (then (call $throw_lit (i32.const 846) (i32.const 13))))   ;; "out of bounds"
+      (then (call $throw_lit (i32.const 772) (i32.const 13))))   ;; "out of bounds"
     (if (i64.gt_s (local.get $posi) (local.get $posj))
       (then (return (global.get $g_empty_args))))
     (local.set $i (i32.wrap_i64 (local.get $posi)))
@@ -204,7 +204,7 @@
       (local.set $w (call $utf8_decode_step
         (local.get $bytes) (local.get $p) (local.get $lax)))
       (if (i32.eqz (local.get $w))
-        (then (call $throw_lit (i32.const 190) (i32.const 18))))   ;; "invalid UTF-8 code"
+        (then (call $throw_lit (i32.const 153) (i32.const 18))))   ;; "invalid UTF-8 code"
       (local.set $p (i32.add (local.get $p) (local.get $w)))
       (local.set $count (i32.add (local.get $count) (i32.const 1)))
       (br $lp1)))
@@ -264,13 +264,13 @@
     (local.set $w (call $utf8_decode_step
       (local.get $bytes) (local.get $n) (i32.const 0)))
     (if (i32.eqz (local.get $w))
-      (then (call $throw_lit (i32.const 190) (i32.const 18))))   ;; "invalid UTF-8 code"
+      (then (call $throw_lit (i32.const 153) (i32.const 18))))   ;; "invalid UTF-8 code"
     ;; A continuation byte right after the codepoint is a malformed sequence.
     (local.set $next (i32.add (local.get $n) (local.get $w)))
     (if (i32.lt_s (local.get $next) (local.get $n_bytes))
       (then (if (call $utf8_iscont
                   (array.get_u $LuaArr (local.get $bytes) (local.get $next)))
-        (then (call $throw_lit (i32.const 190) (i32.const 18))))))   ;; "invalid UTF-8 code"
+        (then (call $throw_lit (i32.const 153) (i32.const 18))))))   ;; "invalid UTF-8 code"
     (local.set $out (array.new $ArgArr (ref.null any) (i32.const 2)))
     (array.set $ArgArr (local.get $out) (i32.const 0)
       (call $make_int (i64.extend_i32_s
@@ -292,7 +292,7 @@
     (if (i32.gt_s (array.len (local.get $bytes)) (i32.const 0))
       (then (if (call $utf8_iscont
                   (array.get_u $LuaArr (local.get $bytes) (i32.const 0)))
-        (then (call $throw_lit (i32.const 190) (i32.const 18))))))   ;; "invalid UTF-8 code"
+        (then (call $throw_lit (i32.const 153) (i32.const 18))))))   ;; "invalid UTF-8 code"
     (array.new_fixed $ArgArr 3
       ;; Inline closure for the iter — drops $g_builtin_utf8_codes_iter
       ;; from the live set when utf8.codes is unreferenced.
@@ -330,7 +330,7 @@
           ;; A multi-byte slot that is itself a continuation byte means the
           ;; located position is mid-codepoint (malformed / lone tail).
           (if (call $utf8_iscont (array.get_u $LuaArr (local.get $bytes) (local.get $p)))
-            (then (call $throw_lit (i32.const 859) (i32.const 39))))   ;; "initial position is a continuation byte"
+            (then (call $throw_lit (i32.const 785) (i32.const 39))))   ;; "initial position is a continuation byte"
           (block $sd (loop $sl
           (br_if $sd (i32.ge_s (i32.add (local.get $e) (i32.const 1)) (local.get $len)))
           (br_if $sd (i32.eqz (call $utf8_iscont
@@ -372,7 +372,7 @@
           (i64.ge_s (local.get $posi) (i64.const 1))
           (i64.le_s (i64.sub (local.get $posi) (i64.const 1))
                     (i64.extend_i32_s (local.get $len)))))
-      (then (call $throw_lit (i32.const 837) (i32.const 22))))   ;; "position out of bounds"
+      (then (call $throw_lit (i32.const 763) (i32.const 22))))   ;; "position out of bounds"
     (local.set $p (i32.wrap_i64 (i64.sub (local.get $posi) (i64.const 1))))  ;; 0-based
 
     ;; n == 0: walk back to the start of the codepoint containing byte $p.
@@ -392,7 +392,7 @@
     (if (i32.lt_s (local.get $p) (local.get $len))
       (then (if (call $utf8_iscont
                   (array.get_u $LuaArr (local.get $bytes) (local.get $p)))
-        (then (call $throw_lit (i32.const 859) (i32.const 39))))))   ;; "initial position is a continuation byte"
+        (then (call $throw_lit (i32.const 785) (i32.const 39))))))   ;; "initial position is a continuation byte"
 
     (if (i64.lt_s (local.get $n) (i64.const 0))
       (then
@@ -457,10 +457,10 @@
     (if (i32.eqz (i32.and (i64.ge_s (local.get $posi) (i64.const 1))
                           (i64.le_s (i64.sub (local.get $posi) (i64.const 1))
                                     (i64.extend_i32_s (local.get $n)))))
-      (then (call $throw_lit (i32.const 846) (i32.const 13))))   ;; "out of bounds"
+      (then (call $throw_lit (i32.const 772) (i32.const 13))))   ;; "out of bounds"
     (if (i32.eqz (i64.lt_s (i64.sub (local.get $posj) (i64.const 1))
                            (i64.extend_i32_s (local.get $n))))
-      (then (call $throw_lit (i32.const 846) (i32.const 13))))   ;; "out of bounds"
+      (then (call $throw_lit (i32.const 772) (i32.const 13))))   ;; "out of bounds"
     (local.set $p (i32.wrap_i64 (i64.sub (local.get $posi) (i64.const 1))))    ;; 0-based start
     (local.set $end (i32.wrap_i64 (i64.sub (local.get $posj) (i64.const 1))))  ;; 0-based last
     (block $done (loop $lp
@@ -500,12 +500,12 @@
       ;; extended (5/6-byte) UTF-8; reject out of range before truncating.
       (if (i32.or (i64.lt_s (local.get $cp) (i64.const 0))
                   (i64.gt_s (local.get $cp) (i64.const 0x7FFFFFFF)))
-        (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 155) (i32.const 18)) (i32.const 0))))))
+        (then (throw $LuaError (call $raised (call $lit (i32.const 118) (i32.const 18))))))
       (local.set $w (call $utf8_encode
         (local.get $buf) (local.get $pos)
         (i32.wrap_i64 (local.get $cp)) (i32.const 1)))
       (if (i32.lt_s (local.get $w) (i32.const 0))
-        (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 155) (i32.const 18)) (i32.const 0))))))
+        (then (throw $LuaError (call $raised (call $lit (i32.const 118) (i32.const 18))))))
       (local.set $pos (i32.add (local.get $pos) (local.get $w)))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $lp)))

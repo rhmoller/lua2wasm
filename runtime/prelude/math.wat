@@ -16,7 +16,7 @@
   ;; string yields a float result, matching reference's lua_isinteger check.
   (func $throw_number_expected (param $v anyref)
     (call $throw_at_top (ref.cast (ref $LuaString) (call $lua_concat
-      (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 950) (i32.const 21)) (i32.const 0))
+      (call $lit (i32.const 876) (i32.const 21))
       (struct.new $LuaString (call $basic_type_bytes (local.get $v)) (i32.const 0))))))
   (func $as_float_co (param $v anyref) (result f64)
     (local $c anyref)
@@ -51,7 +51,7 @@
             (i32.and
               (f64.ge (local.get $f) (f64.const -9223372036854775808.0))
               (f64.lt (local.get $f) (f64.const  9223372036854775808.0))))))
-      (then (call $throw_lit (i32.const 985) (i32.const 36)) (unreachable)))   ;; "number has no integer representation"
+      (then (call $throw_lit (i32.const 911) (i32.const 36)) (unreachable)))   ;; "number has no integer representation"
     (i64.trunc_f64_s (local.get $f)))
 
   ;; Convert an already-floored/ceiled float to a Lua integer when it lands
@@ -172,7 +172,7 @@
       (then
         (local.set $iy (call $as_int (local.get $b)))
         (if (i64.eqz (local.get $iy))
-          (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 455) (i32.const 24)) (i32.const 0))))))
+          (then (throw $LuaError (call $raised (call $lit (i32.const 418) (i32.const 24))))))
         (return (array.new_fixed $ArgArr 1
           (call $make_int (i64.rem_s (call $as_int (local.get $a))
                                       (local.get $iy)))))))
@@ -343,7 +343,7 @@
       (then (return (array.new_fixed $ArgArr 1
               (call $make_int (call $rng_next))))))
     (if (i64.gt_s (local.get $lo) (local.get $hi))
-      (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 355) (i32.const 13)) (i32.const 0))))))
+      (then (throw $LuaError (call $raised (call $lit (i32.const 318) (i32.const 13))))))
     ;; range = hi - lo + 1; pick uniform via mod (good enough for our
     ;; purposes; the bias is < 1/2^32 for any range < 2^32).
     (local.set $range (i64.add (i64.sub (local.get $hi) (local.get $lo)) (i64.const 1)))
@@ -429,7 +429,7 @@
   (func $builtin_math_min_f (type $LuaFn1) (param $self (ref $LuaClosure))
     (param $a0 anyref) (param $a1 anyref) (param $a2 anyref) (param $a3 anyref) (param $n i32) (result anyref)
     (local $best anyref)
-    (if (i32.eqz (local.get $n)) (then (call $throw_lit (i32.const 620) (i32.const 14))))   ;; "value expected"
+    (if (i32.eqz (local.get $n)) (then (call $throw_lit (i32.const 546) (i32.const 14))))   ;; "value expected"
     (local.set $best (local.get $a0))
     (if (i32.gt_s (local.get $n) (i32.const 1))
       (then (if (call $lua_lt_raw (local.get $a1) (local.get $best)) (then (local.set $best (local.get $a1))))))
@@ -441,7 +441,7 @@
   (func $builtin_math_max_f (type $LuaFn1) (param $self (ref $LuaClosure))
     (param $a0 anyref) (param $a1 anyref) (param $a2 anyref) (param $a3 anyref) (param $n i32) (result anyref)
     (local $best anyref)
-    (if (i32.eqz (local.get $n)) (then (call $throw_lit (i32.const 620) (i32.const 14))))   ;; "value expected"
+    (if (i32.eqz (local.get $n)) (then (call $throw_lit (i32.const 546) (i32.const 14))))   ;; "value expected"
     (local.set $best (local.get $a0))
     (if (i32.gt_s (local.get $n) (i32.const 1))
       (then (if (call $lua_lt_raw (local.get $best) (local.get $a1)) (then (local.set $best (local.get $a1))))))

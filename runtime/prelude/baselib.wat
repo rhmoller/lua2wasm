@@ -17,16 +17,12 @@
   ;; global already holds a value (false included), as in reference Lua.
   (func $global_init (param $key (ref $LuaString)) (param $v anyref) (param $line i32)
     (if (i32.eqz (ref.is_null (call $tab_get (ref.as_non_null (global.get $g_globals)) (local.get $key))))
-      (then (throw $LuaError (call $raised (call $prefix_error_msg
-        (ref.as_non_null (global.get $g_src_name))
-        (local.get $line)
-        (ref.cast (ref $LuaString) (call $lua_concat
-          (call $lua_concat
-            (struct.new $LuaString   ;; "global '"
-              (array.new_data $LuaArr $str_data (i32.const 1306) (i32.const 8)) (i32.const 0))
-            (local.get $key))
-          (struct.new $LuaString   ;; "' already defined"
-            (array.new_data $LuaArr $str_data (i32.const 1314) (i32.const 17)) (i32.const 0)))))))))
+      (then (call $throw_msg_at
+        (call $str_cat3
+          (call $lit (i32.const 1235) (i32.const 8))   ;; "global '"
+          (local.get $key)
+          (call $lit (i32.const 1243) (i32.const 17)))   ;; "' already defined"
+        (local.get $line))))
     (call $tab_set (ref.as_non_null (global.get $g_globals)) (local.get $key) (local.get $v)))
   ;; Shared metatable for all strings: {__index = string}. Built lazily by
   ;; $get_string_mt the first time getmetatable() sees a string.
@@ -147,7 +143,7 @@
   (func $builtin_pcall (type $LuaFn)
     (param $self (ref $LuaClosure)) (param $args (ref $ArgArr)) (result (ref $ArgArr))
     (if (i32.eqz (array.len (local.get $args)))
-      (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 620) (i32.const 14)) (i32.const 0))))))
+      (then (throw $LuaError (call $raised (call $lit (i32.const 546) (i32.const 14))))))
     (call $protected_call (array.get $ArgArr (local.get $args) (i32.const 0))
       (call $args_slice (local.get $args) (i32.const 1)) (ref.null any)))
 
@@ -159,7 +155,7 @@
     (local $msgh anyref)
     (local.set $msgh (call $args_at (local.get $args) (i32.const 1)))
     (if (i32.eqz (ref.test (ref $LuaClosure) (local.get $msgh)))
-      (then (call $throw_lit (i32.const 1042) (i32.const 17))))   ;; "function expected"
+      (then (call $throw_lit (i32.const 968) (i32.const 17))))   ;; "function expected"
     (call $protected_call (array.get $ArgArr (local.get $args) (i32.const 0))
       (call $args_slice (local.get $args) (i32.const 2)) (local.get $msgh)))
 
@@ -253,7 +249,7 @@
         (then (return (array.new_fixed $ArgArr 1
                 (call $make_int (i64.extend_i32_u
                   (call $str_length (ref.cast (ref $LuaString) (local.get $v)))))))))))
-    (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 698) (i32.const 24)) (i32.const 0))))
+    (throw $LuaError (call $raised (call $lit (i32.const 624) (i32.const 24))))
     (global.get $g_empty_args))
 
   ;; rawset(t, k, v): table write without consulting __newindex.
@@ -265,15 +261,15 @@
     (local.set $t (call $args_at (local.get $args) (i32.const 0)))
     (local.set $k (call $args_at (local.get $args) (i32.const 1)))
     (if (i32.eqz (ref.test (ref $LuaTable) (local.get $t)))
-      (then (call $throw_lit (i32.const 237) (i32.const 24))))   ;; "attempt to index a value"
+      (then (call $throw_lit (i32.const 200) (i32.const 24))))   ;; "attempt to index a value"
     (if (ref.is_null (local.get $k))
-      (then (call $throw_lit (i32.const 261) (i32.const 18))))   ;; "table index is nil"
+      (then (call $throw_lit (i32.const 224) (i32.const 18))))   ;; "table index is nil"
     ;; NaN check: a float key whose value != itself.
     (if (call $is_float (local.get $k))
       (then
         (local.set $f (call $as_float (local.get $k)))
         (if (f64.ne (local.get $f) (local.get $f))
-          (then (call $throw_lit (i32.const 279) (i32.const 18))))))   ;; "table index is NaN"
+          (then (call $throw_lit (i32.const 242) (i32.const 18))))))   ;; "table index is NaN"
     (call $tab_set
       (ref.cast (ref $LuaTable) (local.get $t))
       (local.get $k)
@@ -287,7 +283,7 @@
     (local $t anyref)
     (local.set $t (call $args_at (local.get $args) (i32.const 0)))
     (if (i32.eqz (ref.test (ref $LuaTable) (local.get $t)))
-      (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 684) (i32.const 14)) (i32.const 0))))))
+      (then (throw $LuaError (call $raised (call $lit (i32.const 610) (i32.const 14))))))
     (array.new_fixed $ArgArr 1
       (call $tab_get_raw
         (ref.cast (ref $LuaTable) (local.get $t))
@@ -309,7 +305,7 @@
     (param $self (ref $LuaClosure)) (param $args (ref $ArgArr)) (result (ref $ArgArr))
     (local $sel anyref) (local $bytes (ref $LuaArr)) (local $n i32) (local $idx i32)
     (local.set $n (array.len (local.get $args)))
-    (if (i32.eqz (local.get $n)) (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 620) (i32.const 14)) (i32.const 0))))))
+    (if (i32.eqz (local.get $n)) (then (throw $LuaError (call $raised (call $lit (i32.const 546) (i32.const 14))))))
     (local.set $sel (call $args_at (local.get $args) (i32.const 0)))
     (if (ref.test (ref $LuaString) (local.get $sel))
       (then
@@ -327,7 +323,7 @@
       (then (local.set $idx (i32.add (i32.sub (local.get $n) (i32.const 1))
                                       (i32.add (local.get $idx) (i32.const 1))))))
     (if (i32.lt_s (local.get $idx) (i32.const 1))
-      (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 155) (i32.const 18)) (i32.const 0))))))
+      (then (throw $LuaError (call $raised (call $lit (i32.const 118) (i32.const 18))))))
     (call $args_slice (local.get $args) (local.get $idx)))
 
   (func $builtin_type (type $LuaFn)
@@ -336,16 +332,7 @@
     ;; an implicit nil. assert(not pcall(type)) in the upstream suite
     ;; relies on this.
     (if (i32.eqz (array.len (local.get $args)))
-      (then (throw $LuaError (call $raised (call $prefix_error_msg
-        (ref.as_non_null (global.get $g_src_name))
-        (if (result i32) (i32.gt_s (global.get $call_depth) (i32.const 0))
-          (then (array.get $LineArr
-                  (ref.as_non_null (global.get $call_lines))
-                  (i32.sub (global.get $call_depth) (i32.const 1))))
-          (else (i32.const 0)))
-        (struct.new $LuaString
-          (array.new_data $LuaArr $str_data
-            (i32.const 93) (i32.const 36)) (i32.const 0)))))))
+      (then (call $throw_msg_at (call $lit (i32.const 62) (i32.const 36)) (call $top_line))))
     ;; type() ignores __name (it reports the basic type); $objtypename, used
     ;; by tostring and error messages, is the __name-aware variant.
     (array.new_fixed $ArgArr 1 (call $basic_type_name (call $args_at (local.get $args) (i32.const 0)))))
@@ -364,7 +351,7 @@
       (call $lua_tostring (call $args_at (local.get $args) (i32.const 0)))))
   (func $builtin_tostring_f (type $LuaFn1) (param $self (ref $LuaClosure))
     (param $a0 anyref) (param $a1 anyref) (param $a2 anyref) (param $a3 anyref) (param $n i32) (result anyref)
-    (if (i32.eqz (local.get $n)) (then (call $throw_lit (i32.const 620) (i32.const 14))))   ;; "value expected"
+    (if (i32.eqz (local.get $n)) (then (call $throw_lit (i32.const 546) (i32.const 14))))   ;; "value expected"
     (call $lua_tostring (local.get $a0)))
 
   ;; tonumber(v [, base])
@@ -402,7 +389,7 @@
     ;; Explicit base must be in [2, 36] (reference raises "base out of range").
     (if (i32.or (i32.lt_s (local.get $base) (i32.const 2))
                 (i32.gt_s (local.get $base) (i32.const 36)))
-      (then (call $throw_lit (i32.const 820) (i32.const 17))))   ;; "base out of range"
+      (then (call $throw_lit (i32.const 746) (i32.const 17))))   ;; "base out of range"
     ;; With an explicit base, only strings are parsed; non-strings yield nil.
     (if (i32.eqz (ref.test (ref $LuaString) (local.get $v)))
       (then (return (array.new_fixed $ArgArr 1 (ref.null any)))))
@@ -446,7 +433,7 @@
         ;; first hash entry (reference luaH_next).
         (local.set $idx (call $tab_find (local.get $t) (local.get $k)))
         (if (i32.lt_s (local.get $idx) (i32.const 0))
-          (then (call $throw_lit (i32.const 1021) (i32.const 21))))   ;; "invalid key to 'next'"
+          (then (call $throw_lit (i32.const 947) (i32.const 21))))   ;; "invalid key to 'next'"
         (local.set $idx (i32.add (local.get $idx) (i32.const 1)))
         (br $hash_phase))
       ;; Scan the array part from slot $idx for the next non-hole.
@@ -600,12 +587,12 @@
     (local $t (ref $LuaTable)) (local $cur (ref null $LuaTable))
     ;; arg #1 must be a table (was an illegal-cast trap for strings/etc.).
     (if (i32.eqz (ref.test (ref $LuaTable) (local.get $arg0)))
-      (then (call $throw_lit (i32.const 684) (i32.const 14))))   ;; "table expected"
+      (then (call $throw_lit (i32.const 610) (i32.const 14))))   ;; "table expected"
     (local.set $t (ref.cast (ref $LuaTable) (local.get $arg0)))
     ;; arg #2 must be nil or a table.
     (if (i32.and (i32.eqz (ref.is_null (local.get $mt)))
                  (i32.eqz (ref.test (ref $LuaTable) (local.get $mt))))
-      (then (call $throw_lit (i32.const 684) (i32.const 14))))   ;; "table expected"
+      (then (call $throw_lit (i32.const 610) (i32.const 14))))   ;; "table expected"
     ;; Protect: if the existing metatable carries __metatable, error.
     (local.set $cur (struct.get $LuaTable $meta (local.get $t)))
     (if (i32.eqz (ref.is_null (local.get $cur)))
@@ -613,7 +600,7 @@
         (if (i32.eqz (ref.is_null
               (call $tab_get_raw (ref.as_non_null (local.get $cur))
                 (ref.as_non_null (global.get $g_mkey_metatable)))))
-          (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 634) (i32.const 35)) (i32.const 0))))))))
+          (then (throw $LuaError (call $raised (call $lit (i32.const 560) (i32.const 35))))))))
     (if (ref.is_null (local.get $mt))
       (then (struct.set $LuaTable $meta (local.get $t) (ref.null $LuaTable)))
       (else (struct.set $LuaTable $meta (local.get $t)
@@ -633,8 +620,7 @@
     (call $tab_bootstrap_set (local.get $mt)
       (ref.as_non_null (global.get $g_mkey_index))
       (call $tab_get (ref.as_non_null (global.get $g_globals))
-        (struct.new $LuaString
-          (array.new_data $LuaArr $str_data (i32.const 25) (i32.const 6)) (i32.const 0))))   ;; "string"
+        (call $lit (i32.const 18) (i32.const 6))))   ;; "string"
     (global.set $g_string_mt (local.get $mt))
     (local.get $mt))
 
@@ -680,14 +666,11 @@
     (local $cached anyref) (local $loader anyref) (local $r anyref)
     (local $key_pkg (ref $LuaString)) (local $key_loaded (ref $LuaString))
     (local $key_preload (ref $LuaString))
-    (local $err anyref) (local $idx i32)
     (local.set $name (call $args_at (local.get $args) (i32.const 0)))
     (if (i32.eqz (ref.test (ref $LuaString) (local.get $name)))
-      (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 669) (i32.const 15)) (i32.const 0))))))
+      (then (throw $LuaError (call $raised (call $lit (i32.const 595) (i32.const 15))))))
     ;; Fetch package, package.loaded, package.preload from _G.
-    (local.set $key_pkg (struct.new $LuaString
-      (array.new_data $LuaArr $str_data
-        (i32.const 0) (i32.const 0)) (i32.const 0)))   ;; placeholder; rebuilt below
+    (local.set $key_pkg (call $lit (i32.const 0) (i32.const 0)))   ;; placeholder; rebuilt below
     ;; Build the lookup keys via $int_to_bytes is overkill — easier to
     ;; reuse $g_globals's existing dispatch by name. We allocate fresh
     ;; $LuaStrings here (no constant slots for "package"/"loaded"/
@@ -719,24 +702,11 @@
       (ref.cast (ref $LuaString) (local.get $name))))
     (if (ref.is_null (local.get $loader))
       (then
-        ;; Build "module '<name>' not loaded" and prefix with caller's
-        ;; source line so the user sees what's missing and where.
-        (local.set $err (call $lua_concat
-          (call $lua_concat
-            (struct.new $LuaString (array.new_data $LuaArr $str_data
-              (i32.const 135) (i32.const 8)) (i32.const 0))
-            (local.get $name))
-          (struct.new $LuaString (array.new_data $LuaArr $str_data
-            (i32.const 143) (i32.const 12)) (i32.const 0))))
-        (local.set $idx (i32.sub (global.get $call_depth) (i32.const 1)))
-        (if (i32.ge_s (local.get $idx) (i32.const 0))
-          (then (local.set $err (call $prefix_error_msg
-            (ref.as_non_null (global.get $g_src_name))
-            (array.get $LineArr
-              (ref.as_non_null (global.get $call_lines))
-              (local.get $idx))
-            (ref.cast (ref $LuaString) (local.get $err))))))
-        (throw $LuaError (call $raised (local.get $err)))))
+        ;; "module '<name>' not loaded", at the caller's line.
+        (call $throw_at_top (call $str_cat3
+          (call $lit (i32.const 98) (i32.const 8))   ;; "module '"
+          (ref.cast (ref $LuaString) (local.get $name))
+          (call $lit (i32.const 106) (i32.const 12))))))   ;; "' not loaded"
     ;; Call loader(name).
     (local.set $r (call $args_first
       (call $lua_call_any (local.get $loader)

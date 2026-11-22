@@ -38,7 +38,7 @@
     ;; below this cap — the host stack size is a runtime-config concern.
     (global.set $stack_cost (i32.add (global.get $stack_cost) (local.get $weight)))
     (if (i32.gt_s (global.get $stack_cost) (global.get $stack_budget))
-      (then (call $throw_lit (i32.const 971) (i32.const 14))))   ;; "stack overflow"
+      (then (call $throw_lit (i32.const 897) (i32.const 14))))   ;; "stack overflow"
     (if (i32.ge_s (global.get $call_depth) (array.len (ref.as_non_null (global.get $call_lines))))
       (then (call $grow_call_frames)))
     (array.set $LineArr (ref.as_non_null (global.get $call_lines))
@@ -84,7 +84,7 @@
           (array.get $LineArr (local.get $weights) (local.get $idx))) (local.get $weight)))
         (array.set $LineArr (local.get $weights) (local.get $idx) (local.get $weight))
         (if (i32.gt_s (global.get $stack_cost) (global.get $stack_budget))
-          (then (call $throw_lit (i32.const 971) (i32.const 14)))))))   ;; "stack overflow"
+          (then (call $throw_lit (i32.const 897) (i32.const 14)))))))   ;; "stack overflow"
 
   ;; --- closure dispatch + multi-value helpers ---
   (func $lua_call (param $closure (ref $LuaClosure)) (param $args (ref $ArgArr))
@@ -196,12 +196,7 @@
       (local.set $mm (call $get_metamethod (local.get $v)
                        (ref.as_non_null (global.get $g_mkey_call))))
       (if (ref.is_null (local.get $mm))
-        (then (throw $LuaError
-          (call $raised (call $prefix_error_msg
-            (ref.as_non_null (global.get $g_src_name))
-            (local.get $line)
-            (struct.new $LuaString
-              (array.new_data $LuaArr $str_data (i32.const 93) (i32.const 36)) (i32.const 0)))))))
+        (then (call $throw_lit_at (i32.const 62) (i32.const 36) (local.get $line))))   ;; "attempt to call a non-function value"
       ;; Prepend the original callee so __call sees `self`.
       (local.set $args (call $merge_args
         (array.new_fixed $ArgArr 1 (local.get $v))
@@ -209,12 +204,8 @@
       (local.set $v (local.get $mm))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br_if $resolve (i32.lt_s (local.get $i) (i32.const 200))))
-    (throw $LuaError
-      (call $raised (call $prefix_error_msg
-        (ref.as_non_null (global.get $g_src_name))
-        (local.get $line)
-        (struct.new $LuaString
-          (array.new_data $LuaArr $str_data (i32.const 93) (i32.const 36)) (i32.const 0))))))
+    (call $throw_lit_at (i32.const 62) (i32.const 36) (local.get $line))   ;; "attempt to call a non-function value"
+    (unreachable))
 
   (func $args_first (param $args (ref $ArgArr)) (result anyref)
     (if (result anyref) (i32.eqz (array.len (local.get $args)))

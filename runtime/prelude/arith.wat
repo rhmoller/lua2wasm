@@ -28,7 +28,7 @@
     (if (ref.is_null (local.get $mm))
       (then (local.set $mm (call $get_metamethod (local.get $b) (local.get $key)))))
     (if (ref.is_null (local.get $mm))
-      (then (call $throw_lit (i32.const 208) (i32.const 29))))   ;; "attempt to perform arithmetic"
+      (then (call $throw_lit (i32.const 171) (i32.const 29))))   ;; "attempt to perform arithmetic"
     (call $call_mm1 (local.get $mm) (local.get $a) (local.get $b) (ref.null any) (i32.const 2)))
 
   (func $lua_add (param $a anyref) (param $b anyref) (result anyref)
@@ -137,7 +137,7 @@
         ;; unrepresentable") never fires. Subtraction in wasm wraps, so
         ;; INT64_MIN // -1 → INT64_MIN, exactly like real-Lua's overflow.
         (if (i64.eqz (local.get $bi))
-          (then (call $throw_lit (i32.const 430) (i32.const 25))))   ;; "attempt to divide by zero"
+          (then (call $throw_lit (i32.const 393) (i32.const 25))))   ;; "attempt to divide by zero"
         (if (i64.eq (local.get $bi) (i64.const -1))
           (then (return (call $make_int
             (i64.sub (i64.const 0) (local.get $ai))))))
@@ -174,7 +174,7 @@
         ;; on INT64_MIN/-1 doesn't trap on every engine but is implementation-
         ;; defined; explicit short-circuit is portable).
         (if (i64.eqz (local.get $bi))
-          (then (call $throw_lit (i32.const 455) (i32.const 24))))   ;; "attempt to perform 'n%0'"
+          (then (call $throw_lit (i32.const 418) (i32.const 24))))   ;; "attempt to perform 'n%0'"
         (if (i64.eq (local.get $bi) (i64.const -1))
           (then (return (call $make_int (i64.const 0)))))
         (local.set $r  (i64.rem_s (local.get $ai) (local.get $bi)))
@@ -319,7 +319,7 @@
     (local.set $mm (call $get_metamethod (local.get $a)
       (ref.as_non_null (global.get $g_mkey_bnot))))
     (if (ref.is_null (local.get $mm))
-      (then (call $throw_lit (i32.const 208) (i32.const 29))))   ;; "attempt to perform arithmetic"
+      (then (call $throw_lit (i32.const 171) (i32.const 29))))   ;; "attempt to perform arithmetic"
     (call $call_mm1 (local.get $mm) (local.get $a) (local.get $a) (ref.null any) (i32.const 2)))
 
   (func $lua_neg (param $a anyref) (result anyref)
@@ -333,7 +333,7 @@
     (local.set $mm (call $get_metamethod (local.get $a)
       (ref.as_non_null (global.get $g_mkey_unm))))
     (if (ref.is_null (local.get $mm))
-      (then (call $throw_lit (i32.const 208) (i32.const 29))))   ;; "attempt to perform arithmetic"
+      (then (call $throw_lit (i32.const 171) (i32.const 29))))   ;; "attempt to perform arithmetic"
     ;; Per spec the metamethod is called with (a, a) for backward-compat.
     (call $call_mm1 (local.get $mm) (local.get $a) (local.get $a) (ref.null any) (i32.const 2)))
 
@@ -361,7 +361,7 @@
     (local.set $mm (call $get_metamethod (local.get $a)
       (ref.as_non_null (global.get $g_mkey_len))))
     (if (ref.is_null (local.get $mm))
-      (then (call $throw_lit (i32.const 237) (i32.const 24))))   ;; "attempt to index a value" (closest available)
+      (then (call $throw_lit (i32.const 200) (i32.const 24))))   ;; "attempt to index a value" (closest available)
     (call $call_mm1 (local.get $mm) (local.get $a) (ref.null any) (ref.null any) (i32.const 1)))
 
   ;; --- comparison ---
@@ -633,27 +633,25 @@
   ;; operands share a type name, else "attempt to compare <T1> with <T2>".
   ;; Type names honour __name (via $objtypename). The file:line prefix is added
   ;; by $throw_at_top. Carved from the "attempt to compare two values" literal
-  ;; (offset 479): "attempt to compare " (19), "attempt to compare two " (23),
-  ;; " values" (7 from offset 501); " with " is built inline.
+  ;; (all from the slab's "attempt to compare two values"): "attempt to
+  ;; compare " (19), "attempt to compare two " (23), " values" (7); " with " is
+  ;; built inline.
   (func $throw_compare_error (param $a anyref) (param $b anyref)
     (local $ta (ref $LuaArr)) (local $tb (ref $LuaArr))
     (local.set $ta (call $objtypename (local.get $a)))
     (local.set $tb (call $objtypename (local.get $b)))
     (if (call $str_eq (struct.new $LuaString (local.get $ta) (i32.const 0))
                       (struct.new $LuaString (local.get $tb) (i32.const 0)))
-      (then (call $throw_at_top (ref.cast (ref $LuaString) (call $lua_concat
-        (call $lua_concat
-          (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 479) (i32.const 23)) (i32.const 0))
-          (struct.new $LuaString (local.get $ta) (i32.const 0)))
-        (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 501) (i32.const 7)) (i32.const 0)))))))
-    (call $throw_at_top (ref.cast (ref $LuaString) (call $lua_concat
-      (call $lua_concat
-        (call $lua_concat
-          (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 479) (i32.const 19)) (i32.const 0))
-          (struct.new $LuaString (local.get $ta) (i32.const 0)))
-        (struct.new $LuaString (array.new_fixed $LuaArr 6
-          (i32.const 32) (i32.const 119) (i32.const 105) (i32.const 116) (i32.const 104) (i32.const 32)) (i32.const 0)))  ;; " with "
-      (struct.new $LuaString (local.get $tb) (i32.const 0))))))
+      (then (call $throw_at_top (call $str_cat3
+        (call $lit (i32.const 442) (i32.const 23))   ;; "attempt to compare two "
+        (struct.new $LuaString (local.get $ta) (i32.const 0))
+        (call $lit (i32.const 464) (i32.const 7))))))   ;; " values"
+    (call $throw_at_top (call $str_cat3
+      (call $str_cat (call $lit (i32.const 442) (i32.const 19))   ;; "attempt to compare "
+                     (struct.new $LuaString (local.get $ta) (i32.const 0)))
+      (struct.new $LuaString (array.new_fixed $LuaArr 6
+        (i32.const 32) (i32.const 119) (i32.const 105) (i32.const 116) (i32.const 104) (i32.const 32)) (i32.const 0))   ;; " with "
+      (struct.new $LuaString (local.get $tb) (i32.const 0)))))
 
   (func $lua_lt_raw (param $a anyref) (param $b anyref) (result i32)
     (if (i32.and
@@ -694,7 +692,7 @@
   (func $idiv_floor (param $a i64) (param $b i64) (result i64)
     (local $q i64)
     (if (i64.eqz (local.get $b))
-      (then (call $throw_lit (i32.const 430) (i32.const 25)) (unreachable)))  ;; divide by zero
+      (then (call $throw_lit (i32.const 393) (i32.const 25)) (unreachable)))  ;; divide by zero
     (if (i64.eq (local.get $b) (i64.const -1))
       (then (return (i64.sub (i64.const 0) (local.get $a)))))
     (local.set $q (i64.div_s (local.get $a) (local.get $b)))
@@ -708,7 +706,7 @@
   (func $imod_floor (param $a i64) (param $b i64) (result i64)
     (local $r i64)
     (if (i64.eqz (local.get $b))
-      (then (call $throw_lit (i32.const 455) (i32.const 24)) (unreachable)))  ;; 'n%0'
+      (then (call $throw_lit (i32.const 418) (i32.const 24)) (unreachable)))  ;; 'n%0'
     (if (i64.eq (local.get $b) (i64.const -1))
       (then (return (i64.const 0))))
     (local.set $r (i64.rem_s (local.get $a) (local.get $b)))

@@ -35,12 +35,12 @@
     ;; Only the 2- and 3-argument forms exist (the 1-arg/4+-arg cases used to
     ;; trap or silently drop arguments).
     (if (i32.ne (array.len (local.get $args)) (i32.const 3))
-      (then (call $throw_lit (i32.const 925) (i32.const 25))))   ;; "wrong number of arguments"
+      (then (call $throw_lit (i32.const 851) (i32.const 25))))   ;; "wrong number of arguments"
     ;; 3-arg form: position must be in [1, #t+1].
     (local.set $pos (i32.wrap_i64 (call $as_int_co (call $args_at (local.get $args) (i32.const 1)))))
     (if (i32.or (i32.lt_s (local.get $pos) (i32.const 1))
                 (i32.gt_s (local.get $pos) (i32.add (local.get $n) (i32.const 1))))
-      (then (call $throw_lit (i32.const 837) (i32.const 22))))   ;; "position out of bounds"
+      (then (call $throw_lit (i32.const 763) (i32.const 22))))   ;; "position out of bounds"
     (local.set $v (call $args_at (local.get $args) (i32.const 2)))
     ;; Fast path: when the sequence is exactly the array part (no metatable,
     ;; n == $alen, and the value is non-nil so the last slot stays non-nil)
@@ -97,7 +97,7 @@
     (if (i32.ne (local.get $pos) (local.get $n))
       (then (if (i32.or (i32.lt_s (local.get $pos) (i32.const 1))
                         (i32.gt_s (local.get $pos) (i32.add (local.get $n) (i32.const 1))))
-        (then (call $throw_lit (i32.const 837) (i32.const 22))))))   ;; "position out of bounds"
+        (then (call $throw_lit (i32.const 763) (i32.const 22))))))   ;; "position out of bounds"
     ;; Fast path: the sequence is exactly the array part (no metatable,
     ;; n == $alen) with the removal point inside it. The shift-down is one
     ;; memmove on $arr, then we shrink the part (and trim any holes that end
@@ -176,7 +176,7 @@
       (local.set $k (i32.add (local.get $k) (i32.const 1)))
       (br $size)))
     (if (i64.gt_u (local.get $total) (i64.const 2147483647))
-      (then (call $throw_lit (i32.const 297) (i32.const 9))))     ;; "too large"
+      (then (call $throw_lit (i32.const 260) (i32.const 9))))     ;; "too large"
     (local.set $out (array.new $LuaArr (i32.const 0) (i32.wrap_i64 (local.get $total))))
     (local.set $k (i32.sub (local.get $i) (i32.const 1)))
     (block $done (loop $lp
@@ -232,7 +232,7 @@
     (local.set $bld (call $builder_take))
     (local.set $acc (call $tab_get (local.get $t) (ref.i31 (local.get $i))))
     (if (i32.eqz (call $is_concatable (local.get $acc)))
-      (then (call $throw_lit (i32.const 785) (i32.const 35))))
+      (then (call $throw_lit (i32.const 711) (i32.const 35))))
     (local.set $eb (call $str_bytes (call $lua_tostring (local.get $acc))))
     (call $builder_append (local.get $bld) (local.get $eb)
       (i32.const 0) (array.len (local.get $eb)))
@@ -241,7 +241,7 @@
       (br_if $done (i32.gt_s (local.get $k) (local.get $j)))
       (local.set $elem (call $tab_get (local.get $t) (ref.i31 (local.get $k))))
       (if (i32.eqz (call $is_concatable (local.get $elem)))
-        (then (call $throw_lit (i32.const 785) (i32.const 35))))
+        (then (call $throw_lit (i32.const 711) (i32.const 35))))
       ;; Guard an i32 byte-length overflow before the builder's array.new can
       ;; trap, matching $lua_concat's catchable "too large".
       (local.set $eb (call $str_bytes (call $lua_tostring (local.get $elem))))
@@ -249,7 +249,7 @@
             (i32.add (struct.get $Builder $len (local.get $bld))
               (i32.add (array.len (local.get $sepb)) (array.len (local.get $eb))))
             (i32.const 0))
-        (then (call $throw_lit (i32.const 297) (i32.const 9))))    ;; "too large"
+        (then (call $throw_lit (i32.const 260) (i32.const 9))))    ;; "too large"
       (call $builder_append (local.get $bld) (local.get $sepb)
         (i32.const 0) (array.len (local.get $sepb)))
       (call $builder_append (local.get $bld) (local.get $eb)
@@ -294,7 +294,7 @@
         (br_if $iscan (i32.eqz
           (call $cmp_lt (local.get $cmp) (local.get $ai) (local.get $pivot))))
         (if (i32.eq (local.get $i) (local.get $upm1))
-          (then (call $throw_lit (i32.const 1115) (i32.const 34))))
+          (then (call $throw_lit (i32.const 1044) (i32.const 34))))
         (br $iloop)))
       ;; --j while pivot < a[j]
       (block $jscan (loop $jloop
@@ -303,7 +303,7 @@
         (br_if $jscan (i32.eqz
           (call $cmp_lt (local.get $cmp) (local.get $pivot) (local.get $aj))))
         (if (i32.lt_s (local.get $j) (local.get $i))
-          (then (call $throw_lit (i32.const 1115) (i32.const 34))))
+          (then (call $throw_lit (i32.const 1044) (i32.const 34))))
         (br $jloop)))
       ;; i < j ? swap a[i],a[j] and continue : stop
       (br_if $done (i32.ge_s (local.get $i) (local.get $j)))
@@ -390,7 +390,7 @@
         (if (i32.eqz (ref.is_null (local.get $cmparg)))
           (then
             (if (i32.eqz (ref.test (ref $LuaClosure) (local.get $cmparg)))
-              (then (call $throw_lit (i32.const 1042) (i32.const 17))))   ;; "function expected"
+              (then (call $throw_lit (i32.const 968) (i32.const 17))))   ;; "function expected"
             (local.set $cmp (ref.cast (ref $LuaClosure) (local.get $cmparg)))))))
     (local.set $n (call $tab_len (local.get $t)))
     (if (i32.gt_s (local.get $n) (i32.const 1))
@@ -524,10 +524,10 @@
     (local $n anyref) (local $v i64)
     (local.set $n (call $tab_get_raw (local.get $t) (global.get $g_key_n)))
     (if (i32.eqz (call $is_int (local.get $n)))
-      (then (call $throw_lit_at (i32.const 1276) (i32.const 30) (local.get $line))))
+      (then (call $throw_lit_at (i32.const 1205) (i32.const 30) (local.get $line))))
     (local.set $v (call $as_int (local.get $n)))
     (if (i64.gt_u (local.get $v) (i64.const 1073741823))
-      (then (call $throw_lit_at (i32.const 1276) (i32.const 30) (local.get $line))))
+      (then (call $throw_lit_at (i32.const 1205) (i32.const 30) (local.get $line))))
     (i32.wrap_i64 (local.get $v)))
 
   ;; `...` as a value list: t[1..t.n]. Expanding more values than reference
@@ -537,7 +537,7 @@
     (local.set $tab (ref.cast (ref $LuaTable) (local.get $t)))
     (local.set $n (call $vararg_count (local.get $tab) (local.get $line)))
     (if (i32.gt_u (local.get $n) (i32.const 1000000))
-      (then (call $throw_lit_at (i32.const 971) (i32.const 14) (local.get $line))))   ;; "stack overflow"
+      (then (call $throw_lit_at (i32.const 897) (i32.const 14) (local.get $line))))   ;; "stack overflow"
     (if (i32.eqz (local.get $n)) (then (return (global.get $g_empty_args))))
     (local.set $out (array.new $ArgArr (ref.null any) (local.get $n)))
     (loop $lp

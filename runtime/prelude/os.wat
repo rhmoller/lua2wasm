@@ -16,12 +16,12 @@
     (if (ref.is_null (local.get $v))
       (then
         (if (local.get $has_def) (then (return (local.get $def))))
-        (call $throw_lit (i32.const 898) (i32.const 27))))   ;; "field missing in date table"
+        (call $throw_lit (i32.const 824) (i32.const 27))))   ;; "field missing in date table"
     ;; Present field must be an integer (or an integral float in i64 range).
     ;; A fractional/out-of-range float or non-number is a catchable error,
     ;; not an uncatchable i64.trunc_f64_s trap (os.time{year=1e20} crashed).
     (if (i32.eqz (call $try_to_int (local.get $v)))
-      (then (call $throw_lit (i32.const 1059) (i32.const 23))))   ;; "field is not an integer"
+      (then (call $throw_lit (i32.const 985) (i32.const 23))))   ;; "field is not an integer"
     (call $as_int_unchecked (local.get $v)))
 
   (func $builtin_os_time (type $LuaFn)
@@ -35,15 +35,15 @@
     ;; sec]} interpreted as LOCAL time. year/month/day are required; hour
     ;; defaults to 12, min/sec to 0 (matching reference).
     (if (i32.eqz (ref.test (ref $LuaTable) (local.get $arg)))
-      (then (call $throw_lit (i32.const 684) (i32.const 14))))   ;; "table expected"
+      (then (call $throw_lit (i32.const 610) (i32.const 14))))   ;; "table expected"
     (local.set $t (ref.cast (ref $LuaTable) (local.get $arg)))
     (array.new_fixed $ArgArr 1 (call $make_int (call $host_os_time_table
-      (call $os_date_field (local.get $t) (i32.const 306) (i32.const 4) (i64.const 0) (i32.const 0))   ;; year
-      (call $os_date_field (local.get $t) (i32.const 310) (i32.const 5) (i64.const 0) (i32.const 0))   ;; month
-      (call $os_date_field (local.get $t) (i32.const 315) (i32.const 3) (i64.const 0) (i32.const 0))   ;; day
-      (call $os_date_field (local.get $t) (i32.const 318) (i32.const 4) (i64.const 12) (i32.const 1))  ;; hour
-      (call $os_date_field (local.get $t) (i32.const 322) (i32.const 3) (i64.const 0) (i32.const 1))   ;; min
-      (call $os_date_field (local.get $t) (i32.const 325) (i32.const 3) (i64.const 0) (i32.const 1)))))) ;; sec
+      (call $os_date_field (local.get $t) (i32.const 269) (i32.const 4) (i64.const 0) (i32.const 0))   ;; year
+      (call $os_date_field (local.get $t) (i32.const 273) (i32.const 5) (i64.const 0) (i32.const 0))   ;; month
+      (call $os_date_field (local.get $t) (i32.const 278) (i32.const 3) (i64.const 0) (i32.const 0))   ;; day
+      (call $os_date_field (local.get $t) (i32.const 281) (i32.const 4) (i64.const 12) (i32.const 1))  ;; hour
+      (call $os_date_field (local.get $t) (i32.const 285) (i32.const 3) (i64.const 0) (i32.const 1))   ;; min
+      (call $os_date_field (local.get $t) (i32.const 288) (i32.const 3) (i64.const 0) (i32.const 1)))))) ;; sec
 
   (func $builtin_os_clock (type $LuaFn)
     (param $self (ref $LuaClosure)) (param $args (ref $ArgArr)) (result (ref $ArgArr))
@@ -81,7 +81,7 @@
     (param $self (ref $LuaClosure)) (param $args (ref $ArgArr)) (result (ref $ArgArr))
     (local $written i32)
     (if (i32.eqz (array.len (local.get $args)))
-      (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 669) (i32.const 15)) (i32.const 0))))))
+      (then (throw $LuaError (call $raised (call $lit (i32.const 595) (i32.const 15))))))
     (local.set $written
       (call $host_os_getenv (call $args_at (local.get $args) (i32.const 0))))
     (if (i32.lt_s (local.get $written) (i32.const 0))
@@ -140,17 +140,16 @@
     ;; Table case: read 9 LE i32s from $fmt_buf.
     (local.set $buf (ref.as_non_null (global.get $fmt_buf)))
     (local.set $tab (call $tab_new))
-    (call $os_date_set_int (local.get $tab) (local.get $buf) (i32.const 306) (i32.const 4) (i32.const 0))
-    (call $os_date_set_int (local.get $tab) (local.get $buf) (i32.const 310) (i32.const 5) (i32.const 1))
-    (call $os_date_set_int (local.get $tab) (local.get $buf) (i32.const 315) (i32.const 3) (i32.const 2))
-    (call $os_date_set_int (local.get $tab) (local.get $buf) (i32.const 318) (i32.const 4) (i32.const 3))
-    (call $os_date_set_int (local.get $tab) (local.get $buf) (i32.const 322) (i32.const 3) (i32.const 4))
-    (call $os_date_set_int (local.get $tab) (local.get $buf) (i32.const 325) (i32.const 3) (i32.const 5))
-    (call $os_date_set_int (local.get $tab) (local.get $buf) (i32.const 328) (i32.const 4) (i32.const 6))
-    (call $os_date_set_int (local.get $tab) (local.get $buf) (i32.const 332) (i32.const 4) (i32.const 7))
+    (call $os_date_set_int (local.get $tab) (local.get $buf) (i32.const 269) (i32.const 4) (i32.const 0))
+    (call $os_date_set_int (local.get $tab) (local.get $buf) (i32.const 273) (i32.const 5) (i32.const 1))
+    (call $os_date_set_int (local.get $tab) (local.get $buf) (i32.const 278) (i32.const 3) (i32.const 2))
+    (call $os_date_set_int (local.get $tab) (local.get $buf) (i32.const 281) (i32.const 4) (i32.const 3))
+    (call $os_date_set_int (local.get $tab) (local.get $buf) (i32.const 285) (i32.const 3) (i32.const 4))
+    (call $os_date_set_int (local.get $tab) (local.get $buf) (i32.const 288) (i32.const 3) (i32.const 5))
+    (call $os_date_set_int (local.get $tab) (local.get $buf) (i32.const 291) (i32.const 4) (i32.const 6))
+    (call $os_date_set_int (local.get $tab) (local.get $buf) (i32.const 295) (i32.const 4) (i32.const 7))
     (call $tab_set (local.get $tab)
-      (struct.new $LuaString
-        (array.new_data $LuaArr $str_data (i32.const 336) (i32.const 5)) (i32.const 0))
+      (call $lit (i32.const 299) (i32.const 5))
       (call $lua_bool_to_ref
         (i32.wrap_i64 (call $pack_read_int (local.get $buf)
                         (i32.const 32) (i32.const 4) (i32.const 1)))))

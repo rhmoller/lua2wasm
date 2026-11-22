@@ -84,7 +84,7 @@ static MunitResult test_string_in_data_segment(const MunitParameter params[], vo
     munit_assert_true(ok);
     const char *s = wat_cstr(&w);
     /* The built-in literal prefix still heads $str_data. */
-    munit_assert_not_null(strstr(s, "niltruefalse<float>numberstringtablefunctionboolean"));
+    munit_assert_not_null(strstr(s, "niltruefalsenumberstringtablefunctionboolean"));
     /* A short literal is hoisted into an immutable global with inline bytes and
      * a precomputed FNV-1a hash, not placed in $str_data. */
     munit_assert_null(strstr(s, "hello\""));

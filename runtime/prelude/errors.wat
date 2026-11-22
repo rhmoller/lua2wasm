@@ -30,8 +30,7 @@
     (if (i32.eqz (ref.is_null (local.get $h)))
       (then
         (if (i32.ge_u (global.get $msgh_nest) (global.get $msgh_max_nest))
-          (then (return (struct.new $LuaString
-            (array.new_data $LuaArr $str_data (i32.const 1208) (i32.const 23)) (i32.const 0)))))
+          (then (return (call $lit (i32.const 1137) (i32.const 23)))))
         (local.set $outer (i32.eqz (global.get $msgh_nest)))
         (global.set $msgh_nest (i32.add (global.get $msgh_nest) (i32.const 1)))
         (if (local.get $outer)
@@ -52,8 +51,7 @@
         (if (local.get $reraised)
           (then (throw $LuaError (local.get $e))))))   ;; rethrow: raised by the handler
     (if (result anyref) (ref.is_null (local.get $e))
-      (then (struct.new $LuaString
-              (array.new_data $LuaArr $str_data (i32.const 768) (i32.const 17)) (i32.const 0)))
+      (then (call $lit (i32.const 694) (i32.const 17)))
       (else (local.get $e))))
 
   ;; Build "<src>:<line>: <msg>" as a new $LuaString.
@@ -89,6 +87,24 @@
       (local.get $msg_b) (i32.const 0) (array.len (local.get $msg_b)))
     (struct.new $LuaString (local.get $out) (i32.const 0)))
 
+  ;; The literal ($off, $len) of the slab at the head of $str_data as a
+  ;; string (LITERAL_SLAB in src/codegen/module.c maps offsets to text).
+  (func $lit (param $off i32) (param $len i32) (result (ref $LuaString))
+    (struct.new $LuaString
+      (array.new_data $LuaArr $str_data (local.get $off) (local.get $len)) (i32.const 0)))
+
+  ;; String joins, for building messages.
+  (func $str_cat (param $a (ref $LuaString)) (param $b (ref $LuaString)) (result (ref $LuaString))
+    (ref.cast (ref $LuaString) (call $lua_concat (local.get $a) (local.get $b))))
+  (func $str_cat3 (param $a (ref $LuaString)) (param $b (ref $LuaString)) (param $c (ref $LuaString))
+                  (result (ref $LuaString))
+    (call $str_cat (call $str_cat (local.get $a) (local.get $b)) (local.get $c)))
+
+  ;; Raise $msg as "<src>:<line>: <msg>".
+  (func $throw_msg_at (param $msg (ref $LuaString)) (param $line i32)
+    (throw $LuaError (call $raised (call $prefix_error_msg
+      (ref.as_non_null (global.get $g_src_name)) (local.get $line) (local.get $msg)))))
+
   ;; Throw a $LuaError carrying "<src>:<line>: <msg>", where <line> is
   ;; the topmost active call frame's source position — i.e. the
   ;; builtin's caller in user code. The frame stack is left intact on
@@ -119,18 +135,12 @@
   ;; just want to throw a fixed error and let prefix_error_msg attach
   ;; the file:line.
   (func $throw_lit (param $off i32) (param $len i32)
-    (call $throw_at_top
-      (struct.new $LuaString
-        (array.new_data $LuaArr $str_data (local.get $off) (local.get $len)) (i32.const 0))))
+    (call $throw_at_top (call $lit (local.get $off) (local.get $len))))
 
   ;; Positioned variant of $throw_lit: prefix the literal with "<src>:<line>: "
   ;; using the error's own source line rather than the topmost call frame's.
   (func $throw_lit_at (param $off i32) (param $len i32) (param $line i32)
-    (throw $LuaError (call $raised (call $prefix_error_msg
-      (ref.as_non_null (global.get $g_src_name))
-      (local.get $line)
-      (struct.new $LuaString
-        (array.new_data $LuaArr $str_data (local.get $off) (local.get $len)) (i32.const 0))))))
+    (call $throw_msg_at (call $lit (local.get $off) (local.get $len)) (local.get $line)))
 
   ;; Argument validators: turn the bare ref.cast a builtin would otherwise do on
   ;; a user argument into a catchable Lua error, so pcall recovers instead of
@@ -141,7 +151,7 @@
   ;; raises a catchable "string expected".
   (func $arg_table (param $v anyref) (result (ref $LuaTable))
     (if (i32.eqz (ref.test (ref $LuaTable) (local.get $v)))
-      (then (call $throw_lit (i32.const 684) (i32.const 14)) (unreachable)))   ;; "table expected"
+      (then (call $throw_lit (i32.const 610) (i32.const 14)) (unreachable)))   ;; "table expected"
     (ref.cast (ref $LuaTable) (local.get $v)))
 
   (func $arg_string (param $v anyref) (result (ref $LuaString))
@@ -149,7 +159,7 @@
       (then (return (ref.cast (ref $LuaString) (local.get $v)))))
     (if (i32.or (call $is_int (local.get $v)) (call $is_float (local.get $v)))
       (then (return (call $lua_tostring (local.get $v)))))
-    (call $throw_lit (i32.const 669) (i32.const 15))   ;; "string expected"
+    (call $throw_lit (i32.const 595) (i32.const 15))   ;; "string expected"
     (unreachable))
 
   ;; luaL_checkany: require an argument to be present at index $n (an explicit
@@ -158,4 +168,4 @@
   ;; treating a missing argument as nil.
   (func $need_arg (param $args (ref $ArgArr)) (param $n i32)
     (if (i32.le_u (array.len (local.get $args)) (local.get $n))
-      (then (call $throw_lit (i32.const 620) (i32.const 14)))))   ;; "value expected"
+      (then (call $throw_lit (i32.const 546) (i32.const 14)))))   ;; "value expected"

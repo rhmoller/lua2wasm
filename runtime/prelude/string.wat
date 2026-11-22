@@ -67,7 +67,7 @@
     (local $b i64)
     (local.set $b (call $as_int_co (local.get $v)))
     (if (i64.gt_u (local.get $b) (i64.const 255))
-      (then (call $throw_lit (i32.const 155) (i32.const 18))))   ;; "value out of range"
+      (then (call $throw_lit (i32.const 118) (i32.const 18))))   ;; "value out of range"
     (i32.wrap_i64 (local.get $b)))
   (func $builtin_string_char (type $LuaFn)
     (param $self (ref $LuaClosure)) (param $args (ref $ArgArr)) (result (ref $ArgArr))
@@ -160,7 +160,7 @@
     ;; the total, n*unit - len(sep), must fit (also keeps a huge count from wrapping)
     (if (i64.gt_s (local.get $n64)
           (i64.div_u (i64.add (i64.const 0x7fffffff) (i64.extend_i32_u (local.get $plen))) (local.get $unit)))
-      (then (call $throw_lit (i32.const 297) (i32.const 9))))   ;; "too large"
+      (then (call $throw_lit (i32.const 260) (i32.const 9))))   ;; "too large"
     (local.set $n (i32.wrap_i64 (local.get $n64)))
     (local.set $total
       (i32.add
@@ -321,7 +321,7 @@
       ;; '%' — a trailing lone one is an invalid conversion; "%%" is a literal
       (local.set $j (i32.add (local.get $i) (i32.const 1)))
       (if (i32.ge_s (local.get $j) (local.get $n))
-        (then (call $throw_lit (i32.const 416) (i32.const 14))))   ;; "invalid format"
+        (then (call $throw_lit (i32.const 379) (i32.const 14))))   ;; "invalid format"
       (if (i32.eq (array.get_u $LuaArr (local.get $fmt) (local.get $j)) (i32.const 37))
         (then
           (call $builder_append_byte (local.get $bld) (i32.const 37))
@@ -359,7 +359,7 @@
         (local.set $j (i32.add (local.get $j) (i32.const 1)))
         (br $wloop)))
       (if (i32.gt_s (local.get $wnd) (i32.const 2))
-        (then (call $throw_lit (i32.const 416) (i32.const 14))))
+        (then (call $throw_lit (i32.const 379) (i32.const 14))))
       ;; precision: '.' then at most two digits (none means 0)
       (local.set $prec (i32.const -1))
       (if (i32.and (i32.lt_s (local.get $j) (local.get $n))
@@ -379,28 +379,28 @@
             (local.set $j (i32.add (local.get $j) (i32.const 1)))
             (br $ploop)))
           (if (i32.gt_s (local.get $nd) (i32.const 2))
-            (then (call $throw_lit (i32.const 416) (i32.const 14))))))
+            (then (call $throw_lit (i32.const 379) (i32.const 14))))))
       (if (i32.ge_s (local.get $j) (local.get $n))
-        (then (call $throw_lit (i32.const 416) (i32.const 14))))
+        (then (call $throw_lit (i32.const 379) (i32.const 14))))
       (local.set $conv (array.get_u $LuaArr (local.get $fmt) (local.get $j)))
       ;; legality for this conversion
       (local.set $allowed (call $fmt_allowed_flags (local.get $conv)))
       (if (i32.lt_s (local.get $allowed) (i32.const 0))
-        (then (call $throw_lit (i32.const 416) (i32.const 14))))
+        (then (call $throw_lit (i32.const 379) (i32.const 14))))
       (if (i32.and (local.get $flags) (i32.xor (local.get $allowed) (i32.const -1)))
-        (then (call $throw_lit (i32.const 416) (i32.const 14))))
+        (then (call $throw_lit (i32.const 379) (i32.const 14))))
       (if (i32.eq (local.get $conv) (i32.const 113))            ;; %q: no modifiers at all
         (then (if (i32.or (local.get $wnd) (i32.ge_s (local.get $prec) (i32.const 0)))
-          (then (call $throw_lit (i32.const 416) (i32.const 14))))))
+          (then (call $throw_lit (i32.const 379) (i32.const 14))))))
       (if (i32.or (i32.eq (local.get $conv) (i32.const 99))     ;; %c / %p: no precision
                   (i32.eq (local.get $conv) (i32.const 112)))
         (then (if (i32.ge_s (local.get $prec) (i32.const 0))
-          (then (call $throw_lit (i32.const 416) (i32.const 14))))))
+          (then (call $throw_lit (i32.const 379) (i32.const 14))))))
       (local.set $i (i32.add (local.get $j) (i32.const 1)))
       ;; every conversion consumes an argument; running out is an error
       ;; ("bad argument #n ... (no value)"), while an explicit nil is a value
       (if (i32.ge_u (local.get $arg_idx) (array.len (local.get $args)))
-        (then (call $throw_lit (i32.const 620) (i32.const 14))))   ;; "value expected"
+        (then (call $throw_lit (i32.const 546) (i32.const 14))))   ;; "value expected"
       (local.set $arg (call $args_at (local.get $args) (local.get $arg_idx)))
       (local.set $arg_idx (i32.add (local.get $arg_idx) (i32.const 1)))
       ;; %p: address form; %c: one byte; %s: tostring (honours __tostring)
@@ -431,7 +431,7 @@
               (block $zd (loop $zl
                 (br_if $zd (i32.ge_s (local.get $k) (local.get $len)))
                 (if (i32.eqz (array.get_u $LuaArr (local.get $s) (local.get $k)))
-                  (then (call $throw_lit (i32.const 747) (i32.const 21))))   ;; "string contains zeros"
+                  (then (call $throw_lit (i32.const 673) (i32.const 21))))   ;; "string contains zeros"
                 (local.set $k (i32.add (local.get $k) (i32.const 1)))
                 (br $zl)))
               (if (i32.and (i32.ge_s (local.get $prec) (i32.const 0))
@@ -474,7 +474,7 @@
       (local.set $written (call $host_fmt_float (local.get $conv) (local.get $flags)
         (local.get $width) (local.get $prec) (local.get $fx)))
       (if (i32.lt_s (local.get $written) (i32.const 0))
-        (then (call $throw_lit (i32.const 416) (i32.const 14))))
+        (then (call $throw_lit (i32.const 379) (i32.const 14))))
       (call $builder_append (local.get $bld) (ref.as_non_null (global.get $fmt_buf))
         (i32.const 0) (local.get $written))
       (br $main)))
@@ -771,7 +771,7 @@
           (i32.const 0) (local.get $written))
         (return)))
     (if (i32.eqz (ref.test (ref $LuaString) (local.get $v)))
-      (then (call $throw_lit (i32.const 416) (i32.const 14))))   ;; "invalid format"
+      (then (call $throw_lit (i32.const 379) (i32.const 14))))   ;; "invalid format"
     (local.set $s (call $str_bytes (ref.cast (ref $LuaString) (local.get $v))))
     (local.set $n (array.len (local.get $s)))
     (call $builder_append_byte (local.get $bld) (i32.const 34))
@@ -880,9 +880,9 @@
                              (i32.const 4))
         (local.set $newpp) (local.set $n)
         (if (i32.lt_s (local.get $n) (i32.const 1))
-          (then (call $throw_lit (i32.const 355) (i32.const 13))))   ;; "out of limits"
+          (then (call $throw_lit (i32.const 318) (i32.const 13))))   ;; "out of limits"
         (if (i32.gt_s (local.get $n) (i32.const 16))
-          (then (call $throw_lit (i32.const 355) (i32.const 13))))   ;; "out of limits"
+          (then (call $throw_lit (i32.const 318) (i32.const 13))))   ;; "out of limits"
         (return (local.get $n) (local.get $newpp))))
     ;; c: required [N] >= 0. (c0 is allowed and means "zero bytes".)
     (if (i32.eq (local.get $opt) (i32.const 99))                 ;; 'c'
@@ -891,10 +891,10 @@
                              (i32.const -1))
         (local.set $newpp) (local.set $n)
         (if (i32.lt_s (local.get $n) (i32.const 0))
-          (then (call $throw_lit (i32.const 368) (i32.const 12))))   ;; "missing size"
+          (then (call $throw_lit (i32.const 331) (i32.const 12))))   ;; "missing size"
         (return (local.get $n) (local.get $newpp))))
     ;; Unknown letter.
-    (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 416) (i32.const 14)) (i32.const 0)))))
+    (throw $LuaError (call $raised (call $lit (i32.const 379) (i32.const 14)))))
 
   ;; Add alignment padding so the next $sz-byte write lands at an
   ;; offset that's a multiple of min($sz, $max_align). Raises if that
@@ -907,7 +907,7 @@
     (if (i32.gt_s (local.get $stride) (local.get $max_align))
       (then (local.set $stride (local.get $max_align))))
     (if (i32.eqz (call $pack_is_pow2 (local.get $stride)))
-      (then (call $throw_lit (i32.const 402) (i32.const 14))))   ;; "not power of 2"
+      (then (call $throw_lit (i32.const 365) (i32.const 14))))   ;; "not power of 2"
     (local.set $rem (i32.rem_u (local.get $offset) (local.get $stride)))
     (if (i32.ne (local.get $rem) (i32.const 0))
       (then (local.set $offset
@@ -1048,7 +1048,7 @@
                            (local.get $i))))))
       (local.set $byte (array.get_u $LuaArr (local.get $buf) (local.get $bidx)))
       (if (i32.ne (local.get $byte) (local.get $fill))
-        (then (call $throw_lit (i32.const 173) (i32.const 17))))   ;; "data does not fit"
+        (then (call $throw_lit (i32.const 136) (i32.const 17))))   ;; "data does not fit"
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $lp))))
 
@@ -1102,9 +1102,9 @@
                                (i32.const 8))
           (local.set $newpp) (local.set $n)
           (if (i32.lt_s (local.get $n) (i32.const 1))
-            (then (call $throw_lit (i32.const 355) (i32.const 13))))   ;; "out of limits"
+            (then (call $throw_lit (i32.const 318) (i32.const 13))))   ;; "out of limits"
           (if (i32.gt_s (local.get $n) (i32.const 16))
-            (then (call $throw_lit (i32.const 355) (i32.const 13))))   ;; "out of limits"
+            (then (call $throw_lit (i32.const 318) (i32.const 13))))   ;; "out of limits"
           (local.set $max_align (local.get $n))
           (local.set $ppos (local.get $newpp))
           (br $lp)))
@@ -1117,7 +1117,7 @@
       (if (i32.eq (local.get $c) (i32.const 88))                 ;; 'X'
         (then
           (if (i32.ge_u (local.get $ppos) (local.get $len))
-            (then (call $throw_lit (i32.const 416) (i32.const 14))))   ;; "invalid format"
+            (then (call $throw_lit (i32.const 379) (i32.const 14))))   ;; "invalid format"
           (local.set $c (array.get_u $LuaArr (local.get $bytes)
                                       (local.get $ppos)))
           (local.set $ppos (i32.add (local.get $ppos) (i32.const 1)))
@@ -1131,9 +1131,9 @@
           (br $lp)))
       ;; 's' / 'z' — variable length; rejected in packsize.
       (if (i32.eq (local.get $c) (i32.const 115))                ;; 's'
-        (then (call $throw_lit (i32.const 380) (i32.const 22))))   ;; "variable-length format"
+        (then (call $throw_lit (i32.const 343) (i32.const 22))))   ;; "variable-length format"
       (if (i32.eq (local.get $c) (i32.const 122))                ;; 'z'
-        (then (call $throw_lit (i32.const 380) (i32.const 22))))   ;; "variable-length format"
+        (then (call $throw_lit (i32.const 343) (i32.const 22))))   ;; "variable-length format"
       ;; Any other letter: a fixed-size value option.
       (call $pack_opt_size (local.get $c) (local.get $bytes)
                            (local.get $ppos))
@@ -1193,9 +1193,9 @@
                                (i32.const 8))
           (local.set $newpp) (local.set $n)
           (if (i32.lt_s (local.get $n) (i32.const 1))
-            (then (call $throw_lit (i32.const 355) (i32.const 13))))   ;; "out of limits"
+            (then (call $throw_lit (i32.const 318) (i32.const 13))))   ;; "out of limits"
           (if (i32.gt_s (local.get $n) (i32.const 16))
-            (then (call $throw_lit (i32.const 355) (i32.const 13))))   ;; "out of limits"
+            (then (call $throw_lit (i32.const 318) (i32.const 13))))   ;; "out of limits"
           (local.set $max_align (local.get $n))
           (local.set $ppos (local.get $newpp))
           (br $lp)))
@@ -1207,7 +1207,7 @@
       (if (i32.eq (local.get $c) (i32.const 88))                 ;; 'X'
         (then
           (if (i32.ge_u (local.get $ppos) (local.get $len))
-            (then (call $throw_lit (i32.const 416) (i32.const 14))))   ;; "invalid format"
+            (then (call $throw_lit (i32.const 379) (i32.const 14))))   ;; "invalid format"
           (local.set $c (array.get_u $LuaArr (local.get $bytes)
                                       (local.get $ppos)))
           (local.set $ppos (i32.add (local.get $ppos) (i32.const 1)))
@@ -1241,7 +1241,7 @@
             (br_if $scan_done (i32.ge_s (local.get $sz) (local.get $str_len)))
             (if (i32.eqz (array.get_u $LuaArr (local.get $str_bytes)
                                               (local.get $sz)))
-              (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 747) (i32.const 21)) (i32.const 0))))))
+              (then (throw $LuaError (call $raised (call $lit (i32.const 673) (i32.const 21))))))
             (local.set $sz (i32.add (local.get $sz) (i32.const 1)))
             (br $scan_lp)))
           (call $builder_append (local.get $b) (local.get $str_bytes)
@@ -1257,9 +1257,9 @@
           (local.set $newpp) (local.set $n)
           (local.set $ppos (local.get $newpp))
           (if (i32.lt_s (local.get $n) (i32.const 1))
-            (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 355) (i32.const 13)) (i32.const 0))))))
+            (then (throw $LuaError (call $raised (call $lit (i32.const 318) (i32.const 13))))))
           (if (i32.gt_s (local.get $n) (i32.const 16))
-            (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 355) (i32.const 13)) (i32.const 0))))))
+            (then (throw $LuaError (call $raised (call $lit (i32.const 318) (i32.const 13))))))
           (local.set $str_bytes (call $str_bytes
             (ref.cast (ref $LuaString)
               (call $args_at (local.get $args) (local.get $arg_idx)))))
@@ -1269,7 +1269,7 @@
           (if (i32.eqz (call $pack_fits_unsigned
                               (i64.extend_i32_u (local.get $str_len))
                               (local.get $n)))
-            (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 173) (i32.const 17)) (i32.const 0))))))
+            (then (throw $LuaError (call $raised (call $lit (i32.const 136) (i32.const 17))))))
           ;; Align builder for the length prefix.
           (local.set $blen (struct.get $Builder $len (local.get $b)))
           (local.set $pad
@@ -1308,7 +1308,7 @@
           (local.set $arg_idx (i32.add (local.get $arg_idx) (i32.const 1)))
           (local.set $str_len (array.len (local.get $str_bytes)))
           (if (i32.gt_s (local.get $str_len) (local.get $sz))
-            (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 173) (i32.const 17)) (i32.const 0))))))
+            (then (throw $LuaError (call $raised (call $lit (i32.const 136) (i32.const 17))))))
           (call $builder_append (local.get $b) (local.get $str_bytes)
                                 (i32.const 0) (local.get $str_len))
           (local.set $pad (i32.sub (local.get $sz) (local.get $str_len)))
@@ -1378,10 +1378,10 @@
       (if (call $pack_opt_is_signed (local.get $c))
         (then
           (if (i32.eqz (call $pack_fits_signed (local.get $val) (local.get $sz)))
-            (then (call $throw_lit (i32.const 173) (i32.const 17)))))     ;; "data does not fit"
+            (then (call $throw_lit (i32.const 136) (i32.const 17)))))     ;; "data does not fit"
         (else
           (if (i32.eqz (call $pack_fits_unsigned (local.get $val) (local.get $sz)))
-            (then (call $throw_lit (i32.const 173) (i32.const 17))))))    ;; "data does not fit"
+            (then (call $throw_lit (i32.const 136) (i32.const 17))))))    ;; "data does not fit"
       ;; Write into the builder, then advance its $len.
       (call $builder_reserve (local.get $b) (local.get $sz))
       (local.set $bbuf (struct.get $Builder $arr (local.get $b)))
@@ -1447,9 +1447,9 @@
                                (i32.const 8))
           (local.set $newpp) (local.set $n)
           (if (i32.lt_s (local.get $n) (i32.const 1))
-            (then (call $throw_lit (i32.const 355) (i32.const 13))))   ;; "out of limits"
+            (then (call $throw_lit (i32.const 318) (i32.const 13))))   ;; "out of limits"
           (if (i32.gt_s (local.get $n) (i32.const 16))
-            (then (call $throw_lit (i32.const 355) (i32.const 13))))   ;; "out of limits"
+            (then (call $throw_lit (i32.const 318) (i32.const 13))))   ;; "out of limits"
           (local.set $max_align (local.get $n))
           (local.set $ppos (local.get $newpp))
           (br $lp)))
@@ -1459,7 +1459,7 @@
       (if (i32.eq (local.get $c) (i32.const 88))                 ;; 'X'
         (then
           (if (i32.ge_u (local.get $ppos) (local.get $len))
-            (then (call $throw_lit (i32.const 416) (i32.const 14))))   ;; "invalid format"
+            (then (call $throw_lit (i32.const 379) (i32.const 14))))   ;; "invalid format"
           (local.set $c (array.get_u $LuaArr (local.get $bytes)
                                       (local.get $ppos)))
           (local.set $ppos (i32.add (local.get $ppos) (i32.const 1)))
@@ -1478,7 +1478,7 @@
           (block $scan_done_z (loop $scan_lp_z
             (if (i32.ge_u (i32.add (local.get $offset) (local.get $sz))
                           (local.get $subj_len))
-              (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 173) (i32.const 17)) (i32.const 0))))))
+              (then (throw $LuaError (call $raised (call $lit (i32.const 136) (i32.const 17))))))
             (br_if $scan_done_z
               (i32.eqz (array.get_u $LuaArr (local.get $subj)
                          (i32.add (local.get $offset) (local.get $sz)))))
@@ -1505,15 +1505,15 @@
           (local.set $newpp) (local.set $n)
           (local.set $ppos (local.get $newpp))
           (if (i32.lt_s (local.get $n) (i32.const 1))
-            (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 355) (i32.const 13)) (i32.const 0))))))
+            (then (throw $LuaError (call $raised (call $lit (i32.const 318) (i32.const 13))))))
           (if (i32.gt_s (local.get $n) (i32.const 16))
-            (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 355) (i32.const 13)) (i32.const 0))))))
+            (then (throw $LuaError (call $raised (call $lit (i32.const 318) (i32.const 13))))))
           (local.set $offset
             (call $pack_align (local.get $offset)
                               (local.get $n) (local.get $max_align)))
           (if (i32.gt_u (i32.add (local.get $offset) (local.get $n))
                         (local.get $subj_len))
-            (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 173) (i32.const 17)) (i32.const 0))))))
+            (then (throw $LuaError (call $raised (call $lit (i32.const 136) (i32.const 17))))))
           (local.set $val (call $pack_read_int (local.get $subj)
                                 (local.get $offset) (local.get $n)
                                 (local.get $endian_le)))
@@ -1521,7 +1521,7 @@
           (local.set $sz (i32.wrap_i64 (local.get $val)))
           (if (i32.gt_u (i32.add (local.get $offset) (local.get $sz))
                         (local.get $subj_len))
-            (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 173) (i32.const 17)) (i32.const 0))))))
+            (then (throw $LuaError (call $raised (call $lit (i32.const 136) (i32.const 17))))))
           (local.set $str_bytes
             (array.new $LuaArr (i32.const 0) (local.get $sz)))
           (array.copy $LuaArr $LuaArr
@@ -1541,7 +1541,7 @@
           (local.set $ppos (local.get $newpp))
           (if (i32.gt_u (i32.add (local.get $offset) (local.get $sz))
                         (local.get $subj_len))
-            (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 173) (i32.const 17)) (i32.const 0))))))
+            (then (throw $LuaError (call $raised (call $lit (i32.const 136) (i32.const 17))))))
           (local.set $str_bytes
             (array.new $LuaArr (i32.const 0) (local.get $sz)))
           (array.copy $LuaArr $LuaArr
@@ -1565,7 +1565,7 @@
                               (local.get $sz) (local.get $max_align)))
           (if (i32.gt_u (i32.add (local.get $offset) (local.get $sz))
                         (local.get $subj_len))
-            (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 173) (i32.const 17)) (i32.const 0))))))
+            (then (throw $LuaError (call $raised (call $lit (i32.const 136) (i32.const 17))))))
           (local.set $val (call $pack_read_int (local.get $subj)
                                 (local.get $offset) (local.get $sz)
                                 (local.get $endian_le)))
@@ -1588,7 +1588,7 @@
                           (local.get $sz) (local.get $max_align)))
       (if (i32.gt_u (i32.add (local.get $offset) (local.get $sz))
                     (local.get $subj_len))
-        (then (throw $LuaError (call $raised (struct.new $LuaString (array.new_data $LuaArr $str_data (i32.const 173) (i32.const 17)) (i32.const 0))))))
+        (then (throw $LuaError (call $raised (call $lit (i32.const 136) (i32.const 17))))))
       (local.set $val (call $pack_read_int (local.get $subj)
                             (local.get $offset) (local.get $sz)
                             (local.get $endian_le)))

@@ -118,7 +118,7 @@
     ;; "expected error" smoke). An index entry's position field is sized to
     ;; this limit ($idx_entry).
     (if (i32.gt_u (local.get $cap) (i32.const 16777216))
-      (then (call $throw_lit (i32.const 341) (i32.const 14))))   ;; "table overflow"
+      (then (call $throw_lit (i32.const 304) (i32.const 14))))   ;; "table overflow"
     (local.set $nv (array.new $TArr (ref.null any) (local.get $cap)))
     (if (i32.gt_s (local.get $len) (i32.const 0))
       (then (array.copy $TArr $TArr (local.get $nv) (i32.const 0)
@@ -270,7 +270,7 @@
     (if (i32.gt_s (local.get $cap) (array.len (struct.get $Shape $keys (local.get $sh))))
       (then
         (if (i32.gt_u (local.get $cap) (i32.const 16777216))
-          (then (call $throw_lit (i32.const 341) (i32.const 14))))   ;; "table overflow"
+          (then (call $throw_lit (i32.const 304) (i32.const 14))))   ;; "table overflow"
         (local.set $nk (array.new $TArr (ref.null any) (local.get $cap)))
         (array.copy $TArr $TArr (local.get $nk) (i32.const 0)
           (struct.get $Shape $keys (local.get $sh)) (i32.const 0) (struct.get $Shape $n (local.get $sh)))
@@ -859,10 +859,10 @@
     (if (ref.test (ref $LuaString) (local.get $k))
       (then (call $tab_set_hash (local.get $t) (local.get $k) (local.get $v)) (return)))
     (if (ref.is_null (local.get $k))
-      (then (call $throw_lit (i32.const 261) (i32.const 18))))   ;; "table index is nil"
+      (then (call $throw_lit (i32.const 224) (i32.const 18))))   ;; "table index is nil"
     (if (call $is_float (local.get $k))
       (then (if (f64.ne (call $as_float (local.get $k)) (call $as_float (local.get $k)))
-        (then (call $throw_lit (i32.const 279) (i32.const 18))))))   ;; "table index is NaN"
+        (then (call $throw_lit (i32.const 242) (i32.const 18))))))   ;; "table index is NaN"
     (call $as_arr_key (local.get $k))
     (local.set $ok)
     (local.set $val)
@@ -996,7 +996,7 @@
     (if (i32.ge_s (local.get $n) (array.len (local.get $keys)))
       (then
         (if (i32.gt_u (local.get $n) (i32.const 8388608))
-          (then (call $throw_lit (i32.const 341) (i32.const 14))))   ;; "table overflow"
+          (then (call $throw_lit (i32.const 304) (i32.const 14))))   ;; "table overflow"
         (local.set $nk (array.new $TArr (ref.null any) (i32.shl (local.get $n) (i32.const 1))))
         (array.copy $TArr $TArr (local.get $nk) (i32.const 0) (local.get $keys) (i32.const 0) (local.get $n))
         (struct.set $Shape $keys (local.get $sh) (local.get $nk))
