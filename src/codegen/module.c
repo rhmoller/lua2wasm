@@ -88,22 +88,22 @@ static const struct {
     {24, "table"},
     {29, "function"},
     {37, "boolean"},
-    {44, "'for' step is zero"},                          /* $for_prep / int for-loop */
-    {62, "attempt to call a non-function value"},        /* $lua_call_any */
+    {44, "'for' step is zero"},                   /* $for_prep / int for-loop */
+    {62, "attempt to call a non-function value"}, /* $lua_call_any */
     {98, "module '"},
-    {106, "' not loaded"},                               /* $builtin_require */
-    {118, "value out of range"},                         /* $builtin_string_char, … */
-    {136, "data does not fit"},                          /* $builtin_string_unpack */
-    {153, "invalid UTF-8 code"},                         /* $builtin_utf8_codepoint, … */
-    {171, "attempt to perform arithmetic"},              /* $arith_mm */
-    {200, "attempt to index a value"},                   /* $lua_tabset, $lua_index */
-    {224, "table index is nil"},                         /* $builtin_rawset, $tab_set */
-    {242, "table index is NaN"},                         /* $builtin_rawset, $tab_set */
-    {260, "too large"},                                  /* $builtin_string_rep */
+    {106, "' not loaded"},                  /* $builtin_require */
+    {118, "value out of range"},            /* $builtin_string_char, … */
+    {136, "data does not fit"},             /* $builtin_string_unpack */
+    {153, "invalid UTF-8 code"},            /* $builtin_utf8_codepoint, … */
+    {171, "attempt to perform arithmetic"}, /* $arith_mm */
+    {200, "attempt to index a value"},      /* $lua_tabset, $lua_index */
+    {224, "table index is nil"},            /* $builtin_rawset, $tab_set */
+    {242, "table index is NaN"},            /* $builtin_rawset, $tab_set */
+    {260, "too large"},                     /* $builtin_string_rep */
     {269, "year"},
     {273, "month"},
     {278, "day"},
-    {281, "hour"},                                       /* os.date("*t") */
+    {281, "hour"}, /* os.date("*t") */
     {285, "min"},
     {288, "sec"},
     {291, "wday"},
