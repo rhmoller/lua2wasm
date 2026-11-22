@@ -1,0 +1,168 @@
+/* --check-proofs (codegen.h): the compiled code checks, as it runs, what the
+ * compiler proved about it, and traps with a message where a proof doesn't
+ * hold — a bug in lua2wasm, never in the program.
+ *
+ * What is checked:
+ *   - every typed arithmetic operator and comparison (i64 / f64, emitted
+ *     inline) against the runtime helper the boxed fallback calls on the same
+ *     operands: the value and its subtype must match;
+ *   - every checked (maybe-typed) operator whose operands turn out to be
+ *     numbers, the same way;
+ *   - every read of a stdlib name the program can't replace (compute_frozen)
+ *     against the lookup it stands for;
+ *   - every function outlined as running at most once (compute_run_once):
+ *     a second entry fails.
+ * The typed operators go through helper functions generated here from the
+ * same opcode tables the inline paths use (int_binop_native & co., expr.c),
+ * so a helper computes exactly what the unchecked code computes. Not checked:
+ * which function a direct call reaches (its closure can't be compared with
+ * the bound function's code; a funcref has no identity test). */
+#include "internal.h"
+
+int codegen_check_proofs;
+
+/* Has helper `name` been defined yet? (Defines it when not, as far as the
+ * set goes; the caller appends the definition.) */
+static int pc_once(CG *c, const char *name) {
+    for (int i = 0; i < c->pc_n; i++)
+        if (strcmp(c->pc_names[i], name) == 0) return 1;
+    if (c->pc_n == c->pc_cap) {
+        c->pc_cap = c->pc_cap ? c->pc_cap * 2 : 32;
+        c->pc_names = xrealloc(c->pc_names, sizeof(char *) * (size_t)c->pc_cap);
+    }
+    size_t n = strlen(name) + 1;
+    c->pc_names[c->pc_n] = xmalloc(n);
+    memcpy(c->pc_names[c->pc_n++], name, n);
+    return 0;
+}
+
+/* The constant string `s` as an expression (a hoisted global). */
+static void pc_str(CG *c, const char *s, char *buf, size_t cap) {
+    char kb[96];
+    snprintf(buf, cap, "%s", kstr_expr(c, s, strlen(s), kb, sizeof kb));
+}
+
+const char *pc_msg(CG *c, int line, const char *what, char *buf, size_t cap) {
+    char m[200];
+    snprintf(m, sizeof m, "lua2wasm --check-proofs: %s:%d: %s gave ", c->src_name, line, what);
+    pc_str(c, m, buf, cap);
+    return buf;
+}
+
+/* The separator and tail of a check's message (see $proof_check). */
+static void pc_sep_tail(CG *c, char *sep, size_t sc, char *tail, size_t tc) {
+    pc_str(c, " inline, but the runtime gives ", sep, sc);
+    pc_str(c, "\n", tail, tc);
+}
+
+static void pc_box(char *out, size_t cap, const char *ty, const char *v) {
+    if (strcmp(ty, "i64") == 0) snprintf(out, cap, "(call $make_int %s)", v);
+    else if (strcmp(ty, "f64") == 0) snprintf(out, cap, "(call $make_float %s)", v);
+    else snprintf(out, cap, "(select (result anyref) (global.get $g_true) (global.get $g_false) %s)", v);
+}
+
+const char *pc_helper(CG *c, const char *name, const char *ta, const char *tb, const char *rt, const char *native,
+                      const char *generic) {
+    if (pc_once(c, name)) return name;
+    char sep[96], tail[96], br[160], ba[96], bb[96];
+    pc_sep_tail(c, sep, sizeof sep, tail, sizeof tail);
+    pc_box(br, sizeof br, rt, "(local.get $r)");
+    pc_box(ba, sizeof ba, ta, "(local.get $a)");
+    if (tb) pc_box(bb, sizeof bb, tb, "(local.get $b)");
+    WatBuilder *w = &c->pc_defs;
+    wat_appendf(w, "  (func %s (param $a %s)", name, ta);
+    if (tb) wat_appendf(w, " (param $b %s)", tb);
+    wat_appendf(w, " (param $msg anyref) (result %s) (local $r %s)\n", rt, rt);
+    wat_appendf(w, "    (local.set $r %s)\n", native);
+    wat_appendf(w, "    (call $proof_check %s (call %s %s%s%s) (local.get $msg) %s %s)\n", br, generic, ba, tb ? " " : "",
+                tb ? bb : "", sep, tail);
+    wat_append(w, "    (local.get $r))\n");
+    return name;
+}
+
+const char *pc_maybe_cmp(CG *c, BinOp op) {
+    static char name[48];
+    snprintf(name, sizeof name, "$pc_mcmp_%s", binop_helper(op) + 5);
+    if (pc_once(c, name)) return name;
+    char sep[96], tail[96];
+    pc_sep_tail(c, sep, sizeof sep, tail, sizeof tail);
+    wat_appendf(&c->pc_defs,
+                "  (func %s (param $r i32) (param $a anyref) (param $b anyref) (param $msg anyref) (result i32)\n"
+                "    (if (i32.and (i32.or (call $is_int (local.get $a)) (call $is_float (local.get $a)))\n"
+                "                 (i32.or (call $is_int (local.get $b)) (call $is_float (local.get $b))))\n"
+                "      (then (call $proof_check\n"
+                "        (select (result anyref) (global.get $g_true) (global.get $g_false) (local.get $r))\n"
+                "        (call %s (local.get $a) (local.get $b)) (local.get $msg) %s %s)))\n"
+                "    (local.get $r))\n",
+                name, binop_helper(op), sep, tail);
+    return name;
+}
+
+void pc_maybe_pre(CG *c, const char *generic, const char *ta, const char *tb, const char *box_a, const char *box_b,
+                  int depth) {
+    if (tb) {
+        emit_linef(c, depth, "(local.set $pc_g (if (result anyref) (i32.and (i32.ne %s (i32.const 0)) (i32.ne %s (i32.const 0)))\n",
+                   ta, tb);
+        emit_linef(c, depth + 1, "(then (call %s %s %s)) (else (ref.null any))))\n", generic, box_a, box_b);
+    } else {
+        emit_linef(c, depth, "(local.set $pc_g (if (result anyref) (i32.ne %s (i32.const 0))\n", ta);
+        emit_linef(c, depth + 1, "(then (call %s %s)) (else (ref.null any))))\n", generic, box_a);
+    }
+}
+
+void pc_maybe_post(CG *c, const char *box_d, int line, const char *what, int depth) {
+    char msg[96], sep[96], tail[96];
+    pc_msg(c, line, what, msg, sizeof msg);
+    pc_sep_tail(c, sep, sizeof sep, tail, sizeof tail);
+    emit_linef(c, depth, "(if (i32.eqz (ref.is_null (local.get $pc_g)))\n");
+    emit_linef(c, depth + 1, "(then (call $proof_check %s (local.get $pc_g) %s %s %s)))\n", box_d, msg, sep, tail);
+}
+
+void pc_frozen_open(CG *c, int fb, int depth) {
+    if (!pc_once(c, "$pc_frozen"))
+        wat_append(&c->pc_defs,
+                   "  (func $pc_frozen (param $g anyref) (param $real anyref) (param $msg anyref) (result anyref)\n"
+                   "    (if (i32.eqz (ref.eq (ref.cast (ref null eq) (local.get $g)) "
+                   "(ref.cast (ref null eq) (local.get $real))))\n"
+                   "      (then (call $proof_failed (local.get $msg))))\n"
+                   "    (local.get $g))\n");
+    emit_line(c, depth, "(call $pc_frozen\n");
+    emit_linef(c, depth + 1, "(global.get $g_%s)\n", builtin_func_name(fb) + 1);
+}
+
+void pc_frozen_close(CG *c, const Expr *e, int depth) {
+    char m[200], kb[96];
+    const char *name = e->kind == EXPR_VAR ? builtin_name(e->as.var.idx) : NULL;
+    if (name) {
+        snprintf(m, sizeof m,
+                 "lua2wasm --check-proofs: %s:%d: `%s` was proven never replaced, but _G holds another value\n",
+                 c->src_name, e->line, name);
+    } else {
+        const Expr *t = e->as.index.table, *k = e->as.index.key;
+        snprintf(m, sizeof m,
+                 "lua2wasm --check-proofs: %s:%d: `%.*s.%.*s` was proven never replaced, but its table holds "
+                 "another value\n",
+                 c->src_name, e->line, (int)t->as.var.name_len, t->as.var.name, (int)k->as.s.len, k->as.s.bytes);
+    }
+    emit_linef(c, depth + 1, "%s\n", kstr_expr(c, m, strlen(m), kb, sizeof kb));
+    emit_line(c, depth, ")\n");
+}
+
+void pc_run_once(CG *c, const LuaFunc *fn) {
+    char m[200], kb[96];
+    snprintf(m, sizeof m, "lua2wasm --check-proofs: %s:%d: a function proven to run at most once ran again\n",
+             c->src_name, fn->line);
+    wat_appendf(c->w, "    (if (global.get $pc_once_%d) (then (call $proof_failed %s)))\n", fn->func_idx,
+                kstr_expr(c, m, strlen(m), kb, sizeof kb));
+    wat_appendf(c->w, "    (global.set $pc_once_%d (i32.const 1))\n", fn->func_idx);
+    char g[32];
+    snprintf(g, sizeof g, "$pc_once_%d", fn->func_idx);
+    if (!pc_once(c, g)) wat_appendf(&c->pc_defs, "  (global %s (mut i32) (i32.const 0))\n", g);
+}
+
+void pc_finish(CG *c) {
+    if (c->check) wat_append(c->w, wat_cstr(&c->pc_defs));
+    wat_free(&c->pc_defs);
+    for (int i = 0; i < c->pc_n; i++) free(c->pc_names[i]);
+    free(c->pc_names);
+}

@@ -419,6 +419,17 @@ instructions; *checked* ones test a tag first (maybe-typed values);
 *generic* ones call the runtime helper. The report never changes the module
 (`test_explain`).
 
+**Is the compiler right?** `--check-proofs` builds a module that checks,
+as it runs, what the compiler proved: every typed or checked arithmetic
+operator and comparison is recomputed by the runtime helper the boxed
+fallback uses (value and subtype must match), every read of a stdlib name it
+proved nothing replaces is compared with the lookup, and every function it
+outlined as running at most once fails if entered again. A failed proof
+writes `lua2wasm --check-proofs: prog:3: `+` gave -1 inline, but the runtime
+gives 1` to stderr and traps (no `pcall` catches it). A correct program
+prints the same; numeric code runs about 5× slower. The e2e suite runs every
+fixture this way too (`test_e2e_proofs_*`).
+
 Run under Node:
 
 ```sh

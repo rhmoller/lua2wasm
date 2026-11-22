@@ -92,6 +92,11 @@ outlined into functions that return every 64K iterations so V8 can switch them
 to optimized code (`src/codegen/outline.c`, design note 24). A third e2e loop
 (`test_e2e_chunk1_*`) and `test_diff_reference_chunk1` rerun everything with
 `--loop-chunk=1`, so every such loop suspends and resumes on every iteration.
+A fourth (`test_e2e_proofs_*`) and `test_diff_reference_proofs` rerun everything
+with `--check-proofs` (`src/codegen/proofs.c`): the module checks what the
+compiler proved — typed and checked operators against the runtime helpers,
+read-only stdlib reads against their lookups, run-once functions — and traps
+where one fails. A new specialization should get a check there.
 
 ## The phase rule — *if you can't print it, you didn't build it*
 

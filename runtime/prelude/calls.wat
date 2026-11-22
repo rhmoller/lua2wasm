@@ -139,6 +139,45 @@
         (struct.get $LuaClosure $upvals (local.get $self)) (i32.const 0)))))
     (unreachable))
 
+  ;; --check-proofs (codegen.h; src/codegen/proofs.c): a check of something the
+  ;; compiler proved failed. The message goes to stderr and the module traps —
+  ;; no pcall catches it, since the compiled code can't be trusted any more.
+  (func $proof_failed (param $msg anyref)
+    (call $host_write_err (local.get $msg))
+    (unreachable))
+
+  ;; Are two values the same Lua value of the same subtype: equal integers,
+  ;; floats with the same bits (any two NaNs count as one: wasm leaves a NaN's
+  ;; sign and payload open), or the same reference (booleans, nil)?
+  (func $proof_same (param $a anyref) (param $b anyref) (result i32)
+    (local $ta i32) (local $ia i64) (local $fa f64) (local $tb i32) (local $ib i64) (local $fb f64)
+    (call $unbox_num (local.get $a))
+    local.set $fa
+    local.set $ia
+    local.set $ta
+    (call $unbox_num (local.get $b))
+    local.set $fb
+    local.set $ib
+    local.set $tb
+    (if (i32.ne (local.get $ta) (local.get $tb)) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $ta) (i32.const 1)) (then (return (i64.eq (local.get $ia) (local.get $ib)))))
+    (if (i32.eq (local.get $ta) (i32.const 2))
+      (then (return (i32.or
+        (i64.eq (i64.reinterpret_f64 (local.get $fa)) (i64.reinterpret_f64 (local.get $fb)))
+        (i32.and (f64.ne (local.get $fa) (local.get $fa)) (f64.ne (local.get $fb) (local.get $fb)))))))
+    (ref.eq (ref.cast (ref null eq) (local.get $a)) (ref.cast (ref null eq) (local.get $b))))
+
+  ;; The value an inline path computed against the one the runtime computes
+  ;; for the same operands; on a difference, fail with
+  ;; <msg> <inline> <sep> <runtime> <tail>.
+  (func $proof_check (param $inline anyref) (param $runtime anyref)
+                     (param $msg anyref) (param $sep anyref) (param $tail anyref)
+    (if (call $proof_same (local.get $inline) (local.get $runtime)) (then (return)))
+    (call $proof_failed (call $lua_concat
+      (call $lua_concat4 (local.get $msg) (call $lua_tostring (local.get $inline))
+                         (local.get $sep) (call $lua_tostring (local.get $runtime)))
+      (local.get $tail))))
+
   ;; Call `f` with $n (<= 4) arguments for one result: the $lua_call_any of
   ;; single-value call sites. A closure goes through its fast entry with the
   ;; same frame bookkeeping; anything else (__call, a non-callable) takes the

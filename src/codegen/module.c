@@ -294,6 +294,7 @@ static void emit_user_function(CG *c, const LuaFunc *fn, FnEntry entry) {
                     "(local.get $args) (i32.const %d)))\n",
                     fn->n_params);
     }
+    if (c->check && c->run_once && c->run_once[fn->func_idx]) pc_run_once(c, fn);
     body_emit(c, &b);
     body_end(c, &b);
 
@@ -1235,6 +1236,9 @@ int codegen_module(const ParseResult *pr, const char *src_name,
 
     CG c = {.w = out, .pr = pr, .ok = 1};
     wat_init(&c.ol_pending);
+    wat_init(&c.pc_defs);
+    c.check = codegen_check_proofs;
+    c.src_name = src_name ? src_name : "";
     ex_begin(&c);
     /* Numeric/call specialization is on by default (opt >= 1); -O0 selects the
      * boxed fallback. Behaviour is identical either way — only code shape and
@@ -1336,6 +1340,7 @@ int codegen_module(const ParseResult *pr, const char *src_name,
     if (c.ok) emit_main_chunk(&c);
 
     if (c.ok && embed_api) emit_embed_api(&c);
+    pc_finish(&c);
 
     emit_kstr_globals(&c);
     emit_site_globals(&c);

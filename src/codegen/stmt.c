@@ -1723,6 +1723,7 @@ void body_declare_locals_of(CG *c, const Body *b, const unsigned char *slots, in
     for (int k = 0; k < c->mt_max; k++)
         wat_appendf(w, "    (local $mt%d anyref) (local $mg%d i32) (local $mi%d i64) (local $mf%d f64)\n",
                     k, k, k, k);
+    if (c->check) wat_append(w, "    (local $pc_g anyref)\n");
     wat_append(w, "    (local $tmp_any anyref)\n"
                   "    (local $tmp_args (ref null $ArgArr))\n"
                   "    (local $tmp_clo (ref null $LuaClosure))\n"

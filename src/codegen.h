@@ -46,6 +46,13 @@ typedef struct {
 } ExplainOpts;
 extern ExplainOpts codegen_explain;
 
+/* --check-proofs: when set, the module checks what the compiler proved as it
+ * runs (typed and checked operators against the runtime helpers, read-only
+ * stdlib names against their lookups, run-once functions) and traps with a
+ * message on stderr where a proof fails (src/codegen/proofs.c). 2 also makes
+ * integer `+` deliberately wrong inline, to test the checks. */
+extern int codegen_check_proofs;
+
 int codegen_module(const ParseResult *pr, const char *src_name,
                    int tree_shake, int opt, int embed_api, WatBuilder *out,
                    char *errbuf, size_t errbuf_len);

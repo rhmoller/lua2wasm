@@ -87,7 +87,10 @@ static void usage(const char *prog) {
             "                      for embedders; keeps the whole stdlib live (no tree-shake)\n"
             "  --explain[=json]    report, on stderr, the operations and calls that take a slow\n"
             "                      path, ranked by the change that speeds up the most in loops;\n"
-            "                      without -o, only the report is produced\n",
+            "                      without -o, only the report is produced\n"
+            "  --check-proofs      the module checks, as it runs, what the compiler proved\n"
+            "                      (typed operators, read-only stdlib, run-once functions)\n"
+            "                      and traps with a message where a proof fails\n",
             prog);
 }
 
@@ -127,6 +130,11 @@ int main(int argc, char **argv) {
             explain = EXPLAIN_TEXT;
         } else if (strcmp(argv[i], "--explain=json") == 0) {
             explain = EXPLAIN_JSON;
+        } else if (strcmp(argv[i], "--check-proofs") == 0) {
+            codegen_check_proofs = 1;
+        } else if (strcmp(argv[i], "--check-proofs=selftest") == 0) {
+            /* Testing: integer `+` is deliberately wrong inline, so the check fires. */
+            codegen_check_proofs = 2;
         } else if (strcmp(argv[i], "--no-dce") == 0) {
             no_dce = 1;
         } else if (strncmp(argv[i], "--loop-chunk=", 13) == 0) {

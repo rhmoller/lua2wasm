@@ -291,6 +291,15 @@ typedef struct {
      * library tables nothing can store into; by builtin index, the top-level
      * builtins nothing reassigns. NULL: none (-O0, or not globally closed). */
     unsigned char *frozen_lib, *frozen_builtin;
+    /* --check-proofs (proofs.c): on (1), or on with integer `+` deliberately
+     * wrong inline (2, a test of the checks); the helpers it has generated
+     * (names, definitions); the source name its messages give. */
+    int check;
+    int no_freeze; /* emitting the lookup a frozen read stands for */
+    WatBuilder pc_defs;
+    char **pc_names;
+    int pc_n, pc_cap;
+    const char *src_name;
     char err[256];
     int ok;
 } CG;
@@ -465,6 +474,8 @@ void emit_target_open(CG *c, const AssignTarget *t, int depth);
 void emit_target_close(CG *c, const AssignTarget *t, int depth);
 void emit_ibox_ref(CG *c, VarKind kind, int idx);
 const char *binop_helper(BinOp op);
+const char *binop_text(BinOp op);
+void int_binop_native(const CG *c, BinOp op, const char **iop, const char **fn);
 int is_cmp_op(BinOp op);
 const CmpOp *cmp_op(BinOp op);
 int expr_is_exact_f64_int_literal(const Expr *e);
@@ -567,6 +578,19 @@ static inline void ex_index(CG *c, const Expr *e, int cls) {
 static inline void ex_global(CG *c, const Expr *e) {
     if (c->ex) ex_record_global(c, e);
 }
+
+/* ----- proofs.c ----- */
+const char *pc_msg(CG *c, int line, const char *what, char *buf, size_t cap);
+const char *pc_helper(CG *c, const char *name, const char *ta, const char *tb, const char *rt, const char *native,
+                      const char *generic);
+const char *pc_maybe_cmp(CG *c, BinOp op);
+void pc_maybe_pre(CG *c, const char *generic, const char *ta, const char *tb, const char *box_a, const char *box_b,
+                  int depth);
+void pc_maybe_post(CG *c, const char *box_d, int line, const char *what, int depth);
+void pc_frozen_open(CG *c, int fb, int depth);
+void pc_frozen_close(CG *c, const Expr *e, int depth);
+void pc_run_once(CG *c, const LuaFunc *fn);
+void pc_finish(CG *c);
 
 /* ----- module.c ----- */
 const char *slab_ref(const char *text);

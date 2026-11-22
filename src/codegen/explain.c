@@ -173,7 +173,7 @@ static void expr_text(const CG *c, const Expr *e, char *out, size_t cap) {
     }
 }
 
-static const char *binop_text(BinOp op) {
+const char *binop_text(BinOp op) {
     static const char *const T[] = {
         [BIN_ADD] = "+",
         [BIN_SUB] = "-",

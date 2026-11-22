@@ -24,6 +24,7 @@ set(COMPILER_SOURCES
     src/codegen/stmt.c
     src/codegen/outline.c
     src/codegen/explain.c
+    src/codegen/proofs.c
     src/codegen/module.c
     src/builtins.c
     src/xalloc.c
@@ -161,6 +162,22 @@ foreach(_row ${_e2e_rows})
         COMMAND bash ${CMAKE_SOURCE_DIR}/tests/e2e/run.sh
                 $<TARGET_FILE:lua2wasm> ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}
                 chunk1_${_e2e_name} ${_e2e_fixture} ${_e2e_name} --loop-chunk=1)
+endforeach()
+
+# Proof pass: every fixture with --check-proofs (src/codegen/proofs.c), so the
+# module checks what the compiler proved as it runs; a failed proof traps.
+foreach(_row ${_e2e_rows})
+    if(_row MATCHES "^#" OR _row STREQUAL "")
+        continue()
+    endif()
+    string(REPLACE "\t" ";" _parts "${_row}")
+    list(GET _parts 0 _e2e_name)
+    list(GET _parts 1 _e2e_fixture)
+    add_test(
+        NAME test_e2e_proofs_${_e2e_name}
+        COMMAND bash ${CMAKE_SOURCE_DIR}/tests/e2e/run.sh
+                $<TARGET_FILE:lua2wasm> ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}
+                proofs_${_e2e_name} ${_e2e_fixture} ${_e2e_name} --check-proofs)
 endforeach()
 
 # E2E tests that need custom drivers (stdin, stderr capture, -m modules,
@@ -391,6 +408,22 @@ add_test(
     NAME test_diff_reference_o0
     COMMAND ${CMAKE_COMMAND} -E env L2W_FLAGS=-O0 DIFF_WORK_DIR=${CMAKE_BINARY_DIR}/diff_o0
             bash ${CMAKE_SOURCE_DIR}/scripts/diff-test.sh
+            $<TARGET_FILE:lua2wasm>
+            ${CMAKE_SOURCE_DIR}
+            ${CMAKE_BINARY_DIR}
+)
+
+add_test(
+    NAME test_diff_reference_proofs
+    COMMAND ${CMAKE_COMMAND} -E env L2W_FLAGS=--check-proofs DIFF_WORK_DIR=${CMAKE_BINARY_DIR}/diff_proofs
+            bash ${CMAKE_SOURCE_DIR}/scripts/diff-test.sh
+            $<TARGET_FILE:lua2wasm>
+            ${CMAKE_SOURCE_DIR}
+            ${CMAKE_BINARY_DIR}
+)
+add_test(
+    NAME test_check_proofs
+    COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_check_proofs.sh
             $<TARGET_FILE:lua2wasm>
             ${CMAKE_SOURCE_DIR}
             ${CMAKE_BINARY_DIR}

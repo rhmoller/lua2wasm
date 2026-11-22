@@ -105,14 +105,15 @@ static int emit_maybe_operands(CG *c, const Expr *l, const Expr *r, MCell *a, MC
 static void emit_maybe_arith(CG *c, BinOp op, const MCell *a, const MCell *b, const MCell *d, int depth) {
     const char *iop = NULL, *ifn = NULL, *fop = NULL;
     switch (op) {
-    case BIN_ADD: iop = "i64.add", fop = "f64.add"; break;
-    case BIN_SUB: iop = "i64.sub", fop = "f64.sub"; break;
-    case BIN_MUL: iop = "i64.mul", fop = "f64.mul"; break;
+    case BIN_ADD: fop = "f64.add"; break;
+    case BIN_SUB: fop = "f64.sub"; break;
+    case BIN_MUL: fop = "f64.mul"; break;
     case BIN_DIV: fop = "f64.div"; break;
-    case BIN_FDIV: ifn = "$idiv_floor"; break;
-    case BIN_MOD: ifn = "$imod_floor"; break;
+    case BIN_FDIV:
+    case BIN_MOD: break;
     default: cg_error(c, "internal: emit_maybe_arith on a non-arithmetic op"); return;
     }
+    if (op != BIN_DIV) int_binop_native(c, op, &iop, &ifn); /* the typed path's spelling */
     emit_line(c, depth, "(if\n");
     emit_both_tags(c, a, b, TAG_INT, depth + 1);
     emit_line(c, depth + 1, "(then\n");
@@ -320,6 +321,22 @@ static void emit_maybe_math_call(CG *c, const Expr *e, MathBuiltin mk, const MCe
     c->mt_depth = k;
 }
 
+/* --check-proofs around a lowered operator (proofs.c): before it, the
+ * runtime's result for the operand cells when they are numbers (an operand
+ * may be the destination, so this comes first); after it, the check. */
+static void pc_cells_pre(CG *c, const char *generic, const MCell *a, const MCell *b, int depth) {
+    char ba[200], bb[200];
+    snprintf(ba, sizeof ba, "(call $box_num %s %s %s %s)", a->t, a->i, a->f, a->b);
+    if (b) snprintf(bb, sizeof bb, "(call $box_num %s %s %s %s)", b->t, b->i, b->f, b->b);
+    pc_maybe_pre(c, generic, a->t, b ? b->t : NULL, ba, b ? bb : NULL, depth);
+}
+static void pc_cells_post(CG *c, const MCell *d, const Expr *e, int depth) {
+    char bd[200], what[16];
+    snprintf(bd, sizeof bd, "(call $box_num %s %s %s %s)", d->t, d->i, d->f, d->b);
+    snprintf(what, sizeof what, "`%s`", e->kind == EXPR_BINOP ? binop_text(e->as.binop.op) : "-");
+    pc_maybe_post(c, bd, e->line, what, depth);
+}
+
 /* Lower `e` into cell `d` as a statement sequence. Provably typed
  * subexpressions keep their unboxed paths; a maybe read is a cell copy;
  * arithmetic and unary minus recurse; anything else is evaluated as a Lua
@@ -357,7 +374,9 @@ void emit_maybe_lower(CG *c, const Expr *e, const MCell *d, int depth) {
             ex_op(c, e, OPC_TESTED);
             MCell a, b;
             int k = emit_maybe_operands(c, e->as.binop.lhs, e->as.binop.rhs, &a, &b, depth);
+            if (c->check) pc_cells_pre(c, binop_helper(e->as.binop.op), &a, &b, depth);
             emit_maybe_arith(c, e->as.binop.op, &a, &b, d, depth);
+            if (c->check) pc_cells_post(c, d, e, depth);
             c->mt_depth = k;
             return;
         }
@@ -419,7 +438,9 @@ void emit_maybe_lower(CG *c, const Expr *e, const MCell *d, int depth) {
                 a = mcell_tmp(k);
                 emit_maybe_lower(c, e->as.unop.operand, &a, depth);
             }
+            if (c->check) pc_cells_pre(c, "$lua_neg", &a, NULL, depth);
             emit_maybe_neg(c, &a, d, depth);
+            if (c->check) pc_cells_post(c, d, e, depth);
             c->mt_depth = k;
             return;
         }
@@ -480,6 +501,7 @@ void emit_maybe_cmp_block(CG *c, const Expr *e, int depth) {
     MCell a, b;
     emit_line(c, depth, "(block (result i32)\n");
     int k = emit_maybe_operands(c, e->as.binop.lhs, e->as.binop.rhs, &a, &b, depth + 1);
+    if (c->check) emit_linef(c, depth + 1, "(call %s\n", pc_maybe_cmp(c, e->as.binop.op));
     emit_line(c, depth + 1, "(if (result i32)\n");
     emit_both_tags(c, &a, &b, TAG_INT, depth + 2);
     emit_linef(c, depth + 2, "(then (%s %s %s))\n", op->i64, a.i, b.i);
@@ -514,6 +536,13 @@ void emit_maybe_cmp_block(CG *c, const Expr *e, int depth) {
     emit_maybe_cell_box(c, &b, depth + 4 + mixed);
     emit_line(c, depth + 3 + mixed, mixed ? "))))))))\n" /* call, call, else, if(mixed), else, if, else, if */
                                           : "))))))\n"); /* call, call, else, if, else, if */
+    if (c->check) {                                      /* the operands boxed, the message, and the helper's `)` */
+        emit_maybe_cell_box(c, &a, depth + 2);
+        emit_maybe_cell_box(c, &b, depth + 2);
+        char what[16], mb[96];
+        snprintf(what, sizeof what, "`%s`", binop_text(e->as.binop.op));
+        emit_linef(c, depth + 2, "%s)\n", pc_msg(c, e->line, what, mb, sizeof mb));
+    }
     emit_line(c, depth, ")\n");
     c->mt_depth = k;
 }

@@ -314,8 +314,58 @@ static CmpKind cmp_numeric_kind(CG *c, const Expr *e) {
 /* Emit a typed numeric comparison (cmp_numeric_kind != CMP_NONE) as a raw
  * i32. An int-vs-float one is an f64 compare when the integer is a literal
  * that converts exactly, else the exact mixed helper. */
+static void emit_pc_msg(CG *c, const Expr *e, int depth);
+static void emit_cmp_i32_in(CG *c, const Expr *e, int depth, CmpKind kind);
+
+/* --check-proofs: the typed comparison through a helper that also asks the
+ * runtime (proofs.c), spelled as emit_cmp_i32_in spells it inline. */
+static void emit_cmp_i32_checked(CG *c, const Expr *e, int depth, CmpKind kind) {
+    const CmpOp *op = cmp_op(e->as.binop.op);
+    const Expr *l = e->as.binop.lhs, *r = e->as.binop.rhs;
+    char name[48], native[160];
+    const char *ta = "i64", *tb = "i64";
+    const char *opname = binop_helper(e->as.binop.op) + 5;
+    switch (kind) {
+    case CMP_INT:
+        snprintf(name, sizeof name, "$pc_cmp_ii_%s", opname);
+        snprintf(native, sizeof native, "(%s (local.get $a) (local.get $b))", op->i64);
+        break;
+    case CMP_FLOAT:
+        ta = tb = "f64";
+        snprintf(name, sizeof name, "$pc_cmp_ff_%s", opname);
+        snprintf(native, sizeof native, "(%s (local.get $a) (local.get $b))", op->f64);
+        break;
+    default: {
+        int int_left = kind == CMP_INT_FLOAT;
+        ta = int_left ? "i64" : "f64";
+        tb = int_left ? "f64" : "i64";
+        if (expr_is_exact_f64_int_literal(int_left ? l : r)) {
+            snprintf(name, sizeof name, "$pc_cmp_%s_lit_%s", int_left ? "if" : "fi", opname);
+            snprintf(native, sizeof native, int_left ? "(%s (f64.convert_i64_s (local.get $a)) (local.get $b))" : "(%s (local.get $a) (f64.convert_i64_s (local.get $b)))",
+                     op->f64);
+        } else {
+            snprintf(name, sizeof name, "$pc_cmp_%s_%s", int_left ? "if" : "fi", opname);
+            snprintf(native, sizeof native, "%s(call %s (local.get $a) (local.get $b))%s", op->negate ? "(i32.eqz " : "",
+                     int_left ? op->int_float : op->float_int, op->negate ? ")" : "");
+        }
+    }
+    }
+    emit_linef(c, depth, "(call %s\n", pc_helper(c, name, ta, tb, "i32", native, binop_helper(e->as.binop.op)));
+    if (strcmp(ta, "i64") == 0) emit_int_expr(c, l, depth + 1);
+    else emit_num_as_f64(c, l, depth + 1);
+    if (strcmp(tb, "i64") == 0) emit_int_expr(c, r, depth + 1);
+    else emit_num_as_f64(c, r, depth + 1);
+    emit_pc_msg(c, e, depth + 1);
+    emit_line(c, depth, ")\n");
+}
+
 static void emit_cmp_i32(CG *c, const Expr *e, int depth, CmpKind kind) {
     ex_op(c, e, OPC_NATIVE);
+    if (c->check) emit_cmp_i32_checked(c, e, depth, kind);
+    else emit_cmp_i32_in(c, e, depth, kind);
+}
+
+static void emit_cmp_i32_in(CG *c, const Expr *e, int depth, CmpKind kind) {
     const CmpOp *op = cmp_op(e->as.binop.op);
     const Expr *l = e->as.binop.lhs, *r = e->as.binop.rhs;
     if (kind == CMP_INT_FLOAT || kind == CMP_FLOAT_INT) {
@@ -889,7 +939,15 @@ void emit_function_expr(CG *c, const LuaFunc *fn, int depth) {
 
 /* ----- table operations ----- */
 static void emit_index_expr(CG *c, const Expr *e, int depth) {
-    int fb = frozen_builtin_of(c, e);
+    int fb = c->no_freeze ? -1 : frozen_builtin_of(c, e);
+    if (fb >= 0 && c->check) { /* the closure, checked against the lookup */
+        pc_frozen_open(c, fb, depth);
+        c->no_freeze = 1;
+        emit_index_expr(c, e, depth + 1);
+        c->no_freeze = 0;
+        pc_frozen_close(c, e, depth);
+        return;
+    }
     if (fb >= 0) { /* `math.floor` of a library table nothing stores into: the closure */
         emit_linef(c, depth, "(global.get $g_%s)\n", builtin_func_name(fb) + 1);
         return;
@@ -1073,6 +1131,45 @@ static void emit_table_ctor(CG *c, const Expr *e, int depth) {
 
 /* ----- unboxed int / float expression trees ----- */
 
+/* The inline spelling of an integer binop: an i64 opcode (*iop) or a prelude
+ * function (*fn). Shared with the --check-proofs helpers (proofs.c), which
+ * compute what the inline code computes; --check-proofs=selftest makes `+`
+ * wrong here, so a test can watch the check fire. */
+void int_binop_native(const CG *c, BinOp op, const char **iop, const char **fn) {
+    *iop = *fn = NULL;
+    switch (op) {
+    case BIN_ADD: *iop = c->check == 2 ? "i64.sub" : "i64.add"; break;
+    case BIN_SUB: *iop = "i64.sub"; break;
+    case BIN_MUL: *iop = "i64.mul"; break;
+    case BIN_BAND: *iop = "i64.and"; break;
+    case BIN_BOR: *iop = "i64.or"; break;
+    case BIN_BXOR: *iop = "i64.xor"; break;
+    case BIN_FDIV: *fn = "$idiv_floor"; break;
+    case BIN_MOD: *fn = "$imod_floor"; break;
+    default: break;
+    }
+}
+
+/* The --check-proofs helper of an integer binop (proofs.c). */
+static const char *pc_int_binop(CG *c, BinOp op, char *buf, size_t cap) {
+    const char *iop, *fn;
+    int_binop_native(c, op, &iop, &fn);
+    char native[96];
+    if (fn) snprintf(native, sizeof native, "(call %s (local.get $a) (local.get $b))", fn);
+    else snprintf(native, sizeof native, "(%s (local.get $a) (local.get $b))", iop);
+    snprintf(buf, cap, "$pc_int_%s", binop_helper(op) + 5);
+    return pc_helper(c, buf, "i64", "i64", "i64", native, binop_helper(op));
+}
+
+/* The message argument of a --check-proofs helper call for operator e. */
+static void emit_pc_msg(CG *c, const Expr *e, int depth) {
+    char what[16], buf[96];
+    snprintf(what, sizeof what, "`%s`",
+             e->kind == EXPR_BINOP ? binop_text(e->as.binop.op) : e->as.unop.op == UN_NEG ? "-"
+                                                                                          : "~");
+    emit_linef(c, depth, "%s\n", pc_msg(c, e->line, what, buf, sizeof buf));
+}
+
 /* Emit `e` (which must satisfy expr_is_int) as a raw i64 on the wasm stack. */
 void emit_int_expr(CG *c, const Expr *e, int depth) {
     if (!c->ok) return;
@@ -1091,6 +1188,17 @@ void emit_int_expr(CG *c, const Expr *e, int depth) {
         return;
     case EXPR_UNOP:
         ex_op(c, e, OPC_NATIVE);
+        if (c->check) {
+            int neg = e->as.unop.op == UN_NEG;
+            emit_linef(c, depth, "(call %s\n",
+                       pc_helper(c, neg ? "$pc_int_neg" : "$pc_int_bnot", "i64", NULL, "i64",
+                                 neg ? "(i64.sub (i64.const 0) (local.get $a))" : "(i64.xor (i64.const -1) (local.get $a))",
+                                 neg ? "$lua_neg" : "$lua_bnot"));
+            emit_int_expr(c, e->as.unop.operand, depth + 1);
+            emit_pc_msg(c, e, depth + 1);
+            emit_line(c, depth, ")\n");
+            return;
+        }
         if (e->as.unop.op == UN_NEG) {
             emit_line(c, depth, "(i64.sub (i64.const 0)\n");
             emit_int_expr(c, e->as.unop.operand, depth + 1);
@@ -1104,22 +1212,16 @@ void emit_int_expr(CG *c, const Expr *e, int depth) {
     case EXPR_BINOP: {
         ex_op(c, e, OPC_NATIVE);
         const char *op = NULL, *fn = NULL;
-        switch (e->as.binop.op) {
-        case BIN_ADD: op = "i64.add"; break;
-        case BIN_SUB: op = "i64.sub"; break;
-        case BIN_MUL: op = "i64.mul"; break;
-        case BIN_BAND: op = "i64.and"; break;
-        case BIN_BOR: op = "i64.or"; break;
-        case BIN_BXOR: op = "i64.xor"; break;
-        case BIN_FDIV: fn = "$idiv_floor"; break;
-        case BIN_MOD: fn = "$imod_floor"; break;
-        default: break;
-        }
+        int_binop_native(c, e->as.binop.op, &op, &fn);
         emit_indent(c, depth);
-        if (fn) wat_appendf(c->w, "(call %s\n", fn);
+        char hb[64];
+        const char *checked = c->check ? pc_int_binop(c, e->as.binop.op, hb, sizeof hb) : NULL;
+        if (checked) wat_appendf(c->w, "(call %s\n", checked);
+        else if (fn) wat_appendf(c->w, "(call %s\n", fn);
         else wat_appendf(c->w, "(%s\n", op);
         emit_int_expr(c, e->as.binop.lhs, depth + 1);
         emit_int_expr(c, e->as.binop.rhs, depth + 1);
+        if (checked) emit_pc_msg(c, e, depth + 1);
         emit_line(c, depth, ")\n");
         return;
     }
@@ -1157,8 +1259,12 @@ void emit_float_expr(CG *c, const Expr *e, int depth) {
         return;
     case EXPR_UNOP: /* UN_NEG */
         ex_op(c, e, OPC_NATIVE);
-        emit_line(c, depth, "(f64.neg\n");
+        if (c->check)
+            emit_linef(c, depth, "(call %s\n",
+                       pc_helper(c, "$pc_flt_neg", "f64", NULL, "f64", "(f64.neg (local.get $a))", "$lua_neg"));
+        else emit_line(c, depth, "(f64.neg\n");
         emit_num_as_f64(c, e->as.unop.operand, depth + 1);
+        if (c->check) emit_pc_msg(c, e, depth + 1);
         emit_line(c, depth, ")\n");
         return;
     case EXPR_BINOP: {
@@ -1171,9 +1277,18 @@ void emit_float_expr(CG *c, const Expr *e, int depth) {
         case BIN_DIV: op = "f64.div"; break;
         default: break;
         }
-        emit_linef(c, depth, "(%s\n", op);
+        if (c->check) {
+            char name[48], native[96];
+            snprintf(name, sizeof name, "$pc_flt_%s", binop_helper(e->as.binop.op) + 5);
+            snprintf(native, sizeof native, "(%s (local.get $a) (local.get $b))", op);
+            emit_linef(c, depth, "(call %s\n",
+                       pc_helper(c, name, "f64", "f64", "f64", native, binop_helper(e->as.binop.op)));
+        } else {
+            emit_linef(c, depth, "(%s\n", op);
+        }
         emit_num_as_f64(c, e->as.binop.lhs, depth + 1);
         emit_num_as_f64(c, e->as.binop.rhs, depth + 1);
+        if (c->check) emit_pc_msg(c, e, depth + 1);
         emit_line(c, depth, ")\n");
         return;
     }
@@ -1218,6 +1333,12 @@ void emit_expr(CG *c, const Expr *e, int depth) {
     case EXPR_STRING: emit_string_literal(c, e->as.s.bytes, e->as.s.len, depth); break;
     case EXPR_VAR: {
         int fb = frozen_builtin_of(c, e);
+        if (fb >= 0 && c->check) { /* the closure, checked against the lookup */
+            pc_frozen_open(c, fb, depth);
+            emit_var_read(c, e->as.var.kind, e->as.var.idx, depth + 1);
+            pc_frozen_close(c, e, depth);
+            break;
+        }
         if (fb >= 0) { /* a builtin nothing reassigns: its closure */
             emit_linef(c, depth, "(global.get $g_%s)\n", builtin_func_name(fb) + 1);
             break;
