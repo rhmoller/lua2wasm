@@ -381,6 +381,25 @@ static MunitResult test_direct_method_calls(const MunitParameter params[], void 
     return MUNIT_OK;
 }
 
+/* A local the table-layout analysis shows never holds a number is no
+ * maybe-typed slot, even when it is an arithmetic operand: `c + v(1)` on a
+ * table calls its __add (function 0) directly, not through the tagged
+ * number lowering and $lua_add. */
+static MunitResult test_table_locals_not_maybe(const MunitParameter params[], void *fixture) {
+    (void)params; (void)fixture;
+    char *m = main_func_wat("local V = {}\n"
+                            "V.__add = function(a, b) return setmetatable({x = a.x + b.x}, V) end\n"
+                            "local function v(x) return setmetatable({x = x}, V) end\n"
+                            "local c = v(0)\n"
+                            "c = c + v(1)\n"
+                            "c = c + v(2)\n"
+                            "print(c.x)\n");
+    munit_assert_null(strstr(m, "$Lt"));
+    munit_assert_not_null(strstr(m, "(call $user_0_da1"));
+    free(m);
+    return MUNIT_OK;
+}
+
 /* type() returns preallocated name strings, and a literal type name in the
  * program is that same object, so comparing a kept name needs no allocation
  * and compares by identity; `type(x) == "number"` itself never makes one. */
@@ -543,6 +562,7 @@ static MunitTest tests[] = {
     { "/ctor_shape",           test_ctor_shape,             NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/inline_caches",        test_inline_caches,          NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/direct_method_calls",  test_direct_method_calls,    NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
+    { "/table_locals_not_maybe", test_table_locals_not_maybe, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/type_names_shared",    test_type_names_shared,      NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/concat_flatten",       test_concat_flatten,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/run_once_loops",       test_run_once_loops,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },

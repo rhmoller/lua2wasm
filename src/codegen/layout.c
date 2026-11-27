@@ -2621,6 +2621,16 @@ int layout_metamethod(const CG *c, const Expr *e, int *table_rhs, int *nilable) 
     return v >> 2;
 }
 
+int layout_never_number(const CG *c, int fn, int slot) {
+    const Layouts *L = c->lay;
+    if (!L || !L->analyzed || fn < -1 || fn >= L->a.nf) return 0;
+    const A *a = &L->a;
+    int n = (fn >= 0 ? a->pr->funcs.items[fn]->n_locals : a->pr->main_n_locals);
+    if (slot < 0 || slot >= n) return 0;
+    AV v = a->nodes[a->local_base[fn + 1] + slot];
+    return !(v.prim & (P_NUM | P_UNK | P_STR)); /* a string converts in arithmetic */
+}
+
 int layout_len_raw(const CG *c, const Expr *e) {
     const Layouts *L = c->lay;
     return L && L->analyzed && pm_get(&L->a.len_map, e) > 0;

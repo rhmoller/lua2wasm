@@ -631,6 +631,9 @@ const char *binop_event(BinOp op); /* "__add", ...; NULL for and / or */
 /* `#x` that can't call __len (x always a string, or a table that never has
  * a metatable): its result is the raw length, an integer. */
 int layout_len_raw(const CG *c, const Expr *e);
+/* Local `slot` of function fn (-1: the main chunk) never holds a number or
+ * a string, by the layout analysis: tables, functions, booleans, nil. */
+int layout_never_number(const CG *c, int fn, int slot);
 /* A call whose callee is always one builtin, read from a variable or a
  * library field (so the callee needs no evaluating): its index, else -1. */
 int layout_call_builtin(const CG *c, const Expr *call);

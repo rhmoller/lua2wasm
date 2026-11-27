@@ -664,7 +664,8 @@ void compute_maybe_slots(CG *c, const Block *body, int n_locals, int n_params,
     for (int i = 0; i < n_locals; i++) {
         out[i] = !(captured && captured[i]) &&
                  !(c->cur_is_int && c->cur_is_int[i]) && !(c->cur_is_float && c->cur_is_float[i]) &&
-                 (u.use[i] || (u.key[i] && i >= n_params));
+                 (u.use[i] || (u.key[i] && i >= n_params)) &&
+                 !layout_never_number(c, c->cur_func_idx, i); /* a table operand: its metamethod */
     }
     for (int i = 0; i < n_locals; i++) u.key[i] = u.key[i] && !u.use[i];
     free(u.use);
