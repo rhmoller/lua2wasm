@@ -54,6 +54,7 @@ int expr_is_int(CG *c, const Expr *e) {
         default: return 0;
         }
     case EXPR_UNOP:
+        if (e->as.unop.op == UN_LEN) return layout_len_raw(c, e); /* no __len: the raw length */
         return (e->as.unop.op == UN_NEG || e->as.unop.op == UN_BNOT) && expr_is_int(c, e->as.unop.operand);
     case EXPR_CALL:
         if (math_call_type(c, e) == NT_INT) return 1;
@@ -345,8 +346,9 @@ static int expr_has_opaque(CG *c, const Expr *e) {
         return expr_has_opaque(c, e->as.binop.lhs) || expr_has_opaque(c, e->as.binop.rhs);
     case EXPR_UNOP:
         /* `#x` is a number the runtime produces (a table's border, a
-         * string's length, or __len's result) */
-        return e->as.unop.op == UN_LEN || (e->as.unop.op == UN_NEG && expr_has_opaque(c, e->as.unop.operand));
+         * string's length, or __len's result), unless no __len can run */
+        if (e->as.unop.op == UN_LEN) return !layout_len_raw(c, e);
+        return e->as.unop.op == UN_NEG && expr_has_opaque(c, e->as.unop.operand);
     default: return 0;
     }
 }

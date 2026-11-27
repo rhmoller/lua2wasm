@@ -1476,6 +1476,14 @@ void emit_int_expr(CG *c, const Expr *e, int depth) {
         }
         return;
     case EXPR_UNOP:
+        if (e->as.unop.op == UN_LEN) { /* no __len (layout_len_raw): the raw length */
+            emit_line(c, depth, "(call $len_raw\n");
+            if (c->check) emit_line(c, depth + 1, "(call $pc_len_raw\n");
+            emit_expr(c, e->as.unop.operand, depth + 1 + c->check);
+            if (c->check) pc_len_raw_close(c, e->line, depth + 2);
+            emit_line(c, depth, ")\n");
+            return;
+        }
         ex_op(c, e, OPC_NATIVE);
         if (c->check) {
             int neg = e->as.unop.op == UN_NEG;

@@ -628,6 +628,9 @@ int layout_call_target(const CG *c, const Expr *call, int *maybe_nil);
  * metatable holds it, is the right one), else -1. */
 int layout_metamethod(const CG *c, const Expr *e, int *table_rhs);
 const char *binop_event(BinOp op); /* "__add", ...; NULL for and / or */
+/* `#x` that can't call __len (x always a string, or a table that never has
+ * a metatable): its result is the raw length, an integer. */
+int layout_len_raw(const CG *c, const Expr *e);
 /* A call whose callee is always one builtin, read from a variable or a
  * library field (so the callee needs no evaluating): its index, else -1. */
 int layout_call_builtin(const CG *c, const Expr *call);
@@ -690,6 +693,7 @@ const char *pc_msg(CG *c, int line, const char *what, char *buf, size_t cap);
 /* --check-proofs: the arguments closing a (call $pc_fid <closure>) that checks
  * a direct call's closure is K's. */
 void pc_fid_close(CG *c, int line, const LuaFunc *K, int depth);
+void pc_len_raw_close(CG *c, int line, int depth);
 /* A fixed --check-proofs message, as a string constant expression. */
 const char *pc_static_msg(CG *c, const char *text, char *buf, size_t cap);
 const char *pc_helper(CG *c, const char *name, const char *ta, const char *tb, const char *rt, const char *native,

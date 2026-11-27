@@ -1105,6 +1105,12 @@
   ;; Fast path: the array part's last slot is never nil, so if nothing in the
   ;; hash part continues it (t[alen+1] is nil) then $alen is a border.
   ;; Otherwise keep walking the hash part from there until the run ends.
+  ;; `#x` the compiler proved can't call __len (layout.c, prove_len): a
+  ;; string's byte length or a table's border, as an i64.
+  (func $len_raw (param $v anyref) (result i64)
+    (if (ref.test (ref $LuaString) (local.get $v))
+      (then (return (i64.extend_i32_u (call $str_length (ref.cast (ref $LuaString) (local.get $v)))))))
+    (i64.extend_i32_s (call $tab_len (ref.cast (ref $LuaTable) (local.get $v)))))
   (func $tab_len (param $t (ref $LuaTable)) (result i32)
     (local $i i32) (local $alen i32)
     (local.set $alen (struct.get $LuaTable $alen (local.get $t)))

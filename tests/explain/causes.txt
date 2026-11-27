@@ -1,7 +1,7 @@
 lua2wasm --explain: tests/explain/causes.lua
 tests/explain/causes.lua:2: 1. mixed-number: `s` holds both integers (line 2) and floats (line 4)
-    5 checked operations, all in loops; 2 also have another cause
-    at lines 4, 8, 17, 20
+    6 checked operations, 5 in loops; 2 also have another cause
+    at lines 4, 8, 17, 20, 22
     fix: store a float at line 2 (`0.0`, not `0`), or keep the two kinds in separate variables
 tests/explain/causes.lua:12: 2. generic-for: `v` is a variable of a generic `for`, which is never typed
     2 checked operations, all in loops; 1 also has another cause
@@ -51,11 +51,11 @@ tests/explain/causes.lua:15: 13. indirect-parameter: `q` is a parameter of f, wh
     1 checked operation, none in loops; 1 also has another cause
     at line 15
     fix: call f directly, as a local function, with exactly its parameters
-tests/explain/causes.lua:15: 14. length: `#` can call a __len metamethod, so its result is checked
+tests/explain/causes.lua:22: 14. length: `#` can call a __len metamethod, so its result is checked
     1 checked operation, none in loops
-    at line 15
+    at line 22
     fix: nothing to change
 
-operations: 15.4% typed (2 typed, 11 checked, 0 generic)
-calls: 16.7% direct (1 direct, 5 indirect)
-tree-shaking: on: the program names every builtin it can reach, so 70 of 96 are left out
+operations: 20.0% typed (3 typed, 12 checked, 0 generic)
+calls: 28.6% direct (2 direct, 5 indirect)
+tree-shaking: on: the program names every builtin it can reach, so 69 of 96 are left out

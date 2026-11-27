@@ -136,6 +136,9 @@ typedef struct {
     /* prove_metamethod: operators whose metamethod is always one function:
      * expression -> (function index << 1) | (1 when the table is the rhs) */
     PtrMap mm_map;
+    /* prove_len: `#x` that can't call __len (x a string, or a table that
+     * never has a metatable): expression -> 1 */
+    PtrMap len_map;
 } A;
 
 typedef struct CallTarget {
@@ -452,6 +455,14 @@ static int has_tables(const A *a, AV v) {
     if (v.prim & P_UNK) return 1;
     for (int s = 0; s < a->ns; s++)
         if (bit(&v, s)) return 1;
+    return 0;
+}
+
+/* t's tables may have a metatable (or t is unknown). */
+static int may_have_meta(A *a, AV t) {
+    if (t.prim & P_UNK) return 1;
+    for (int s = 0; s < a->ns; s++)
+        if (bit(&t, s) && has_tables(a, node(a, a->sites[s].meta))) return 1;
     return 0;
 }
 
@@ -2163,8 +2174,21 @@ static void prove_metamethod(A *a, const Expr *e) {
     if (f >= 0) pm_put(&a->mm_map, e, (f << 1) | rhs);
 }
 
+/* `#x` whose result is the raw length, an integer: x is always a string,
+ * or always a table that never has a metatable (so no __len). */
+static void prove_len(A *a, const Expr *e) {
+    AV v = eval(a, e->as.unop.operand);
+    if ((v.prim & ~P_STR) != 0) return;
+    for (int i = a->ns; i < a->ns + a->nf + a->nb; i++)
+        if (bit(&v, i)) return;
+    if (has_tables(a, v) && may_have_meta(a, v)) return;
+    if (!v.prim && !has_tables(a, v)) return; /* never evaluated */
+    pm_put(&a->len_map, e, 1);
+}
+
 static void prove_expr(const Expr *e, void *ctx) {
     if (e->kind == EXPR_INDEX) prove_read(ctx, e);
+    if (e->kind == EXPR_UNOP && e->as.unop.op == UN_LEN) prove_len(ctx, e);
     if (e->kind == EXPR_BINOP || e->kind == EXPR_UNOP) prove_metamethod(ctx, e);
     if (e->kind == EXPR_CALL || e->kind == EXPR_METHOD_CALL) prove_call(ctx, e);
     for_each_subexpr(e, prove_expr, ctx);
@@ -2218,14 +2242,6 @@ typedef struct {
     const Expr **stores;         /* values stored into them */
     int n_stores, max_stores;
 } FloatLoop;
-
-/* t's tables may have a metatable (or t is unknown). */
-static int may_have_meta(A *a, AV t) {
-    if (t.prim & P_UNK) return 1;
-    for (int s = 0; s < a->ns; s++)
-        if (bit(&t, s) && has_tables(a, node(a, a->sites[s].meta))) return 1;
-    return 0;
-}
 
 static void fl_num(FloatLoop *x, int l, int s) {
     int v = l << 8 | s;
@@ -2527,6 +2543,11 @@ int layout_metamethod(const CG *c, const Expr *e, int *table_rhs) {
     return v >> 1;
 }
 
+int layout_len_raw(const CG *c, const Expr *e) {
+    const Layouts *L = c->lay;
+    return L && L->analyzed && pm_get(&L->a.len_map, e) > 0;
+}
+
 int layout_call_builtin(const CG *c, const Expr *call) {
     const Layouts *L = c->lay;
     if (!L || !L->analyzed) return -1;
@@ -2578,6 +2599,7 @@ void layout_free(CG *c) {
     free(a->call_map.slots);
     free(a->calls_to);
     free(a->mm_map.slots);
+    free(a->len_map.slots);
     free(a->int_line);
     free(a->float_line);
     while (a->arena) {

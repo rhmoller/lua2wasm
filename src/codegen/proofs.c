@@ -17,7 +17,9 @@
  * so a helper computes exactly what the unchecked code computes;
  *   - every direct call: its closure must be the function it was compiled to
  *     reach (a closure's $fid is its function's index; a funcref has no
- *     identity test of its own). */
+ *     identity test of its own);
+ *   - every `#` proved raw: its operand must be a string or a table without
+ *     a metatable. */
 #include "internal.h"
 
 int codegen_check_proofs;
@@ -182,6 +184,27 @@ void pc_fid_close(CG *c, int line, const LuaFunc *K, int depth) {
              c->src_name, line, K->line);
     pc_str(c, what, mb, sizeof mb);
     emit_linef(c, depth, "(i32.const %d) %s)\n", K->func_idx, mb);
+}
+
+/* `(call $pc_len_raw <operand>` ... the rest: the message if the operand of
+ * a `#` proved raw (layout.c, prove_len) is neither a string nor a table
+ * without a metatable. */
+void pc_len_raw_close(CG *c, int line, int depth) {
+    if (!pc_once(c, "$pc_len_raw"))
+        wat_append(&c->pc_defs, "  (func $pc_len_raw (param $v anyref) (param $msg anyref) (result anyref)\n"
+                                "    (if (ref.test (ref $LuaString) (local.get $v)) (then (return (local.get $v))))\n"
+                                "    (if (ref.test (ref $LuaTable) (local.get $v))\n"
+                                "      (then (if (ref.is_null (struct.get $LuaTable $meta\n"
+                                "                   (ref.cast (ref $LuaTable) (local.get $v))))\n"
+                                "              (then (return (local.get $v))))))\n"
+                                "    (call $proof_failed (local.get $msg))\n"
+                                "    (local.get $v))\n");
+    char what[160], mb[160];
+    snprintf(what, sizeof what,
+             "lua2wasm --check-proofs: %s:%d: a `#` proved raw reached a value that may have __len\n", c->src_name,
+             line);
+    pc_str(c, what, mb, sizeof mb);
+    emit_linef(c, depth, "%s)\n", mb);
 }
 
 const char *pc_static_msg(CG *c, const char *text, char *buf, size_t cap) {
