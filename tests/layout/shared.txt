@@ -1,0 +1,14 @@
+lua2wasm --dump-layouts: tests/layout/shared.lua
+site 3: no layout, no constant string fields
+  [other keys]: table(4,5)
+site 4: layout L1
+site 5: layout L1
+site 15: layout L2
+layout L1, from sites 4, 5
+  mass: float
+  x: integer|float
+  y: integer|float
+layout L2, from site 15
+  x: integer
+  y: integer
+function 7(bs: table(3), dt: float) -> nil

@@ -62,6 +62,9 @@ work (`src/codegen/explain.c`; goldens in `tests/explain/`, `test_explain`).
 `scripts/count.sh FILE.lua` ranks the same report by measured execution counts
 (`--count` build → host writes `<wasm>.counts` → `--explain --counts=FILE`;
 `src/codegen/count.c`, `test_count`). Measure with it before choosing what to specialize.
+`--dump-layouts` prints the whole-program table analysis of design note 26
+(`src/codegen/layout.c`: allocation sites, layouts, field types, call targets;
+goldens in `tests/layout/`, `test_layouts`). It doesn't change the module yet.
 Compatibility scorecard over the official Lua suite: `scripts/smoke-official-tests.sh`.
 
 ## Freestanding wasm build (the compiler, compiled to wasm)

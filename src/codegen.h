@@ -58,6 +58,17 @@ extern ExplainOpts codegen_explain;
  * exits, for `--explain --counts=FILE` (src/codegen/count.c). */
 extern int codegen_count;
 
+/* --dump-layouts: when `out` is set, codegen_module appends to it what the
+ * table-layout analysis found: each allocation site, whether it can get a
+ * layout (or why not), each layout's field types, and the functions each
+ * method or field call may reach (src/codegen/layout.c; design note 26,
+ * phase 0). The module it emits is the same either way. */
+typedef struct {
+    const char *path;
+    WatBuilder *out;
+} LayoutOpts;
+extern LayoutOpts codegen_layouts;
+
 /* --check-proofs: when set, the module checks what the compiler proved as it
  * runs (typed and checked operators against the runtime helpers, read-only
  * stdlib names against their lookups, run-once functions) and traps with a

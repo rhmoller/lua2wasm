@@ -570,6 +570,9 @@ void ex_record_index(CG *c, const Expr *e, int cls);
 void ex_record_global(CG *c, const Expr *e);
 void ex_tree_shake(CG *c, int state, const TreeShakeEscape *esc, int removed, int total);
 
+/* ----- layout.c ----- */
+void layout_report(CG *c, int closed, const TreeShakeEscape *esc);
+
 /* ----- count.c ----- */
 /* Site kinds, shared by explain.c's records and count.c's fingerprint. */
 enum { SITE_OP,

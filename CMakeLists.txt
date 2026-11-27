@@ -23,6 +23,7 @@ set(COMPILER_SOURCES
     src/codegen/arrays.c
     src/codegen/stmt.c
     src/codegen/outline.c
+    src/codegen/layout.c
     src/codegen/count.c
     src/codegen/explain.c
     src/codegen/proofs.c
@@ -200,6 +201,14 @@ add_test(
             ${CMAKE_BINARY_DIR}
 )
 # --explain: report goldens, and the report leaves the module unchanged.
+# --dump-layouts: the table-layout analysis (design note 26, phase 0).
+add_test(
+    NAME test_layouts
+    COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_layouts.sh
+            $<TARGET_FILE:lua2wasm>
+            ${CMAKE_SOURCE_DIR}
+            ${CMAKE_BINARY_DIR}
+)
 # --count: counted builds behave like plain ones; --explain --counts goldens.
 add_test(
     NAME test_count

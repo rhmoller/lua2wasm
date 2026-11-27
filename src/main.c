@@ -91,6 +91,7 @@ static void usage(const char *prog) {
             "  --count             count how often each site --explain reports runs; the host\n"
             "                      writes the counts to <out.wasm>.counts as the program exits\n"
             "  --counts=FILE       with --explain: rank by those counts (same program and flags)\n"
+            "  --dump-layouts      print, on stderr, the table-layout analysis (design note 26)\n"
             "  --check-proofs      the module checks, as it runs, what the compiler proved\n"
             "                      (typed operators, read-only stdlib, run-once functions)\n"
             "                      and traps with a message where a proof fails\n",
@@ -156,6 +157,7 @@ int main(int argc, char **argv) {
     int opt = 1; /* numeric/call specialization on by default; -O0 disables */
     int explain = EXPLAIN_OFF;
     const char *counts_path = NULL;
+    int dump_layouts = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             out = argv[++i];
@@ -167,6 +169,8 @@ int main(int argc, char **argv) {
             explain = EXPLAIN_TEXT;
         } else if (strcmp(argv[i], "--explain=json") == 0) {
             explain = EXPLAIN_JSON;
+        } else if (strcmp(argv[i], "--dump-layouts") == 0) {
+            dump_layouts = 1;
         } else if (strcmp(argv[i], "--count") == 0) {
             codegen_count = 1;
         } else if (strncmp(argv[i], "--counts=", 9) == 0) {
@@ -199,7 +203,7 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (!in || (!out && !explain && !counts_path)) {
+    if (!in || (!out && !explain && !counts_path && !dump_layouts)) {
         usage(argv[0]);
         return 2;
     }
@@ -290,6 +294,9 @@ int main(int argc, char **argv) {
     WatBuilder report;
     wat_init(&report);
     codegen_explain = (ExplainOpts){.mode = explain, .path = in, .out = &report};
+    WatBuilder layouts;
+    wat_init(&layouts);
+    if (dump_layouts) codegen_layouts = (LayoutOpts){.path = in, .out = &layouts};
     uint64_t *counts = NULL;
     if (counts_path) {
         if (!explain) codegen_explain.mode = EXPLAIN_TEXT;
@@ -303,6 +310,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (codegen_explain.mode) fputs(wat_cstr(&report), stderr);
+    if (dump_layouts) fputs(wat_cstr(&layouts), stderr);
+    wat_free(&layouts);
     wat_free(&report);
     free(counts);
     if (!out) {

@@ -1,0 +1,2 @@
+lua2wasm --dump-layouts: tests/layout/open.lua
+not analyzed: `_G` at line 3 reaches values by name, so every table escapes

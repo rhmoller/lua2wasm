@@ -1299,6 +1299,7 @@ int codegen_module(const ParseResult *pr, const char *src_name,
      * only counts when nothing can reach it by name at run time. */
     if (c.opt_int) compute_run_once(&c, pr, !escaped && !embed_api);
     if (c.opt_int) compute_frozen(&c, !escaped && !embed_api);
+    if (codegen_layouts.out) layout_report(&c, !escaped && !embed_api, &esc);
     int effective_tree_shake = tree_shake || !escaped;
     int ts_removed = 0, ts_total = 0; /* for --explain: what a tree-shake leaves out */
     for (int i = 0; i < nb; i++) {

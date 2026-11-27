@@ -35,6 +35,7 @@ APP_SRC=(
     src/codegen/arrays.c
     src/codegen/stmt.c
     src/codegen/outline.c
+    src/codegen/layout.c
     src/codegen/count.c
     src/codegen/explain.c
     src/codegen/proofs.c

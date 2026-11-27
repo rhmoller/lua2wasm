@@ -1,0 +1,20 @@
+lua2wasm --dump-layouts: tests/layout/disqualify.lua
+site 2: no layout, a computed string key is stored at line 4
+  name: integer|string
+  n: integer
+site 6: layout L1
+  [other keys]: string
+site 9: layout L2
+site 13: layout L3
+site 15: no layout, escapes at line 16 (passed to unknown code)
+site 18: no layout, escapes at line 20 (held by an escaped table)
+site 19: no layout, escapes at line 20 (passed to unknown code)
+site 22: no layout, no constant string fields
+layout L1, from site 6
+  i: integer
+  j: integer
+layout L2, from site 9
+  v: integer
+layout L3, from site 13
+  k: integer
+function 12() -> nil|integer

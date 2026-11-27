@@ -1,7 +1,9 @@
 # 26 — Table layouts: typed WasmGC structs for tables the program builds
 
-Status: accepted (2026-11-27), with the decisions at the end. Nothing
-implemented yet. Phase 0 (the analysis) comes first.
+Status: accepted (2026-11-27), with the decisions at the end. Phase 0
+(the analysis) is implemented: `src/codegen/layout.c`, printed by
+`--dump-layouts`, goldens in `tests/layout/` (`test_layouts`). It changes
+no code yet. What it found is under "Phase 0 findings".
 
 ## Problem
 
@@ -325,3 +327,56 @@ further.
    (`--trace-gc`, the wall-clock A/B). Slim the base to metatable, id,
    descriptor and a lazily allocated overflow table only if that shows it
    matters.
+
+## Phase 0 findings (2026-11-27)
+
+Implemented as designed, with a few details settled along the way:
+
+- **Positions.** Eight result and argument positions are tracked one by one,
+  and a ninth stands for "the rest".
+- **Escape lines.** The dump names the line where each site escapes.
+- **Closed-world exceptions.** A program that names `debug` other than for
+  `debug.traceback` / `debug.getmetatable` isn't analyzed.
+  `debug.setmetatable` can give strings or numbers a metatable, after which
+  any operator may call anything.
+- **Speed.** The whole fixpoint takes milliseconds: 95 sites in the
+  official suite's `sort.lua` take 7 ms.
+- **Robustness.** It ran under ASan/UBSan over every Lua file in the
+  repository, and over the official suite with its `require`/`load`/`_ENV`
+  lines removed, with no errors.
+
+What it says about the benchmarks:
+
+| bench | layouts found | field types |
+|---|---|---|
+| nbody | one layout for all five bodies | `mass` float; `x y z vx vy vz` integer\|float (the sun starts at `0`) |
+| oo | `Vec {x, y}`, `Particle {id, ...}` | `x, y` integer\|float |
+| entities | `Vec`, the entity record, the class metatables | `hp, w, h` integer, `alive` boolean, `state` string, `age` integer\|float |
+| vectors | `Vec3 {x, y, z}` | integer\|float\|table (see 1 below) |
+
+Method calls resolve: `p:step()` in oo, `o:update()` in entities (three
+classes, so three targets), and every `Vec3` method in vectors reach one
+known function.
+
+Precision gaps that later phases must close:
+
+1. **Type tests don't narrow.** Vectors' `__mul` branches on
+   `type(a) == "number"`. A flow-insensitive analysis merges both branches,
+   so a `Vec3` field may hold a table, and the layout's fields become
+   `anyref`-like. Narrowing locals under `type(x) == "..."` tests needs a
+   flow-sensitive pass over each function. Phase 1 needs this for vectors.
+2. **Fields assigned after the constructor may be absent.** Class methods
+   are usually stored after `local C = {}` (`function C.m() ... end`), so a
+   flow-insensitive analysis can't prove they're present when read.
+   - Reads include nil, and fall through `__index` to the parent class
+     (`Derived.new` may be `Base.new`, `tests/layout/methods.lua`).
+   - Phase 3 needs an "initialization phase" rule: stores in straight-line
+     main-chunk code right after the constructor, before anything can read
+     the table, count as constructor keys.
+3. **Element reads include nil** (out of range), so typed locals fed from
+   arrays need a null check before their first field access. That costs
+   little; the cast already does it.
+4. **`ipairs` values include nil.** This is conservative: the loop stops at
+   the first nil, so the value is never nil inside the body. It's cheap to
+   refine when phase 1 needs it.
+
