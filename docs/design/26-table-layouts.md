@@ -547,5 +547,44 @@ Open:
 - **Array elements are still checked.** Their reads include nil (out of
   range), so phase 2 needs bounds or per-iteration speculation (Bun's loop
   restart) before typed array parts pay.
-- **Polymorphic method calls** (entities' three `update`s) stay indirect.
+- **Polymorphic method calls** (entities' three `update`s) stay indirect;
+  their lookups now hit a per-site cache of up to four classes (below).
 
+## As built: type tests, method caches, lengths (2026-11-27)
+
+Commits `7a1510c`, `a7b705b` and `1606558`, behind the diff cases
+`type_tests`, `literal_compares` and `raw_length` (every compile mode) and
+`tests/layout/narrow.lua`.
+
+- **Type tests narrow the analysis.** The fixpoint stays flow-insensitive,
+  with one exception (`narrow_test`, `walk_seq`). A read of a local that is
+  never assigned after its declaration is narrowed by the
+  `type(x) == "name"` tests in force:
+  - inside the arm that tests it, to that type;
+  - in later arms, the `else`, and after an arm that always returns, to
+    the rest.
+
+  Each read's narrowing is recorded by expression, so the proofs and
+  codegen's queries see the values the fixpoint saw. vectors' `__mul`
+  (`if type(a) == "number"`) no longer stores tables into number fields.
+- **`type(x) == "name"`** (or `~=`), with the frozen builtin `type` and one
+  argument, compiles to `$type_is`: the test `basic_type_name` makes, with
+  no name and no string compare. A name no value has (`"thread"`,
+  `"userdata"`) is false, and its argument is still evaluated.
+- **`v == "literal"`** compiles to `$eq_lit_str`: identity, then the bytes
+  when `v` is a string, else false. `__eq` needs two tables, so no
+  metamethod can run.
+- **`setmetatable({...}, mt)`**, with the builtin nothing replaces, is
+  inline (`$setmeta_new`). The table is fresh, so it has no `__metatable`
+  to protect.
+- **Polymorphic method caches.** A method-call site's `$MIC` is a chain of
+  up to `$mic_max` (4) entries, each with its own receiver shape, metatable
+  shape and class. A miss fills an unused entry or grows the chain; past
+  the limit it refills the first.
+- **Raw lengths (`prove_len`).** `#x` where x is always a string, or always
+  a table whose sites never get a metatable, is the raw length: an integer
+  to `expr_is_int`, not opaque to the maybe machinery, emitted as
+  `$len_raw`. `--check-proofs` checks the operand (`$pc_len_raw`).
+
+Results, wall clock, against main before phase 3: entities 0.381 -> 0.255,
+vectors 0.470 -> 0.449, closures 0.047 -> 0.037. The rest is unchanged.

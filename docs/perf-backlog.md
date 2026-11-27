@@ -8,7 +8,8 @@ item lands or a measurement changes.
 ## Where we stand
 
 Seconds, best of three, on one machine, Node 26, 2026-11-27 (after design
-note 26: table layouts, direct calls and metamethods, float versions).
+note 26: table layouts, direct calls and metamethods, float versions, type
+tests, polymorphic method caches and raw lengths).
 `TIME` is `os.clock()`, CPU time, which for lua2wasm includes V8's
 background compiler and parallel GC threads; `wall` is the same run timed
 by the wall clock (`LUA2WASM_CLOCK=wall`), the fairer comparison with
@@ -16,19 +17,19 @@ single-threaded Lua. LuaJIT is there for scale.
 
 | bench | lua5.5 | luajit | lua2wasm | ratio | wall | wall ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| nbody | 0.435 | 0.038 | 0.074 | 0.17× | 0.070 | 0.16× |
-| spectralnorm | 0.902 | 0.034 | 0.198 | 0.22× | 0.195 | 0.22× |
-| binarytrees | 0.358 | 0.172 | 0.122 | 0.34× | 0.080 | 0.22× |
-| fannkuch | 0.820 | 0.210 | 0.339 | 0.41× | 0.337 | 0.41× |
-| oo | 0.458 | 0.071 | 0.194 | 0.42× | 0.177 | 0.39× |
-| vectors | 1.078 | 0.526 | 0.560 | 0.52× | 0.482 | 0.45× |
-| entities | 0.673 | 0.076 | 0.359 | 0.53× | 0.309 | 0.46× |
-| nbody_arr | 0.386 | 0.034 | 0.222 | 0.58× | 0.215 | 0.56× |
-| tilemap | 0.286 | 0.125 | 0.210 | 0.73× | 0.147 | 0.51× |
-| particles | 0.594 | 0.103 | 0.446 | 0.75× | 0.413 | 0.70× |
-| closures | 0.074 | 0.051 | 0.061 | 0.82× | 0.044 | 0.59× |
-| hashtab | 0.099 | 0.031 | 0.113 | 1.14× | 0.073 | 0.74× |
-| strings | 0.066 | 0.037 | 0.107 | 1.62× | 0.059 | 0.89× |
+| nbody | 0.441 | 0.039 | 0.067 | 0.15× | 0.061 | 0.14× |
+| spectralnorm | 0.904 | 0.034 | 0.199 | 0.22× | 0.192 | 0.21× |
+| binarytrees | 0.363 | 0.175 | 0.127 | 0.35× | 0.084 | 0.23× |
+| oo | 0.463 | 0.071 | 0.192 | 0.41× | 0.177 | 0.38× |
+| fannkuch | 0.819 | 0.210 | 0.340 | 0.42× | 0.335 | 0.41× |
+| entities | 0.683 | 0.077 | 0.307 | 0.45× | 0.260 | 0.38× |
+| vectors | 1.085 | 0.520 | 0.501 | 0.46× | 0.449 | 0.41× |
+| nbody_arr | 0.388 | 0.035 | 0.218 | 0.56× | 0.213 | 0.55× |
+| tilemap | 0.291 | 0.129 | 0.198 | 0.68× | 0.150 | 0.52× |
+| closures | 0.076 | 0.052 | 0.054 | 0.71× | 0.039 | 0.51× |
+| particles | 0.597 | 0.106 | 0.456 | 0.76× | 0.424 | 0.71× |
+| hashtab | 0.104 | 0.032 | 0.111 | 1.07× | 0.071 | 0.68× |
+| strings | 0.066 | 0.037 | 0.106 | 1.61× | 0.059 | 0.89× |
 
 ## Measuring
 
@@ -85,7 +86,11 @@ single-threaded Lua. LuaJIT is there for scale.
 
 **Table layouts** ([note 26](design/26-table-layouts.md), accepted
 2026-11-27; phases 0, 1 and 3 landed with direct metamethods and float
-versions of loops, see the note's "As built" sections. Open: typed array
+versions of loops, see the note's "As built" sections; then type tests
+narrowing the analysis, `type(x) == "name"` and `v == "literal"` as direct
+tests, setmetatable of a fresh table inline, method caches of up to four
+classes per site, and `#` without a reachable __len as a typed integer
+(entities 0.36 -> 0.31, closures 0.061 -> 0.054). Open: typed array
 parts (phase 2: element reads are int-or-float-or-nil, so they need bounds
 or speculation to pay), vectors' metamethods running in two entries, and
 int-or-float values in short-lived tables (the field counters don't drop
