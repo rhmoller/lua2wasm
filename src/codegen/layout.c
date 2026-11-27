@@ -2117,11 +2117,11 @@ static void prove_call(A *a, const Expr *e) {
     pm_put(&a->call_map, e, a->n_calls_to++);
 }
 
-/* The one function every table in t calls for `event`: t holds only tables,
- * each with a metatable (never missing), whose `event` field is present and
- * always that function. -1 otherwise. */
-static int handler_of(A *a, AV t, int event) {
-    if (t.prim) return -1;
+/* The one function every table in t calls for `event`: t holds only tables
+ * (or nil too, when nil_ok), each with a metatable (never missing), whose
+ * `event` field is present and always that function. -1 otherwise. */
+static int handler_of(A *a, AV t, int event, int nil_ok) {
+    if (t.prim & ~(nil_ok ? P_NIL : 0)) return -1;
     int f = -1, any = 0;
     for (int i = 0; i < a->ns + a->nf + a->nb; i++) {
         if (!bit(&t, i)) continue;
@@ -2151,27 +2151,33 @@ static int handler_of(A *a, AV t, int event) {
 /* An arithmetic or bitwise operator, `-x` or `#x` whose metamethod is
  * always one function: the left operand is always a table with a handler
  * for it, or always a number (never a string, which has metamethods of its
- * own) with the right one such a table. */
+ * own) with the right one such a table. That table operand may also be nil
+ * (an array element, say): codegen then tests it, and a nil takes the
+ * generic operator, which raises or finds the other operand's handler. */
 static void prove_metamethod(A *a, const Expr *e) {
     int f = -1, rhs = 0;
+    AV tab = {0};
     if (e->kind == EXPR_BINOP) {
         BinOp op = e->as.binop.op;
         if (op > BIN_SHR) return; /* arithmetic and bitwise only (not .., comparisons, and/or) */
         int ev = key_lit(a, binop_event(op));
         AV l = eval(a, e->as.binop.lhs), r = eval(a, e->as.binop.rhs);
-        f = handler_of(a, l, ev);
+        f = handler_of(a, l, ev, 1);
+        tab = l;
         if (f < 0 && l.prim && (l.prim & ~P_NUM) == 0 && !has_tables(a, l)) {
             int other = 0;
             for (int i = a->ns; i < a->ns + a->nf + a->nb; i++) other |= bit(&l, i);
             if (!other) {
-                f = handler_of(a, r, ev);
+                f = handler_of(a, r, ev, 1);
+                tab = r;
                 rhs = 1;
             }
         }
     } else if (e->kind == EXPR_UNOP && (e->as.unop.op == UN_NEG || e->as.unop.op == UN_LEN)) {
-        f = handler_of(a, eval(a, e->as.unop.operand), key_lit(a, e->as.unop.op == UN_NEG ? "__unm" : "__len"));
+        tab = eval(a, e->as.unop.operand);
+        f = handler_of(a, tab, key_lit(a, e->as.unop.op == UN_NEG ? "__unm" : "__len"), 1);
     }
-    if (f >= 0) pm_put(&a->mm_map, e, (f << 1) | rhs);
+    if (f >= 0) pm_put(&a->mm_map, e, (f << 2) | ((tab.prim & P_NIL) ? 2 : 0) | rhs);
 }
 
 /* `#x` whose result is the raw length, an integer: x is always a string,
@@ -2534,13 +2540,14 @@ int layout_call_target(const CG *c, const Expr *call, int *maybe_nil) {
     return L->a.calls_to[i].func;
 }
 
-int layout_metamethod(const CG *c, const Expr *e, int *table_rhs) {
+int layout_metamethod(const CG *c, const Expr *e, int *table_rhs, int *nilable) {
     const Layouts *L = c->lay;
     if (!L || !L->analyzed) return -1;
     int v = pm_get(&L->a.mm_map, e);
     if (v < 0) return -1;
     if (table_rhs) *table_rhs = v & 1;
-    return v >> 1;
+    if (nilable) *nilable = (v >> 1) & 1;
+    return v >> 2;
 }
 
 int layout_len_raw(const CG *c, const Expr *e) {

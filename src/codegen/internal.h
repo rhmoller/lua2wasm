@@ -626,7 +626,7 @@ int layout_call_target(const CG *c, const Expr *call, int *maybe_nil);
 /* An operator (`a + b`, `-a`, `#a`, ...) whose metamethod is always one user
  * function: its index (and *table_rhs when the table operand, whose
  * metatable holds it, is the right one), else -1. */
-int layout_metamethod(const CG *c, const Expr *e, int *table_rhs);
+int layout_metamethod(const CG *c, const Expr *e, int *table_rhs, int *nilable);
 const char *binop_event(BinOp op); /* "__add", ...; NULL for and / or */
 /* `#x` that can't call __len (x always a string, or a table that never has
  * a metatable): its result is the raw length, an integer. */

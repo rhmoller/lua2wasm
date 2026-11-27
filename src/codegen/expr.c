@@ -511,8 +511,8 @@ static void emit_concat_parts(CG *c, const Expr *const *parts, int k, int depth)
  * frame entry either). A unary operator passes its operand twice, as Lua
  * does. 0 (emitting nothing) when the handler's signature doesn't fit. */
 static int emit_direct_metamethod(CG *c, const Expr *e, int depth) {
-    int rhs = 0;
-    int f = layout_metamethod(c, e, &rhs);
+    int rhs = 0, nilable = 0;
+    int f = layout_metamethod(c, e, &rhs, &nilable);
     if (f < 0) return 0;
     const LuaFunc *K = c->pr->funcs.items[f];
     const FuncSig *sg = target_sig(c, K);
@@ -546,6 +546,18 @@ static int emit_direct_metamethod(CG *c, const Expr *e, int depth) {
                                                                                             : NULL;
     char icb[48], kb[160];
     const char *ic = ic_new(c, icb, sizeof icb);
+    if (nilable) { /* a nil table operand: the generic operator (raises, or the other operand's handler) */
+        emit_linef(c, depth, "(if (result anyref) (ref.is_null %s)\n", t[rhs].b);
+        emit_linef(c, depth + 1, "(then (call %s", unary ? (e->as.unop.op == UN_NEG ? "$lua_neg" : "$lua_len") : binop_helper(e->as.binop.op));
+        for (int i = 0; i < n_ops; i++) {
+            if (pt[i] == NT_INT) wat_appendf(c->w, " (call $make_int %s)", t[i].i);
+            else if (pt[i] == NT_FLOAT) wat_appendf(c->w, " (call $make_float %s)", t[i].f);
+            else wat_appendf(c->w, " %s", t[i].b);
+        }
+        wat_append(c->w, "))\n");
+        emit_line(c, depth + 1, "(else\n");
+        depth += 2;
+    }
     emit_line(c, depth, "(block (result anyref)\n");
     if (box) emit_line(c, depth + 1, box);
     emit_linef(c, depth + 1, "(call $user_%d_da1\n", K->func_idx);
@@ -562,6 +574,7 @@ static int emit_direct_metamethod(CG *c, const Expr *e, int depth) {
     emit_linef(c, depth + 2, "(call $mm_stack_enter (i32.const %d)))\n", fn_frame_weight(c, K));
     if (box) emit_line(c, depth + 1, ")\n");
     emit_linef(c, depth + 1, "(call $mm_stack_leave (i32.const %d)))\n", fn_frame_weight(c, K));
+    if (nilable) emit_line(c, depth - 2, "))\n");
     c->mt_depth = k;
     return 1;
 }

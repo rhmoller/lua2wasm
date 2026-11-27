@@ -380,7 +380,7 @@ int expr_involves_maybe(CG *c, const Expr *e) {
     if (!c->opt_int || !c->cur_is_maybe) return 0;
     /* an operator with a proven metamethod has a table operand: no number
      * lowering applies (expr.c calls the handler directly) */
-    if (layout_metamethod(c, e, NULL) >= 0) return 0;
+    if (layout_metamethod(c, e, NULL, NULL) >= 0) return 0;
     if (e->kind == EXPR_BINOP && is_cmp_op(e->as.binop.op))
         return expr_has_opaque(c, e) &&
                (expr_numeric_evidence(c, e->as.binop.lhs) || expr_numeric_evidence(c, e->as.binop.rhs));
@@ -933,7 +933,7 @@ static void infer_sites_visit(const Expr *e, void *ctx) {
     if (e->kind == EXPR_BINOP || e->kind == EXPR_UNOP) {
         /* an operator whose metamethod is called directly (expr.c,
          * emit_direct_metamethod): its operands are the handler's arguments */
-        int f = layout_metamethod(si->c, e, NULL);
+        int f = layout_metamethod(si->c, e, NULL, NULL);
         if (f < 0 || f >= si->c->n_sigs) return;
         FuncSig *sg = &si->c->sigs[f];
         sg->has_site = 1;

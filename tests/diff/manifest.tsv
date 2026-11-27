@@ -172,3 +172,4 @@ pass	float_versions	float versions of loops over int-or-float fields (note 26): 
 pass	type_tests	type(x) == "name" as a direct test, and the analysis narrowing x under it
 pass	literal_compares	v == "literal" by identity then bytes, and setmetatable({...}, mt) inline
 pass	raw_length	#x with no reachable __len as the raw length, a typed integer
+pass	metamethod_nil_operand	a direct metamethod whose table operand may be nil: nil takes the generic operator
