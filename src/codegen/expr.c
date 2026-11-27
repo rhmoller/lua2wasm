@@ -897,7 +897,9 @@ static void emit_direct_call_as(CG *c, const Expr *e, const LuaFunc *K, const ch
      * $lua_call_any does, popped after the call; a tail call replaces the
      * top frame instead, as the generic tail call does. A bound local or
      * self-recursive call has always gone without (see direct_call_target). */
-    int frame = !bound_target(c, e);
+    /* (a function fn_float_pure admits can't observe its frame: it calls
+     * nothing that inspects the stack and can't recurse) */
+    int frame = !bound_target(c, e) && !fn_float_pure(c, K);
     if (frame) layout_target(c, e, &maybe_nil);
     if (e->kind == EXPR_METHOD_CALL) emit_park_receiver(c, e, depth);
     if (tail) {

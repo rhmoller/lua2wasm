@@ -1167,6 +1167,17 @@ static AV eval_binop(A *a, const Expr *e) {
         return out;
     }
     if (op == BIN_OR) {
+        /* `c and x or y` with x never nil or false: x or y (the falsy part
+         * of `c and x` comes from c, and `or` replaces it) */
+        const Expr *lhs = e->as.binop.lhs;
+        if (lhs->kind == EXPR_BINOP && lhs->as.binop.op == BIN_AND) {
+            AV x = eval(a, lhs->as.binop.rhs);
+            if (!(x.prim & (P_NIL | P_BOOL | P_UNK))) {
+                AV out = copy(a, x);
+                join(a, &out, r, 0);
+                return out;
+            }
+        }
         AV out = copy(a, l);
         out.prim &= ~P_NIL;
         join(a, &out, r, 0);
@@ -2360,6 +2371,7 @@ struct Layouts {
 
 typedef struct {
     A *a;
+    CG *c;
     int ok;
     int *nums, n_nums, max_nums; /* the fields: layout << 8 | slot */
     const Expr **stores;         /* values stored into them */
@@ -2382,7 +2394,11 @@ static void fl_expr(const Expr *e, void *ctx) {
     case EXPR_CALL: {
         int i = pm_get(&a->call_map, e);
         int b = i < 0 ? -1 : a->calls_to[i].builtin;
-        if (b < 0 || builtin_class(b) != BLT_LIB_MATH) x->ok = 0;
+        int f = i < 0 || a->calls_to[i].maybe_nil ? -1 : a->calls_to[i].func;
+        /* a pure function, through a direct call: one of the sites whose
+         * argument types make its parameters typed numbers */
+        if (b < 0 && f >= 0 && !direct_call_target(x->c, e)) f = -1;
+        if (b >= 0 ? builtin_class(b) != BLT_LIB_MATH : f < 0 || !fn_float_pure(x->c, a->pr->funcs.items[f])) x->ok = 0;
         break;
     }
     case EXPR_METHOD_CALL: x->ok = 0; break;
@@ -2488,7 +2504,7 @@ int layout_float_loop(CG *c, const Stmt *loop, int *nums, int max_nums, const Ex
     A *a = &L->a;
     int saved = a->cur_fn;
     a->cur_fn = c->cur_func_idx;
-    FloatLoop x = {.a = a, .ok = 1, .nums = nums, .max_nums = max_nums, .stores = stores, .max_stores = max_stores};
+    FloatLoop x = {.a = a, .c = c, .ok = 1, .nums = nums, .max_nums = max_nums, .stores = stores, .max_stores = max_stores};
     fl_stmt(loop, &x);
     if (x.ok) {
         const Block *body = loop->kind == STMT_FOR_NUM ? &loop->as.for_num.body

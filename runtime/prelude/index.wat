@@ -651,7 +651,16 @@
     (array.set $TArr (ref.as_non_null (struct.get $LuaTable $arr (local.get $t))) (local.get $i) (global.get $g_fmark))
     (i32.const 1))
   (func $spec_f_ok (param $tv anyref) (param $k i64) (result i32)
+    (local $t (ref $LuaTable))
     (if (global.get $g_spec_every) (then (if (call $spec_inject) (then (return (i32.const 0))))))
+    ;; the common case, small enough to inline: an unboxed float already
+    (if (ref.test (ref $LuaTable) (local.get $tv))
+      (then
+        (local.set $t (ref.cast (ref $LuaTable) (local.get $tv)))
+        (if (i64.lt_u (i64.sub (local.get $k) (i64.const 1)) (i64.extend_i32_u (struct.get $LuaTable $alen (local.get $t))))
+          (then (if (ref.test (ref $FMark) (array.get $TArr (ref.as_non_null (struct.get $LuaTable $arr (local.get $t)))
+                                                              (i32.wrap_i64 (i64.sub (local.get $k) (i64.const 1)))))
+                  (then (return (i32.const 1))))))))
     (call $spec_norm (local.get $tv) (local.get $k)))
   (func $spec_f (param $tv anyref) (param $k i64) (result f64 i32)
     (local $t (ref $LuaTable)) (local $i i32)

@@ -1334,3 +1334,89 @@ void free_ibox(CG *c) {
     c->ibox_main = NULL;
     c->n_ibox_fn = 0;
 }
+
+/* ===== Functions a float version of a loop may call =====
+ * layout_float_loop admits a call when it can't run user code or change
+ * anything visible: every parameter a typed number (so its operators can't
+ * reach a metamethod), and a body of locals, number literals, arithmetic,
+ * comparisons and control flow, calling only math builtins and other such
+ * functions. No table access, globals, strings, concatenation or `#`; an
+ * upvalue only as a callee. (Errors it raises, it raises in either
+ * version, at the same point.) */
+typedef struct {
+    CG *c;
+    int pure;
+} PureScan;
+static void pure_expr(const Expr *e, void *ctx);
+static void pure_stmt(const Stmt *s, void *ctx) {
+    PureScan *p = ctx;
+    switch (s->kind) {
+    case STMT_LOCAL:
+        if (s->as.local.attribs) p->pure = 0;
+        break;
+    case STMT_ASSIGN:
+        for (int i = 0; i < s->as.assign.n_targets; i++)
+            if (s->as.assign.targets[i].kind != TGT_VAR || s->as.assign.targets[i].as.var.kind != VAR_LOCAL) p->pure = 0;
+        break;
+    case STMT_IF:
+    case STMT_WHILE:
+    case STMT_REPEAT:
+    case STMT_FOR_NUM:
+    case STMT_DO:
+    case STMT_RETURN:
+    case STMT_BREAK: break;
+    default: p->pure = 0; break;
+    }
+    if (p->pure) for_each_own_expr(s, pure_expr, ctx);
+}
+static void pure_expr(const Expr *e, void *ctx) {
+    PureScan *p = ctx;
+    if (!p->pure) return;
+    switch (e->kind) {
+    case EXPR_INT:
+    case EXPR_FLOAT:
+    case EXPR_TRUE:
+    case EXPR_FALSE:
+    case EXPR_NIL: return;
+    case EXPR_VAR:
+        if (e->as.var.kind != VAR_LOCAL) p->pure = 0;
+        return;
+    case EXPR_BINOP:
+        if (e->as.binop.op == BIN_CONCAT) p->pure = 0;
+        break;
+    case EXPR_UNOP:
+        if (e->as.unop.op == UN_LEN) p->pure = 0;
+        break;
+    case EXPR_CALL: {
+        if (callee_math_kind(p->c, e->as.call.callee) == MB_NONE) {
+            int maybe_nil = 1, f = layout_call_target(p->c, e, &maybe_nil);
+            if (f < 0 || maybe_nil || !fn_float_pure(p->c, p->c->pr->funcs.items[f])) {
+                p->pure = 0;
+                return;
+            }
+        }
+        for (size_t i = 0; i < e->as.call.nargs; i++) pure_expr(e->as.call.args[i], ctx);
+        return; /* the callee: a variable read */
+    }
+    default: p->pure = 0; return;
+    }
+    for_each_subexpr(e, pure_expr, ctx);
+}
+int fn_float_pure(CG *c, const LuaFunc *fn) {
+    int f = fn->func_idx;
+    if (f < 0 || f >= c->n_sigs || fn->is_vararg) return 0;
+    if (!c->float_pure) c->float_pure = xcalloc((size_t)c->n_sigs + 1, 1);
+    if (c->float_pure[f]) return c->float_pure[f] == 1; /* 3 (in progress): recursion, not pure */
+    const FuncSig *sg = &c->sigs[f];
+    int ok = sg->has_site;
+    for (int p = 0; ok && p < sg->n_params; p++) ok = sg->param_ty[p] == NT_INT || sg->param_ty[p] == NT_FLOAT;
+    if (!ok) {
+        c->float_pure[f] = 2;
+        return 0;
+    }
+    c->float_pure[f] = 3;
+    PureScan p = {c, 1};
+    walk_stmts(&fn->body, pure_stmt, &p);
+    c->float_pure[f] = p.pure ? 1 : 2;
+    return p.pure;
+}

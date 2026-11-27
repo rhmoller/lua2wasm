@@ -287,6 +287,11 @@ typedef struct {
      * for continues from its counter's current value, its setup done. */
     struct SpecLoop *spec;
     int for_resume;
+    /* for_setup: the next numeric for emits its setup only (counter, limit,
+     * step); for_again: its back edge goes to $again_<for_again> instead
+     * (one iteration, then the version's entry checks again). */
+    int for_setup, for_again;
+    unsigned char *float_pure; /* by func_idx: fn_float_pure's answers (1 yes, 2 no, 3 in progress) */
     /* Int boxes (analysis.c, compute_ibox): captured locals held in an $IBox,
      * by slot — ibox_fn[func_idx] for a function, ibox_main for the main
      * chunk. NULL until computed (signature inference runs without them). */
@@ -663,6 +668,8 @@ typedef struct SpecLoop {
     int label;            /* $sr_<label>: a failed check's target */
 } SpecLoop;
 int spec_read(const CG *c, const Expr *e);
+/* A function a float version of a loop may call (analysis.c). */
+int fn_float_pure(CG *c, const LuaFunc *fn);
 void emit_spec_read(CG *c, const Expr *e, int depth);
 const char *binop_event(BinOp op); /* "__add", ...; NULL for and / or */
 /* `#x` that can't call __len (x always a string, or a table that never has

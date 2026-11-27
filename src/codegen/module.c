@@ -1402,5 +1402,6 @@ int codegen_module(const ParseResult *pr, const char *src_name,
     wat_free(&c.ol_pending);
     free(c.run_once);
     free(c.clo_once);
+    free(c.float_pure);
     return c.ok;
 }

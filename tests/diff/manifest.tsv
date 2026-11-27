@@ -193,3 +193,5 @@ pass	cell_params	int-or-float parameters passed as maybe cells, and unboxed cons
 pass	phase_reads_chains	C.__add = C.add continues the init phase; a:f():g() calls each method directly
 pass	closure_once	callees taken from the global of a closure made at most once; loops, goto, repeated builders, __index functions
 pass	spec_restart	restartable float versions: speculated element reads, every way a check fails
+pass	float_version_calls	float versions re-enter after an integer accumulator, call pure functions without frames
+pass	and_or_idiom	`c and a or b` in the layout analysis: a or b when a is never falsy
