@@ -281,6 +281,7 @@ typedef struct {
     int n_outlined;    /* $ol_N functions so far */
     WatBuilder ol_pending;
     unsigned char *run_once; /* by func_idx: the function provably runs at most once */
+    unsigned char *clo_once; /* by func_idx: at most one closure of it is ever made (compute_closure_once) */
     /* Int boxes (analysis.c, compute_ibox): captured locals held in an $IBox,
      * by slot — ibox_fn[func_idx] for a function, ibox_main for the main
      * chunk. NULL until computed (signature inference runs without them). */
@@ -567,6 +568,7 @@ enum { OL_START = 0,     /* (passed in) the first call: run the loop's setup */
        OL_RETURN = 3 };  /* a `return` inside it: return the value it handed back */
 int body_runs_once(const CG *c, const Body *b);
 void compute_run_once(CG *c, const ParseResult *pr, int closed);
+void compute_closure_once(CG *c, const ParseResult *pr);
 const char *ol_ret_type(const CG *c);
 int emit_outlined_loop(CG *c, const Stmt *s, int depth);
 int ol_nested_candidate(CG *c, const Stmt *s);
@@ -635,6 +637,10 @@ int layout_call_target(const CG *c, const Expr *call, int *maybe_nil);
  * function: its index (and *table_rhs when the table operand, whose
  * metatable holds it, is the right one), else -1. */
 int layout_metamethod(const CG *c, const Expr *e, int *table_rhs, int *nilable);
+/* A method call layout_call_target pins to one function (never nil) whose
+ * lookup runs no code: present keys and __index tables only, the receiver
+ * never anything but those tables or nil (which raises). */
+int layout_call_raw(const CG *c, const Expr *call);
 const char *binop_event(BinOp op); /* "__add", ...; NULL for and / or */
 /* `#x` that can't call __len (x always a string, or a table that never has
  * a metatable): its result is the raw length, an integer. */
@@ -705,6 +711,7 @@ const char *pc_msg(CG *c, int line, const char *what, char *buf, size_t cap);
  * a direct call's closure is K's. */
 void pc_fid_close(CG *c, int line, const LuaFunc *K, int depth);
 void pc_len_raw_close(CG *c, int line, int depth);
+void pc_clo_close(CG *c, int line, const LuaFunc *K, int depth);
 /* A fixed --check-proofs message, as a string constant expression. */
 const char *pc_static_msg(CG *c, const char *text, char *buf, size_t cap);
 const char *pc_helper(CG *c, const char *name, const char *ta, const char *tb, const char *rt, const char *native,

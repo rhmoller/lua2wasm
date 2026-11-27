@@ -249,6 +249,53 @@ void compute_run_once(CG *c, const ParseResult *pr, int closed) {
     free(gs.mentions);
 }
 
+/* ----- closures made at most once -----
+ * A function expression evaluated at most once makes at most one closure:
+ * in the main chunk or a run-once function, outside every loop, in a body
+ * with no goto (which could jump back). Such a closure is kept in a global
+ * when made (expr.c, emit_function_expr), so a call the analysis pins to
+ * the function, through a lookup that runs no code, needn't look it up. */
+typedef struct {
+    unsigned char *once;
+    int loops, has_goto;
+} CloOnce;
+static void clo_goto(const Stmt *s, void *ctx) {
+    if (s->kind == STMT_GOTO) ((CloOnce *)ctx)->has_goto = 1;
+}
+static void clo_expr(const Expr *e, void *ctx) {
+    CloOnce *o = ctx;
+    if (e->kind == EXPR_FUNCTION && !o->loops) o->once[e->as.func_expr.func->func_idx] = 1;
+    if (e->kind != EXPR_FUNCTION) for_each_subexpr(e, clo_expr, ctx); /* a body is its function's own */
+}
+static void clo_block(const Block *b, void *ctx);
+static void clo_stmt(const Stmt *s, CloOnce *o) {
+    int loop = s->kind == STMT_WHILE || s->kind == STMT_REPEAT || s->kind == STMT_FOR_NUM || s->kind == STMT_FOR_GEN;
+    if (s->kind == STMT_LOCAL_FUNC && !o->loops) o->once[s->as.local_func.func->func_idx] = 1;
+    o->loops += loop;
+    for_each_own_expr(s, clo_expr, o); /* a loop's own expressions (its condition) repeat too */
+    for_each_nested_block(s, clo_block, o);
+    o->loops -= loop;
+}
+static void clo_block(const Block *b, void *ctx) {
+    for (size_t i = 0; i < b->count; i++) clo_stmt(b->items[i], ctx);
+}
+static void clo_body(const Block *b, CloOnce *o) {
+    o->has_goto = 0;
+    walk_stmts(b, clo_goto, o);
+    if (o->has_goto) return;
+    o->loops = 0;
+    clo_block(b, o);
+}
+
+void compute_closure_once(CG *c, const ParseResult *pr) {
+    int nf = (int)pr->funcs.count;
+    CloOnce o = {.once = xcalloc((size_t)nf + 1, 1)};
+    clo_body(&pr->main_body, &o);
+    for (int f = 0; f < nf; f++)
+        if (c->run_once && c->run_once[f]) clo_body(&pr->funcs.items[f]->body, &o);
+    c->clo_once = o.once;
+}
+
 /* The type of what a `return` inside an outlined loop hands back: the value
  * the enclosing entry returns, or NULL in the main chunk (it returns none). */
 const char *ol_ret_type(const CG *c) {

@@ -510,6 +510,8 @@ static void emit_concat_parts(CG *c, const Expr *const *parts, int k, int depth)
  * stack budget as the generic metamethod call is ($call_mm1, which pushes no
  * frame entry either). A unary operator passes its operand twice, as Lua
  * does. 0 (emitting nothing) when the handler's signature doesn't fit. */
+static int closure_known(CG *c, const Expr *e, const LuaFunc *K);
+
 static int emit_direct_metamethod(CG *c, const Expr *e, int depth) {
     int rhs = 0, nilable = 0;
     int f = layout_metamethod(c, e, &rhs, &nilable);
@@ -570,10 +572,17 @@ static int emit_direct_metamethod(CG *c, const Expr *e, int depth) {
     emit_line(c, depth, "(block (result anyref)\n");
     if (box) emit_line(c, depth + 1, box);
     emit_linef(c, depth + 1, "(call $user_%d_da1\n", K->func_idx);
-    if (c->check) emit_line(c, depth + 2, "(call $pc_fid\n");
-    emit_linef(c, depth + 2, "(ref.cast (ref $LuaClosure) (call $lua_index_ic (struct.get $LuaTable $meta (ref.cast (ref $LuaTable) %s)) %s (i32.const %d) %s))\n",
-               t[rhs].b, kstr_expr(c, event, strlen(event), kb, sizeof kb), e->line, ic);
-    if (c->check) pc_fid_close(c, e->line, K, depth + 2);
+    int known = c->clo_once && c->clo_once[K->func_idx]; /* the handler's one closure, in $clo<f> */
+    if (known && !c->check) {
+        emit_linef(c, depth + 2, "(ref.as_non_null (global.get $clo%d))\n", K->func_idx);
+    } else {
+        if (c->check) emit_line(c, depth + 2, "(call $pc_fid\n");
+        if (c->check && known) emit_line(c, depth + 2, "(call $pc_clo\n");
+        emit_linef(c, depth + 2, "(ref.cast (ref $LuaClosure) (call $lua_index_ic (struct.get $LuaTable $meta (ref.cast (ref $LuaTable) %s)) %s (i32.const %d) %s))\n",
+                   t[rhs].b, kstr_expr(c, event, strlen(event), kb, sizeof kb), e->line, ic);
+        if (c->check && known) pc_clo_close(c, e->line, K, depth + 2);
+        if (c->check) pc_fid_close(c, e->line, K, depth + 2);
+    }
     for (int i = 0; i < K->n_params; i++) {
         const MCell *a = i < 2 ? &t[unary ? 0 : i] : NULL;
         int is_cell = cell && cell[i];
@@ -903,12 +912,22 @@ static void emit_direct_call_as(CG *c, const Expr *e, const LuaFunc *K, const ch
         depth++;
     }
     if (!tail) emit_linef(c, depth, "(call $user_%d_%s\n", K->func_idx, entry);
-    if (c->check) emit_line(c, depth + 1, "(call $pc_fid\n");
-    emit_line(c, depth + 1, maybe_nil ? "(call $direct_callee\n" : "(ref.cast (ref $LuaClosure)\n");
-    emit_callee(c, e, depth + 2);
-    if (maybe_nil) emit_linef(c, depth + 2, "(i32.const %d)\n", e->line);
-    emit_line(c, depth + 1, ")\n");
-    if (c->check) pc_fid_close(c, e->line, K, depth + 1);
+    if (closure_known(c, e, K) && !c->check) {
+        emit_line(c, depth + 1, "(if (result (ref $LuaClosure)) (ref.is_null (local.get $tmp_any))\n");
+        emit_line(c, depth + 2, "(then (ref.cast (ref $LuaClosure)\n");
+        emit_callee(c, e, depth + 3);
+        emit_line(c, depth + 2, "))\n");
+        emit_linef(c, depth + 2, "(else (ref.as_non_null (global.get $clo%d))))\n", K->func_idx);
+    } else {
+        if (c->check) emit_line(c, depth + 1, "(call $pc_fid\n");
+        if (c->check && closure_known(c, e, K)) emit_line(c, depth + 1, "(call $pc_clo\n");
+        emit_line(c, depth + 1, maybe_nil ? "(call $direct_callee\n" : "(ref.cast (ref $LuaClosure)\n");
+        emit_callee(c, e, depth + 2);
+        if (maybe_nil) emit_linef(c, depth + 2, "(i32.const %d)\n", e->line);
+        emit_line(c, depth + 1, ")\n");
+        if (c->check && closure_known(c, e, K)) pc_clo_close(c, e->line, K, depth + 1);
+        if (c->check) pc_fid_close(c, e->line, K, depth + 1);
+    }
     emit_typed_args(c, e, target_sig(c, K), depth + 1);
     if (frame)
         emit_linef(c, depth + 1, "(call %s (i32.const %d) (i32.const %d))\n",
@@ -1261,6 +1280,12 @@ void emit_fast_tail_call(CG *c, const Expr *e, int depth) {
  * upvalue table.
  */
 void emit_function_expr(CG *c, const LuaFunc *fn, int depth) {
+    int once = c->clo_once && c->clo_once[fn->func_idx]; /* kept in $clo<f> (compute_closure_once) */
+    if (once) {
+        emit_line(c, depth, "(block (result (ref $LuaClosure))\n");
+        emit_linef(c, depth + 1, "(global.set $clo%d\n", fn->func_idx);
+        depth += 2;
+    }
     emit_line(c, depth, "(struct.new $LuaClosure\n");
     emit_linef(c, depth + 1, "(ref.func $user_%d)\n", fn->func_idx);
     if (fn->n_upvalues == 0) {
@@ -1280,6 +1305,17 @@ void emit_function_expr(CG *c, const LuaFunc *fn, int depth) {
     else wat_append(c->w, "(ref.func $fast_adapter)\n");
     emit_linef(c, depth + 1, "(i32.const %d)\n", fn->func_idx);
     emit_line(c, depth, ")\n");
+    if (once) {
+        emit_line(c, depth - 1, ")\n");
+        emit_linef(c, depth - 1, "(ref.as_non_null (global.get $clo%d)))\n", fn->func_idx);
+    }
+}
+
+/* A pinned call's callee, K's one closure, when finding it runs no code:
+ * from $clo<K> rather than through the lookup (--check-proofs: the lookup,
+ * checked against it). The lookup still runs for a nil receiver, to raise. */
+static int closure_known(CG *c, const Expr *e, const LuaFunc *K) {
+    return e->kind == EXPR_METHOD_CALL && c->clo_once && c->clo_once[K->func_idx] && layout_call_raw(c, e);
 }
 
 /* ----- table operations ----- */

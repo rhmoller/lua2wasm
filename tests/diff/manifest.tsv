@@ -191,3 +191,4 @@ xfail	string_mt_index_hook	a replaced string-metatable __index isn't seen by str
 pass	index_chain_cache	the __index chain cache sees every change to the chain at a warm read site
 pass	cell_params	int-or-float parameters passed as maybe cells, and unboxed constructor fields
 pass	phase_reads_chains	C.__add = C.add continues the init phase; a:f():g() calls each method directly
+pass	closure_once	callees taken from the global of a closure made at most once; loops, goto, repeated builders, __index functions

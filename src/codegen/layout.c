@@ -146,6 +146,7 @@ typedef struct CallTarget {
     int func;      /* the user function's index, or -1 */
     int builtin;   /* the builtin's index, or -1 */
     int maybe_nil; /* the callee may be nil: the call raises */
+    int raw;       /* finding the callee runs no code (raw_lookup) */
 } CallTarget;
 
 typedef struct ProvenRead {
@@ -2152,16 +2153,58 @@ static void prove_read(A *a, const Expr *e) {
     a->reads[a->n_reads] = r;
     pm_put(&a->read_map, e, a->n_reads++);
 }
+/* Is `t.k` (constant key kc), for every table t can be, a lookup that runs
+ * no code and can't fail: t is never nil (a method call's receiver may be:
+ * codegen still raises then), and each of its tables holds k (present),
+ * or lacks it for good (never stored, no dynamic string keys, not escaped)
+ * with a metatable it never lacks whose __index is present and holds only
+ * tables that hold k. */
+static int raw_lookup(A *a, AV t, int kc, int nil_ok) {
+    if (kc < 0 || (t.prim & ~(nil_ok ? P_NIL : 0))) return 0;
+    int any = 0, idx = key_lit(a, "__index");
+    for (int i = 0; i < a->ns + a->nf + a->nb; i++) {
+        if (!bit(&t, i)) continue;
+        if (i >= a->ns || a->sites[i].escaped) return 0;
+        any = 1;
+        if (present(a, i, kc)) continue;
+        const Site *st = &a->sites[i];
+        AV dyn = node(a, st->dyn);
+        if (st->dynstr || dyn.prim || has_tables(a, dyn)) return 0;
+        for (int f = 0; f < st->n_fields; f++) {
+            AV v = node(a, st->fields[f].node);
+            if (st->fields[f].key == kc && (v.prim || has_tables(a, v))) return 0;
+            for (int j = a->ns; j < a->ns + a->nf + a->nb; j++)
+                if (st->fields[f].key == kc && bit(&v, j)) return 0;
+        }
+        AV m = node(a, st->meta);
+        if (m.prim) return 0;
+        for (int j = 0; j < a->ns + a->nf + a->nb; j++) {
+            if (!bit(&m, j)) continue;
+            if (j >= a->ns || a->sites[j].escaped || !present(a, j, idx)) return 0;
+            AV h = copy(a, node(a, site_field(a, j, idx)));
+            join(a, &h, node(a, a->sites[j].dyn), 0);
+            if (h.prim) return 0;
+            for (int k = 0; k < a->ns + a->nf + a->nb; k++) {
+                if (!bit(&h, k)) continue;
+                if (k >= a->ns || a->sites[k].escaped || !present(a, k, kc)) return 0;
+            }
+        }
+    }
+    return any;
+}
+
 /* A call (or method call) whose callee is always the same user function or
  * builtin, or nil. A builtin counts only when the callee expression reads a
  * variable or a library field, which can't have side effects: codegen may
  * then skip evaluating it. */
 static void prove_call(A *a, const Expr *e) {
     AV fn;
-    int pure = 0;
+    int pure = 0, raw = 0;
     if (e->kind == EXPR_METHOD_CALL) {
         AV recv = eval(a, e->as.method_call.recv);
-        fn = read(a, recv, tmp(a, P_STR), key_id(a, e->as.method_call.method, e->as.method_call.method_len), 0, 0);
+        int kc = key_id(a, e->as.method_call.method, e->as.method_call.method_len);
+        fn = read(a, recv, tmp(a, P_STR), kc, 0, 0);
+        raw = raw_lookup(a, recv, kc, 1);
     } else {
         const Expr *callee = e->as.call.callee;
         int b = frozen_builtin_of(a->c, callee);
@@ -2186,7 +2229,7 @@ static void prove_call(A *a, const Expr *e) {
         a->cap_calls_to = a->cap_calls_to ? a->cap_calls_to * 2 : 64;
         a->calls_to = xrealloc(a->calls_to, sizeof(CallTarget) * (size_t)a->cap_calls_to);
     }
-    a->calls_to[a->n_calls_to] = (CallTarget){func, builtin, (fn.prim & P_NIL) != 0};
+    a->calls_to[a->n_calls_to] = (CallTarget){func, builtin, (fn.prim & P_NIL) != 0, raw};
     pm_put(&a->call_map, e, a->n_calls_to++);
 }
 
@@ -2627,6 +2670,13 @@ int layout_call_target(const CG *c, const Expr *call, int *maybe_nil) {
     if (i < 0 || L->a.calls_to[i].func < 0) return -1;
     if (maybe_nil) *maybe_nil = L->a.calls_to[i].maybe_nil;
     return L->a.calls_to[i].func;
+}
+
+int layout_call_raw(const CG *c, const Expr *call) {
+    const Layouts *L = c->lay;
+    if (!L || !L->analyzed) return 0;
+    int i = pm_get(&L->a.call_map, call);
+    return i >= 0 && L->a.calls_to[i].func >= 0 && !L->a.calls_to[i].maybe_nil && L->a.calls_to[i].raw;
 }
 
 int layout_metamethod(const CG *c, const Expr *e, int *table_rhs, int *nilable) {

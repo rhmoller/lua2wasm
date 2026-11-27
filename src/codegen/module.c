@@ -1228,6 +1228,8 @@ static void emit_user_functions(CG *c) {
  * ($cshape_N) and the inline caches of constant-key ($ic_N) and method
  * ($mic_N) sites. */
 static void emit_site_globals(CG *c) {
+    for (size_t f = 0; c->clo_once && f < c->pr->funcs.count; f++)
+        if (c->clo_once[f]) wat_appendf(c->w, "  (global $clo%zu (mut (ref null $LuaClosure)) (ref.null $LuaClosure))\n", f);
     for (int i = 0; i < c->n_ctor_shapes; i++)
         wat_appendf(c->w, "  (global $cshape_%d (mut (ref null $Shape)) (ref.null $Shape))\n", i);
     for (int i = 0; i < c->n_ics; i++)
@@ -1328,6 +1330,7 @@ int codegen_module(const ParseResult *pr, const char *src_name,
         }
     }
     if (c.opt_int) compute_run_once(&c, pr, !escaped && !embed_api);
+    if (c.opt_int) compute_closure_once(&c, pr);
     int effective_tree_shake = tree_shake || !escaped;
     int ts_removed = 0, ts_total = 0; /* for --explain: what a tree-shake leaves out */
     for (int i = 0; i < nb; i++) {
@@ -1396,5 +1399,6 @@ int codegen_module(const ParseResult *pr, const char *src_name,
     free_ibox(&c);
     wat_free(&c.ol_pending);
     free(c.run_once);
+    free(c.clo_once);
     return c.ok;
 }

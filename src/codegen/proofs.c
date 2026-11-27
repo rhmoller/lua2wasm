@@ -19,7 +19,10 @@
  *     reach (a closure's $fid is its function's index; a funcref has no
  *     identity test of its own);
  *   - every `#` proved raw: its operand must be a string or a table without
- *     a metatable. */
+ *     a metatable;
+ *   - every call or metamethod the unchecked code takes from a closure's
+ *     global ($clo<f>, a function whose closure is made at most once): the
+ *     lookup it skips must find that closure. */
 #include "internal.h"
 
 int codegen_check_proofs;
@@ -184,6 +187,24 @@ void pc_fid_close(CG *c, int line, const LuaFunc *K, int depth) {
              c->src_name, line, K->line);
     pc_str(c, what, mb, sizeof mb);
     emit_linef(c, depth, "(i32.const %d) %s)\n", K->func_idx, mb);
+}
+
+/* `(call $pc_clo <closure>` ... the rest: the closure a pinned call or
+ * metamethod looked up must be K's one closure, the one its $clo<K> keeps
+ * (compute_closure_once, layout_call_raw), which the unchecked code uses. */
+void pc_clo_close(CG *c, int line, const LuaFunc *K, int depth) {
+    if (!pc_once(c, "$pc_clo"))
+        wat_append(&c->pc_defs, "  (func $pc_clo (param $f (ref $LuaClosure)) (param $want (ref null $LuaClosure))"
+                                " (param $msg anyref) (result (ref $LuaClosure))\n"
+                                "    (if (i32.eqz (ref.eq (local.get $f) (local.get $want)))\n"
+                                "      (then (call $proof_failed (local.get $msg))))\n"
+                                "    (local.get $f))\n");
+    char what[200], mb[200];
+    snprintf(what, sizeof what,
+             "lua2wasm --check-proofs: %s:%d: the function at line %d has another closure than the one kept\n",
+             c->src_name, line, K->line);
+    pc_str(c, what, mb, sizeof mb);
+    emit_linef(c, depth, "(global.get $clo%d) %s)\n", K->func_idx, mb);
 }
 
 /* `(call $pc_len_raw <operand>` ... the rest: the message if the operand of
