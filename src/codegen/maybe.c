@@ -370,7 +370,9 @@ void emit_maybe_lower(CG *c, const Expr *e, const MCell *d, int depth) {
         }
         break;
     case EXPR_BINOP:
-        if (maybe_arith_op(e->as.binop.op)) {
+        /* an operator whose metamethod is called directly has a table
+         * operand: no number lowering applies (expr.c, emit_direct_metamethod) */
+        if (maybe_arith_op(e->as.binop.op) && layout_metamethod(c, e, NULL, NULL) < 0) {
             ex_op(c, e, OPC_TESTED);
             MCell a, b;
             int k = emit_maybe_operands(c, e->as.binop.lhs, e->as.binop.rhs, &a, &b, depth);
@@ -428,6 +430,7 @@ void emit_maybe_lower(CG *c, const Expr *e, const MCell *d, int depth) {
         break;
     }
     case EXPR_UNOP:
+        if (layout_metamethod(c, e, NULL, NULL) >= 0) break; /* its handler, called directly */
         if (e->as.unop.op == UN_LEN) {
             emit_expr(c, e->as.unop.operand, depth);
             emit_len_cell(c, d, depth);

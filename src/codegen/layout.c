@@ -1971,7 +1971,8 @@ static void calls_stmt(const Stmt *s, void *ctx) { for_each_own_expr(s, calls_ex
  * phase. Anything else ends every phase of its block. A value is inert when
  * evaluating it runs no code: a constant, a function expression, a variable
  * read, a constructor of inert values, `setmetatable(<constructor>,
- * <inert>)` through the frozen builtin. Only these keys' presence changes;
+ * <inert>)` through the frozen builtin; a stored value may also read a key
+ * stored earlier in the phase (phase_read). Only these keys' presence changes;
  * a layout's keys still come from its constructor alone. */
 
 static int inert(A *a, const Expr *e) {
@@ -2022,6 +2023,23 @@ typedef struct {
 static void init_phases_block(const Block *b, void *ctx);
 static void init_phases_nested(A *a, const Stmt *s) { for_each_nested_block(s, init_phases_block, a); }
 
+/* `X.j`, with X a table in its phase and j stored earlier in it (`C.__add =
+ * C.add`): a raw read of a present, non-nil key, so it runs no code. Not for
+ * a table born with a metatable, whose stores may have gone to __newindex. */
+static int phase_read(A *a, const Phase *ph, int n, const Expr *v) {
+    if (v->kind != EXPR_INDEX || v->as.index.table->kind != EXPR_VAR || v->as.index.table->as.var.kind != VAR_LOCAL ||
+        v->as.index.key->kind != EXPR_STRING)
+        return 0;
+    int key = key_id(a, v->as.index.key->as.s.bytes, v->as.index.key->as.s.len);
+    for (int p = 0; p < n; p++) {
+        if (ph[p].slot != v->as.index.table->as.var.idx || a->sites[ph[p].site].born_meta) continue;
+        const Site *st = &a->sites[ph[p].site];
+        for (int i = 0; i < st->n_init; i++)
+            if (st->init_keys[i] == key) return 1;
+    }
+    return 0;
+}
+
 static void init_phases_block(const Block *b, void *ctx) {
     A *a = ctx;
     Phase *ph = xcalloc(b->count + 1, sizeof(Phase));
@@ -2045,7 +2063,7 @@ static void init_phases_block(const Block *b, void *ctx) {
             const Expr *v = s->as.assign.values[0];
             if (t->kind == TGT_INDEX && t->as.index.table->kind == EXPR_VAR &&
                 t->as.index.table->as.var.kind == VAR_LOCAL && t->as.index.key->kind == EXPR_STRING &&
-                v->kind != EXPR_NIL && inert(a, v)) {
+                v->kind != EXPR_NIL && (inert(a, v) || phase_read(a, ph, n, v))) {
                 for (int p = 0; p < n; p++)
                     if (ph[p].slot == t->as.index.table->as.var.idx) {
                         add_init_key(a, ph[p].site, key_id(a, t->as.index.key->as.s.bytes, t->as.index.key->as.s.len));

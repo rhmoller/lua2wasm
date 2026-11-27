@@ -771,7 +771,8 @@ const LuaFunc *direct_call_target(CG *c, const Expr *e) {
     const LuaFunc *K = bound_target(c, e);
     if (!K) K = layout_target(c, e, &maybe_nil);
     if (!K || K->is_vararg || (int)call_argc(e) != K->n_params) return NULL;
-    for (size_t i = 0; i < call_argc(e); i++)
+    /* a method call's receiver is one value whatever it is (`a:f():g()`) */
+    for (size_t i = e->kind == EXPR_METHOD_CALL ? 1 : 0; i < call_argc(e); i++)
         if (is_multival_tail(call_arg(e, i))) return NULL;
     return K;
 }
