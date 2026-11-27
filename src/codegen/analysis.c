@@ -55,7 +55,10 @@ int expr_is_int(CG *c, const Expr *e) {
         }
     case EXPR_UNOP:
         return (e->as.unop.op == UN_NEG || e->as.unop.op == UN_BNOT) && expr_is_int(c, e->as.unop.operand);
-    case EXPR_CALL: {
+    case EXPR_CALL:
+        if (math_call_type(c, e) == NT_INT) return 1;
+        /* fall through */
+    case EXPR_METHOD_CALL: {
         /* A direct call to an int-returning function, callable with typed args
          * from here, yields a raw i64 (its $user_N_da1 returns i64). */
         const LuaFunc *K = direct_call_target(c, e);
@@ -99,7 +102,10 @@ int expr_is_float(CG *c, const Expr *e) {
     }
     case EXPR_UNOP:
         return e->as.unop.op == UN_NEG && expr_is_float(c, e->as.unop.operand);
-    case EXPR_CALL: {
+    case EXPR_CALL:
+        if (math_call_type(c, e) == NT_FLOAT) return 1;
+        /* fall through */
+    case EXPR_METHOD_CALL: {
         /* A direct call to a float-returning function (its $user_N_da1 returns
          * f64), callable with typed args from here. */
         const LuaFunc *K = direct_call_target(c, e);
@@ -914,14 +920,16 @@ typedef struct {
 static void infer_sites_visit(const Expr *e, void *ctx) {
     SiteInfer *si = ctx;
     for_each_subexpr(e, infer_sites_visit, si); /* function bodies: walked on their own row */
-    if (e->kind != EXPR_CALL) return;
+    if (e->kind != EXPR_CALL && e->kind != EXPR_METHOD_CALL) return;
     const LuaFunc *K = direct_call_target(si->c, e);
     if (!K || K->func_idx < 0 || K->func_idx >= si->c->n_sigs) return;
     FuncSig *sg = &si->c->sigs[K->func_idx];
     sg->has_site = 1;
-    for (size_t i = 0; i < e->as.call.nargs && (int)i < sg->n_params; i++) {
+    for (size_t i = 0; i < call_argc(e) && (int)i < sg->n_params; i++) {
         if (sg->param_ty[i] == NT_ANY) continue;
-        NumTy nw = num_meet(sg->param_ty[i], expr_num_ty(si->c, e->as.call.args[i]));
+        /* a method call passes its receiver as a Lua value */
+        NumTy at = e->kind == EXPR_METHOD_CALL && i == 0 ? NT_ANY : expr_num_ty(si->c, call_arg(e, i));
+        NumTy nw = num_meet(sg->param_ty[i], at);
         if (nw != sg->param_ty[i]) {
             sg->param_ty[i] = nw;
             *si->changed = 1;

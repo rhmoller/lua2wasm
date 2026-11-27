@@ -1,40 +1,20 @@
 lua2wasm --explain: tests/count/counted.lua
 ranked by --counts: 200009 runs of 16 sites
-tests/count/counted.lua:9: 1. indirect-parameter: `k` is a parameter of Vec.scale, which is only called through its closure, so it isn't typed
-    2 checked operations, none in loops
-    ran 40000 times, 20.0% of all counted runs
-    at line 10
-    fix: call Vec.scale directly, as a local function, with exactly its parameters
-tests/count/counted.lua:16: 2. field-call: `v:scale` is a function read from a table
-    1 indirect call, it runs in loops
-    ran 20000 times, 10.0% of all counted runs
-    at line 16
-    fix: nothing to change; a hot helper can be a local function called directly
-tests/count/counted.lua:10: 3. field-call: `Vec.new` is a function read from a table
-    1 indirect call, none in loops
-    ran 20000 times, 10.0% of all counted runs
-    at line 10
-    fix: nothing to change; a hot helper can be a local function called directly
-tests/count/counted.lua:24: 4. generic-for: `x` is a variable of a generic `for`, which is never typed
+tests/count/counted.lua:24: 1. generic-for: `x` is a variable of a generic `for`, which is never typed
     1 checked operation, it runs in loops
     ran 3 times, 0.0% of all counted runs
     at line 24, through `s`
     fix: over an array, `for i = 1, #t do local v = t[i] ... end` keeps the index an integer
-tests/count/counted.lua:26: 5. spread-arguments: the last argument to `drive` is a call or `...`, whose results are all passed
+tests/count/counted.lua:26: 2. spread-arguments: the last argument to `drive` is a call or `...`, whose results are all passed
     1 indirect call, none in loops
     ran once
     at line 26
     fix: wrap it in parentheses to pass one value: `f((g()))`
-tests/count/counted.lua:26: 6. field-call: `Vec.new` is a function read from a table
-    1 indirect call, none in loops
-    ran once
-    at line 26
-    fix: nothing to change; a hot helper can be a local function called directly
 
-operations: 25.0% typed (1 typed, 3 checked, 0 generic)
-calls: 0.0% direct (0 direct, 7 indirect)
+operations: 75.0% typed (3 typed, 1 checked, 0 generic)
+calls: 42.9% direct (3 direct, 4 indirect)
 table reads: 5 by constant key, 0 by integer key, 0 by computed key
-operations run: 33.3% typed (20000 typed, 40003 checked, 0 generic)
-calls run: 0.0% direct (0 direct, 60005 indirect)
+operations run: 100.0% typed (60000 typed, 3 checked, 0 generic)
+calls run: 66.7% direct (40001 direct, 20004 indirect)
 table reads run: 80001 by constant key, 0 by integer key, 0 by computed key
 tree-shaking: on: the program names every builtin it can reach, so 76 of 96 are left out

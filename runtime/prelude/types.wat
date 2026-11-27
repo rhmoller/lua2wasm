@@ -70,7 +70,11 @@
                                    ;; the stack-budget guard in $push_call_frame
                                    (field $weight i32)
                                    ;; single-result entry: see $LuaFn1
-                                   (field $fast (ref $LuaFn1)))))
+                                   (field $fast (ref $LuaFn1))
+                                   ;; the user function's index ($user_N), -1 for a
+                                   ;; builtin: what --check-proofs compares a call
+                                   ;; the compiler made direct against
+                                   (field $fid i32))))
     (type $LuaFn (func (param (ref $LuaClosure))
                        (param (ref $ArgArr))
                        (result (ref $ArgArr))))

@@ -550,3 +550,68 @@ void emit_maybe_cmp_block(CG *c, const Expr *e, int depth) {
     emit_line(c, depth, ")\n");
     c->mt_depth = k;
 }
+
+/* ----- typed math calls -----
+ * A call whose callee the table-layout analysis pins to a math builtin
+ * (`math.sqrt`, or a local holding it: layout_call_builtin) and whose one
+ * argument is a typed number computes inline, as a raw number, what the
+ * builtin returns for that number. The callee is a variable or library field
+ * read, so skipping its evaluation changes nothing. */
+
+/* Builtins that return a float for any number: sqrt inline, the rest through
+ * the host's Math (host.wat's $host_math kinds). */
+static const struct {
+    const char *name;
+    int host; /* $host_math kind, -1: f64.sqrt */
+} MATH_FLOAT[] = {{"sqrt", -1}, {"sin", 0}, {"cos", 1}, {"tan", 2}, {"asin", 3}, {"acos", 4}, {"atan", 5}, {"exp", 6}, {"log", 7}};
+
+static int math_float_kind(const char *name) {
+    for (size_t i = 0; i < sizeof MATH_FLOAT / sizeof MATH_FLOAT[0]; i++)
+        if (strcmp(MATH_FLOAT[i].name, name) == 0) return (int)i;
+    return -1;
+}
+
+/* The math builtin a one-argument call reaches, or -1. */
+static int math_call_builtin(CG *c, const Expr *e) {
+    if (e->kind != EXPR_CALL || e->as.call.nargs != 1 || is_multival_tail(e->as.call.args[0])) return -1;
+    int b = layout_call_builtin(c, e);
+    return b >= 0 && builtin_class(b) == BLT_LIB_MATH ? b : -1;
+}
+
+NumTy math_call_type(CG *c, const Expr *e) {
+    int b = math_call_builtin(c, e);
+    if (b < 0) return NT_ANY;
+    const Expr *a = e->as.call.args[0];
+    int ai = expr_is_int(c, a), af = !ai && expr_is_float(c, a);
+    if (!ai && !af) return NT_ANY;
+    const char *n = builtin_name(b);
+    if (math_float_kind(n) >= 0) return NT_FLOAT;
+    if (strcmp(n, "abs") == 0) return ai ? NT_INT : NT_FLOAT;
+    /* floor / ceil of an integer is itself; of a float, an integer only when
+     * it fits, so not typed */
+    if (strcmp(n, "floor") == 0 || strcmp(n, "ceil") == 0) return ai ? NT_INT : NT_ANY;
+    return NT_ANY;
+}
+
+void emit_typed_math_call(CG *c, const Expr *e, int depth) {
+    const char *n = builtin_name(math_call_builtin(c, e));
+    const Expr *a = e->as.call.args[0];
+    ex_call(c, e, CALL_DIRECT);
+    int fk = math_float_kind(n);
+    if (fk >= 0 && MATH_FLOAT[fk].host < 0) {
+        emit_line(c, depth, "(f64.sqrt\n");
+    } else if (fk >= 0) {
+        emit_linef(c, depth, "(call $host_math (i32.const %d)\n", MATH_FLOAT[fk].host);
+    } else if (strcmp(n, "abs") == 0) {
+        emit_line(c, depth, expr_is_int(c, a) ? "(call $i64_abs\n" : "(f64.abs\n");
+        if (expr_is_int(c, a)) emit_int_expr(c, a, depth + 1);
+        else emit_float_expr(c, a, depth + 1);
+        emit_line(c, depth, ")\n");
+        return;
+    } else { /* floor / ceil of an integer */
+        emit_int_expr(c, a, depth);
+        return;
+    }
+    emit_num_as_f64(c, a, depth + 1);
+    emit_line(c, depth, ")\n");
+}

@@ -4,31 +4,19 @@ tests/explain/report.lua:22: 1. global: `count` is a global variable, looked up 
     at lines 22, 24
     fix: declare it `local`
 tests/explain/report.lua:6: 2. mixed-number: `sum` holds both integers (line 6) and floats (line 13)
-    2 checked operations, all in loops; 1 also has another cause
+    2 checked operations, all in loops
     at lines 13, 14
     fix: store a float at line 6 (`0.0`, not `0`), or keep the two kinds in separate variables
-tests/explain/report.lua:2: 3. mixed-return: the result of lerp isn't typed: its `return`s don't all give one kind of number for the arguments it gets
-    1 checked operation, it runs in loops; 1 also has another cause
-    at line 14
-    fix: pass it typed arguments, and return only integers or only floats from it
-tests/explain/report.lua:16: 4. nil-start: `best` is declared without a value, so it starts as nil
+tests/explain/report.lua:16: 3. nil-start: `best` is declared without a value, so it starts as nil
     1 generic operation, it runs in loops
     at line 18
     fix: give it a number where it is declared
-tests/explain/report.lua:22: 5. call-result: the result of `math.floor(...)`, a call the compiler can't see into, is checked when used
+tests/explain/report.lua:22: 4. call-result: the result of `math.floor(...)`, a call the compiler can't see into, is checked when used
     1 checked operation, it runs in loops; 1 also has another cause
     at line 22
     fix: nothing to change; a result that doesn't change can be computed before the loop
-tests/explain/report.lua:2: 6. mixed-parameter: callers of lerp pass `b` values of different kinds, or non-numbers
-    3 checked operations, none in loops; 2 also have another cause
-    at line 3
-    fix: pass the same kind of number from every call site
-tests/explain/report.lua:2: 7. mixed-parameter: callers of lerp pass `a` values of different kinds, or non-numbers
-    2 checked operations, none in loops; 2 also have another cause
-    at line 3
-    fix: pass the same kind of number from every call site
 
-operations: 30.0% typed (3 typed, 6 checked, 1 generic)
+operations: 60.0% typed (6 typed, 3 checked, 1 generic)
 calls: 50.0% direct (2 direct, 2 indirect)
 table reads: 5 by constant key, 1 by integer key, 0 by computed key
 global lookups: 2, 1 in loops

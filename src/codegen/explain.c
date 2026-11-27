@@ -429,7 +429,8 @@ static int cause_of(CG *c, const Expr *e, Cause *k, Trace *t) {
         cause_set(k, CAUSE_TABLE_READ, e->line, name);
         return 1;
     }
-    case EXPR_CALL: {
+    case EXPR_CALL:
+    case EXPR_METHOD_CALL: {
         const LuaFunc *K = direct_call_target(c, e);
         if (K && direct_args_typed_ok(c, e, K)) {
             cause_set(k, CAUSE_RETURN, K->line, NULL);
@@ -440,10 +441,6 @@ static int cause_of(CG *c, const Expr *e, Cause *k, Trace *t) {
         cause_set(k, CAUSE_CALL_RESULT, e->line, name);
         return 1;
     }
-    case EXPR_METHOD_CALL:
-        expr_text(c, e, name, sizeof name);
-        cause_set(k, CAUSE_CALL_RESULT, e->line, name);
-        return 1;
     case EXPR_VARARG: cause_set(k, CAUSE_VARARG, e->line, "..."); return 1;
     case EXPR_BINOP: {
         BinOp op = e->as.binop.op;

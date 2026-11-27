@@ -298,7 +298,7 @@
       ;; from the live set when utf8.codes is unreferenced.
       (struct.new $LuaClosure
         (ref.func $builtin_utf8_codes_iter) (global.get $g_empty_upvals) (i32.const 256)
-        (ref.func $fast_adapter))
+        (ref.func $fast_adapter) (i32.const -1))
       (call $args_at (local.get $args) (i32.const 0))
       (ref.i31 (i32.const 0))))
 

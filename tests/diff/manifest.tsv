@@ -167,3 +167,4 @@ pass	table_update_after_demote	writing a key after its array part moved to the h
 pass	table_edges	table storage edges: same-key spellings, every key kind in bulk, nil/NaN keys, traversals over demoted/absorbed/trimmed parts, queue, stack, churn, table.create
 pass	table_traversal_props	randomly built tables: a clearing/updating traversal visits each starting key once, `#` stays a border
 pass	layout_generic	tables with a layout (design note 26) through every generic path: pairs, extra keys, compaction, private shapes, shared caches, classes, keys
+pass	direct_calls	calls pinned to one function go direct (note 26 phase 3): nil callees, error levels, stack overflow, tail calls, typed math aliases

@@ -559,23 +559,48 @@ void emit_multival_array(CG *c, const Expr *e, int depth) {
  *     being emitted). This makes recursive `local function`s like fib direct
  *     without making cross-function upvalue calls direct — the latter would
  *     skip the callee's frame and degrade error()/traceback positions. */
-const LuaFunc *direct_call_target(CG *c, const Expr *e) {
-    if (!c->opt_int || e->kind != EXPR_CALL) return NULL;
+size_t call_argc(const Expr *e) {
+    return e->kind == EXPR_METHOD_CALL ? e->as.method_call.nargs + 1 : e->as.call.nargs;
+}
+
+const Expr *call_arg(const Expr *e, size_t i) {
+    if (e->kind == EXPR_METHOD_CALL) return i == 0 ? e->as.method_call.recv : e->as.method_call.args[i - 1];
+    return e->as.call.args[i];
+}
+
+/* The local / self-recursive binding of a call's callee (see below). */
+static const LuaFunc *bound_target(CG *c, const Expr *e) {
+    if (e->kind != EXPR_CALL) return NULL;
     const Expr *callee = e->as.call.callee;
     if (callee->kind != EXPR_VAR) return NULL;
-    const LuaFunc *K = NULL;
     int idx = callee->as.var.idx;
     if (callee->as.var.kind == VAR_LOCAL) {
-        if (c->cur_func_slot && idx >= 0 && idx < c->cur_n_locals) K = c->cur_func_slot[idx];
+        if (c->cur_func_slot && idx >= 0 && idx < c->cur_n_locals) return c->cur_func_slot[idx];
     } else if (callee->as.var.kind == VAR_UPVAL) {
         if (c->cur_upval_func && idx >= 0) {
-            K = c->cur_upval_func[idx];
-            if (K && K->func_idx != c->cur_func_idx) K = NULL; /* self-recursion only */
+            const LuaFunc *K = c->cur_upval_func[idx];
+            return K && K->func_idx == c->cur_func_idx ? K : NULL; /* self-recursion only */
         }
     }
-    if (!K || K->is_vararg || (int)e->as.call.nargs != K->n_params) return NULL;
-    for (size_t i = 0; i < e->as.call.nargs; i++)
-        if (is_multival_tail(e->as.call.args[i])) return NULL;
+    return NULL;
+}
+
+/* The callee a direct call reaches, when the table-layout analysis pins it
+ * (layout.c, prove_call) rather than a binding: *maybe_nil when it may be
+ * nil instead. */
+static const LuaFunc *layout_target(CG *c, const Expr *e, int *maybe_nil) {
+    int f = layout_call_target(c, e, maybe_nil);
+    return f < 0 ? NULL : c->pr->funcs.items[f];
+}
+
+const LuaFunc *direct_call_target(CG *c, const Expr *e) {
+    if (!c->opt_int || (e->kind != EXPR_CALL && e->kind != EXPR_METHOD_CALL)) return NULL;
+    int maybe_nil;
+    const LuaFunc *K = bound_target(c, e);
+    if (!K) K = layout_target(c, e, &maybe_nil);
+    if (!K || K->is_vararg || (int)call_argc(e) != K->n_params) return NULL;
+    for (size_t i = 0; i < call_argc(e); i++)
+        if (is_multival_tail(call_arg(e, i))) return NULL;
     return K;
 }
 
@@ -599,9 +624,11 @@ NumTy expr_num_ty(CG *c, const Expr *e) {
 int direct_args_typed_ok(CG *c, const Expr *e, const LuaFunc *K) {
     const FuncSig *sg = target_sig(c, K);
     if (!sg) return 0;
-    for (size_t i = 0; i < e->as.call.nargs; i++) {
+    for (size_t i = 0; i < call_argc(e); i++) {
         NumTy pt = sg->param_ty ? sg->param_ty[i] : NT_ANY;
-        const Expr *a = e->as.call.args[i];
+        const Expr *a = call_arg(e, i);
+        /* a method call's receiver is passed as the parked Lua value */
+        if (e->kind == EXPR_METHOD_CALL && i == 0 && pt != NT_ANY) return 0;
         if (pt == NT_INT && !expr_is_int(c, a)) return 0;
         if (pt == NT_FLOAT && !expr_is_int(c, a) && !expr_is_float(c, a)) return 0;
     }
@@ -611,27 +638,89 @@ int direct_args_typed_ok(CG *c, const Expr *e, const LuaFunc *K) {
 /* Emit each argument of a direct call at its parameter's declared numeric type:
  * a raw i64 for NT_INT, a raw f64 for NT_FLOAT, else a boxed anyref. */
 static void emit_typed_args(CG *c, const Expr *e, const FuncSig *sg, int depth) {
-    for (size_t i = 0; i < e->as.call.nargs; i++) {
+    for (size_t i = 0; i < call_argc(e); i++) {
         NumTy pt = (sg && sg->param_ty) ? sg->param_ty[i] : NT_ANY;
-        const Expr *a = e->as.call.args[i];
-        if (pt == NT_INT) emit_int_expr(c, a, depth);
+        const Expr *a = call_arg(e, i);
+        if (e->kind == EXPR_METHOD_CALL && i == 0) emit_line(c, depth, "(local.get $tmp_any)\n");
+        else if (pt == NT_INT) emit_int_expr(c, a, depth);
         else if (pt == NT_FLOAT) emit_num_as_f64(c, a, depth);
         else emit_expr(c, a, depth);
     }
+}
+
+static void emit_park_receiver(CG *c, const Expr *e, int depth);
+static void emit_callee(CG *c, const Expr *e, int depth);
+
+/* A direct call to K's entry `entry` ($user_K_da or _da1): the closure (a
+ * method call's receiver parked first, its method looked up), then the typed
+ * arguments. A callee the analysis says may be nil raises as the generic call
+ * would ($direct_callee); --check-proofs checks the closure is K's. */
+/* The wasm result type of K's single-value entry $user_K_da1. */
+const char *da1_result_type(CG *c, const LuaFunc *K) {
+    const FuncSig *sg = target_sig(c, K);
+    return sg->ret_ty == NT_INT ? "i64" : sg->ret_ty == NT_FLOAT ? "f64"
+                                                                 : "anyref";
+}
+
+/* Emit a direct call; `tail`: as `return_call $user_K_da1` (a proper tail
+ * call from a single-value entry whose result type is the callee's). */
+static void emit_direct_call_as(CG *c, const Expr *e, const LuaFunc *K, const char *entry, int tail, int depth) {
+    ex_call(c, e, CALL_DIRECT);
+    int maybe_nil = 0;
+    /* A call the layout analysis pinned keeps the call frame the generic path
+     * pushes (the depth guard behind "stack overflow", and the positions
+     * error(msg, 2) and tracebacks report): pushed after the arguments, as
+     * $lua_call_any does, popped after the call; a tail call replaces the
+     * top frame instead, as the generic tail call does. A bound local or
+     * self-recursive call has always gone without (see direct_call_target). */
+    int frame = !bound_target(c, e);
+    if (frame) layout_target(c, e, &maybe_nil);
+    if (e->kind == EXPR_METHOD_CALL) emit_park_receiver(c, e, depth);
+    if (tail) {
+        emit_linef(c, depth, "(return_call $user_%d_%s\n", K->func_idx, entry);
+    } else if (frame) {
+        const FuncSig *sg = target_sig(c, K);
+        const char *rt = strcmp(entry, "da") == 0 ? "(ref $ArgArr)"
+                         : sg->ret_ty == NT_INT   ? "i64"
+                         : sg->ret_ty == NT_FLOAT ? "f64"
+                                                  : "anyref";
+        emit_linef(c, depth, "(block (result %s)\n", rt);
+        depth++;
+    }
+    if (!tail) emit_linef(c, depth, "(call $user_%d_%s\n", K->func_idx, entry);
+    if (c->check) emit_line(c, depth + 1, "(call $pc_fid\n");
+    emit_line(c, depth + 1, maybe_nil ? "(call $direct_callee\n" : "(ref.cast (ref $LuaClosure)\n");
+    emit_callee(c, e, depth + 2);
+    if (maybe_nil) emit_linef(c, depth + 2, "(i32.const %d)\n", e->line);
+    emit_line(c, depth + 1, ")\n");
+    if (c->check) pc_fid_close(c, e->line, K, depth + 1);
+    emit_typed_args(c, e, target_sig(c, K), depth + 1);
+    if (frame)
+        emit_linef(c, depth + 1, "(call %s (i32.const %d) (i32.const %d))\n",
+                   tail ? "$replace_top_call_frame" : "$push_call_frame", e->line, fn_frame_weight(c, K));
+    emit_line(c, depth, ")\n");
+    if (frame && !tail) emit_line(c, depth - 1, "(call $pop_call_frame))\n");
+}
+static void emit_direct_call(CG *c, const Expr *e, const LuaFunc *K, const char *entry, int depth) {
+    emit_direct_call_as(c, e, K, entry, 0, depth);
+}
+
+/* `return f(args)` in a single-value entry: a proper tail call to f's
+ * single-value entry when the call is direct and that entry returns what
+ * this one does; 0 (emitting nothing) otherwise. */
+int emit_direct_tail_call(CG *c, const Expr *e, const char *ret_type, int depth) {
+    if (e->paren || (e->kind != EXPR_CALL && e->kind != EXPR_METHOD_CALL)) return 0;
+    const LuaFunc *K = direct_call_target(c, e);
+    if (!K || !direct_args_typed_ok(c, e, K) || strcmp(da1_result_type(c, K), ret_type) != 0) return 0;
+    emit_direct_call_as(c, e, K, "da1", 1, depth);
+    return 1;
 }
 
 /* Emit a direct call to K's single-value entry $user_K_da1 (closure + typed
  * args). The result lands as the entry's declared type: raw i64/f64 when K has a
  * numeric ret_ty, otherwise a single anyref. Callers ensure args are typed-ok. */
 void emit_typed_direct_call1(CG *c, const Expr *e, const LuaFunc *K, int depth) {
-    ex_call(c, e, CALL_DIRECT);
-    const FuncSig *sg = target_sig(c, K);
-    emit_linef(c, depth, "(call $user_%d_da1\n", K->func_idx);
-    emit_line(c, depth + 1, "(ref.cast (ref $LuaClosure)\n");
-    emit_expr(c, e->as.call.callee, depth + 2);
-    emit_line(c, depth + 1, ")\n");
-    emit_typed_args(c, e, sg, depth + 1);
-    emit_line(c, depth, ")\n");
+    emit_direct_call(c, e, K, "da1", depth);
 }
 
 /* Single-result calls with at most this many arguments (a method call's
@@ -778,13 +867,7 @@ void emit_call_array(CG *c, const Expr *e, int depth) {
          * (Frame push/pop is skipped — a known function needs no __call walk;
          * error positions inside it fall back to the caller's frame, matching
          * the project's "error position not tracked" stance.) */
-        ex_call(c, e, CALL_DIRECT);
-        emit_linef(c, depth, "(call $user_%d_da\n", dt->func_idx);
-        emit_line(c, depth + 1, "(ref.cast (ref $LuaClosure)\n");
-        emit_expr(c, e->as.call.callee, depth + 2);
-        emit_line(c, depth + 1, ")\n");
-        emit_typed_args(c, e, target_sig(c, dt), depth + 1);
-        emit_line(c, depth, ")\n");
+        emit_direct_call(c, e, dt, "da", depth);
         return;
     }
     ex_call(c, e, CALL_INDIRECT);
@@ -937,6 +1020,7 @@ void emit_function_expr(CG *c, const LuaFunc *fn, int depth) {
     emit_indent(c, depth + 1);
     if (fn_has_fast_entry(c, fn)) wat_appendf(c->w, "(ref.func $user_%d_f)\n", fn->func_idx);
     else wat_append(c->w, "(ref.func $fast_adapter)\n");
+    emit_linef(c, depth + 1, "(i32.const %d)\n", fn->func_idx);
     emit_line(c, depth, ")\n");
 }
 
@@ -1242,8 +1326,11 @@ void emit_int_expr(CG *c, const Expr *e, int depth) {
         return;
     }
     case EXPR_CALL:
-        /* Guarded by expr_is_int: a direct call to an int-returning function. */
-        emit_typed_direct_call1(c, e, direct_call_target(c, e), depth);
+    case EXPR_METHOD_CALL:
+        /* Guarded by expr_is_int: a typed math call, or a direct call to an
+         * int-returning function. */
+        if (math_call_type(c, e) == NT_INT) emit_typed_math_call(c, e, depth);
+        else emit_typed_direct_call1(c, e, direct_call_target(c, e), depth);
         return;
     default:
         cg_error(c, "emit_int_expr on non-integer expression");
@@ -1312,8 +1399,11 @@ void emit_float_expr(CG *c, const Expr *e, int depth) {
         return;
     }
     case EXPR_CALL:
-        /* Guarded by expr_is_float: a direct call to a float-returning function. */
-        emit_typed_direct_call1(c, e, direct_call_target(c, e), depth);
+    case EXPR_METHOD_CALL:
+        /* Guarded by expr_is_float: a typed math call, or a direct call to a
+         * float-returning function. */
+        if (math_call_type(c, e) == NT_FLOAT) emit_typed_math_call(c, e, depth);
+        else emit_typed_direct_call1(c, e, direct_call_target(c, e), depth);
         return;
     default:
         cg_error(c, "emit_float_expr on non-float expression");
@@ -1372,18 +1462,7 @@ void emit_expr(CG *c, const Expr *e, int depth) {
     case EXPR_FUNCTION: emit_function_expr(c, e->as.func_expr.func, depth); break;
     case EXPR_INDEX: emit_index_expr(c, e, depth); break;
     case EXPR_TABLE: emit_table_ctor(c, e, depth); break;
-    case EXPR_METHOD_CALL: {
-        /* Single-value context: the fast entry when the call fits it, else
-         * the full call wrapped in $args_first. */
-        if (fast_call_nargs(c, e) >= 0) {
-            emit_fast_call(c, e, depth);
-            break;
-        }
-        emit_line(c, depth, "(call $args_first\n");
-        emit_call_array(c, e, depth + 1);
-        emit_line(c, depth, ")\n");
-        break;
-    }
+    case EXPR_METHOD_CALL: emit_call(c, e, depth); break;
     case EXPR_VARARG:
         if (e->as.vararg.pack) {
             emit_line(c, depth, "(call $vararg_table (local.get $varargs))\n");

@@ -12,6 +12,7 @@ local acc = 0
 for k, v in ipairs(t) do acc = acc + v * k end
 local function add(a, b) return a + b end
 local f = add
+if #t > 5 then f = function(p, q) return p - q end end -- two candidates: f stays unknown
 for i = 1, 10 do acc = add(acc, i, 1) + f(i, i) end
 for x = 0, 1, 0.25 do s = s + x end
 local a, b = 1, 2

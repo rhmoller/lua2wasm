@@ -466,3 +466,8 @@
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $lp)))
     (array.new_fixed $ArgArr 1 (local.get $best)))
+
+  ;; math.abs of an integer, inline in typed code (maybe.c, typed math calls):
+  ;; wraps at mininteger, as the builtin does.
+  (func $i64_abs (param $x i64) (result i64)
+    (select (i64.sub (i64.const 0) (local.get $x)) (local.get $x) (i64.lt_s (local.get $x) (i64.const 0))))

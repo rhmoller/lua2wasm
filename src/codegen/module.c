@@ -814,7 +814,7 @@ static void emit_removed_stub(CG *c, const char *tab, const char *lib, const cha
     const char *m = kstr_expr(c, msg, strlen(msg), kb, sizeof kb);
     snprintf(val, sizeof val,
              "(struct.new $LuaClosure (ref.func $builtin_removed) (array.new_fixed $UpvalArr 1 (struct.new $Box %s))"
-             " (i32.const 256) (ref.func $fast_adapter))",
+             " (i32.const 256) (ref.func $fast_adapter) (i32.const -1))",
              m);
     emit_tab_set_str(c, tab, key, strlen(key), val);
 }
@@ -1122,7 +1122,7 @@ static void emit_builtin_globals(CG *c, const unsigned char *live, int nb) {
         wat_appendf(c->w,
                     "  (global $g_%s (ref $LuaClosure)\n"
                     "    (struct.new $LuaClosure (ref.func %s) (global.get $g_empty_upvals) (i32.const 256)\n"
-                    "      (ref.func %s%s)))\n",
+                    "      (ref.func %s%s) (i32.const -1)))\n",
                     builtin_func_name(i) + 1, builtin_func_name(i),
                     builtin_has_fast_entry(i) ? builtin_func_name(i) : "$fast_adapter",
                     builtin_has_fast_entry(i) ? "_f" : "");
@@ -1245,21 +1245,6 @@ int codegen_module(const ParseResult *pr, const char *src_name,
      * boxed fallback. Behaviour is identical either way — only code shape and
      * speed differ — so goldens are shared across levels. */
     c.opt_int = opt >= 1;
-    /* Whole-program pre-passes (opt_int): resolve direct-call targets (incl.
-     * self-recursive/captured local functions), then infer per-function
-     * param/return numeric types used to unbox the typed direct-call entries. */
-    if (c.opt_int) {
-        c.n_sigs = (int)pr->funcs.count;
-        compute_func_bindings(&c, pr);
-        /* Signatures and int boxes depend on each other (analysis.c, "Int
-         * boxes"): infer, settle, and infer again until settling drops none. */
-        int ibox = ibox_init(&c, pr);
-        infer_signatures(&c, pr);
-        while (ibox && ibox_settle(&c, pr)) {
-            free_signatures(&c);
-            infer_signatures(&c, pr);
-        }
-    }
     strpool_add(&c.strs, LITERAL_PREFIX, LITERAL_PREFIX_LEN);
 
     wat_append(out, "(module\n");
@@ -1297,10 +1282,28 @@ int codegen_module(const ParseResult *pr, const char *src_name,
     c.skip_runtime_init = !needs_runtime;
     /* Which functions run once (outline.c): a global or a pcall'd function
      * only counts when nothing can reach it by name at run time. */
-    if (c.opt_int) compute_run_once(&c, pr, !escaped && !embed_api);
     if (c.opt_int) compute_frozen(&c, !escaped && !embed_api);
+    /* The table-layout analysis (layout.c) resolves calls through tables and
+     * types table fields, which the signature inference below builds on. */
     if (c.opt_int) layout_analyze(&c, !escaped && !embed_api, &esc);
     layout_dump(&c);
+    /* Whole-program pre-passes (opt_int): resolve direct-call targets (incl.
+     * self-recursive/captured local functions, and calls the layout analysis
+     * pins to one function), then infer per-function param/return numeric
+     * types used to unbox the typed direct-call entries. */
+    if (c.opt_int) {
+        c.n_sigs = (int)pr->funcs.count;
+        compute_func_bindings(&c, pr);
+        /* Signatures and int boxes depend on each other (analysis.c, "Int
+         * boxes"): infer, settle, and infer again until settling drops none. */
+        int ibox = ibox_init(&c, pr);
+        infer_signatures(&c, pr);
+        while (ibox && ibox_settle(&c, pr)) {
+            free_signatures(&c);
+            infer_signatures(&c, pr);
+        }
+    }
+    if (c.opt_int) compute_run_once(&c, pr, !escaped && !embed_api);
     int effective_tree_shake = tree_shake || !escaped;
     int ts_removed = 0, ts_total = 0; /* for --explain: what a tree-shake leaves out */
     for (int i = 0; i < nb; i++) {

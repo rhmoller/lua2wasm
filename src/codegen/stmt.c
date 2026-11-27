@@ -662,6 +662,13 @@ static void emit_return(CG *c, const Stmt *s, int depth) {
         return;
     }
     if (entry_single_result(c)) {
+        /* A direct call returning what this entry returns stays a proper
+         * tail call (return_call to its single-value entry). */
+        const char *rt = c->entry == ENTRY_FAST      ? "anyref"
+                         : c->cur_ret_ty == NT_INT   ? "i64"
+                         : c->cur_ret_ty == NT_FLOAT ? "f64"
+                                                     : "anyref";
+        if (n_values == 1 && emit_direct_tail_call(c, values[0], rt, depth)) return;
         /* Single-value-return entry ($user_N_da1): produce exactly one
          * value of the entry's result type. A numeric ret_ty was inferred
          * only when every return is a single numeric value, so emit it
@@ -1164,7 +1171,7 @@ static void emit_local_stmt(CG *c, const Stmt *s, int depth) {
  * otherwise get the result array and drop it. */
 static void emit_call_stmt(CG *c, const Stmt *s, int depth) {
     const Expr *ce = s->as.expr_stmt.expr;
-    const LuaFunc *dt = ce->kind == EXPR_CALL ? direct_call_target(c, ce) : NULL;
+    const LuaFunc *dt = direct_call_target(c, ce);
     if (dt && direct_args_typed_ok(c, ce, dt)) emit_typed_direct_call1(c, ce, dt, depth);
     else if (fast_call_nargs(c, ce) >= 0) emit_fast_call(c, ce, depth);
     else emit_call_array(c, ce, depth);

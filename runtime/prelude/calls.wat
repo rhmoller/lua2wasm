@@ -178,6 +178,15 @@
                          (local.get $sep) (call $lua_tostring (local.get $runtime)))
       (local.get $tail))))
 
+  ;; The callee of a call the compiler made direct (src/codegen/expr.c,
+  ;; direct_call_target) when it may be nil: the closure, or the error the
+  ;; generic call path would raise.
+  (func $direct_callee (param $f anyref) (param $line i32) (result (ref $LuaClosure))
+    (if (ref.test (ref $LuaClosure) (local.get $f))
+      (then (return (ref.cast (ref $LuaClosure) (local.get $f)))))
+    (call $throw_lit_at (i32.const 62) (i32.const 36) (local.get $line))   ;; "attempt to call a non-function value"
+    unreachable)
+
   ;; Call `f` with $n (<= 4) arguments for one result: the $lua_call_any of
   ;; single-value call sites. A closure goes through its fast entry with the
   ;; same frame bookkeeping; anything else (__call, a non-callable) takes the

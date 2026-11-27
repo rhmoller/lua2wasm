@@ -487,11 +487,17 @@ int expr_is_exact_f64_int_literal(const Expr *e);
 void emit_truthy(CG *c, const Expr *e, int depth);
 int is_multival_tail(const Expr *e);
 void emit_multival_array(CG *c, const Expr *e, int depth);
+/* A call's arguments as its callee sees them: a method call's receiver is
+ * argument 0. */
+size_t call_argc(const Expr *e);
+const Expr *call_arg(const Expr *e, size_t i);
 const LuaFunc *direct_call_target(CG *c, const Expr *e);
 const FuncSig *target_sig(CG *c, const LuaFunc *K);
 NumTy expr_num_ty(CG *c, const Expr *e);
 int direct_args_typed_ok(CG *c, const Expr *e, const LuaFunc *K);
 void emit_typed_direct_call1(CG *c, const Expr *e, const LuaFunc *K, int depth);
+const char *da1_result_type(CG *c, const LuaFunc *K);
+int emit_direct_tail_call(CG *c, const Expr *e, const char *ret_type, int depth);
 int fn_has_fast_entry(const CG *c, const LuaFunc *fn);
 int fast_call_nargs(const CG *c, const Expr *e);
 void emit_args_array(CG *c, Expr **args, size_t nargs, int depth);
@@ -516,6 +522,10 @@ int mt_alloc(CG *c, int n);
 void emit_set_tag(CG *c, const MCell *m, int tag, int depth);
 void emit_maybe_slot_box(CG *c, int slot, int depth);
 MathBuiltin callee_math_kind(CG *c, const Expr *callee);
+/* A one-argument call of a math builtin with a typed-number argument: its
+ * result type (NT_ANY when it isn't one), and its inline emission. */
+NumTy math_call_type(CG *c, const Expr *e);
+void emit_typed_math_call(CG *c, const Expr *e, int depth);
 void emit_maybe_lower(CG *c, const Expr *e, const MCell *d, int depth);
 void emit_maybe_store(CG *c, int slot, const Expr *e, int depth);
 void emit_maybe_boxed(CG *c, const Expr *e, int depth);
@@ -599,6 +609,12 @@ int layout_read(const CG *c, const Expr *e, int *lay, int *slot);
 /* Such a read of an int-or-float field: where an integer and a float are
  * first stored into it (for --explain); 0 otherwise. */
 int layout_read_mixed(const CG *c, const Expr *e, int *int_line, int *float_line);
+/* A call or method call whose callee is always one user function (or nil,
+ * when *maybe_nil): its index, else -1. */
+int layout_call_target(const CG *c, const Expr *call, int *maybe_nil);
+/* A call whose callee is always one builtin, read from a variable or a
+ * library field (so the callee needs no evaluating): its index, else -1. */
+int layout_call_builtin(const CG *c, const Expr *call);
 /* Emit such a read of an int or float field as a raw i64 / f64. */
 void emit_layout_read_typed(CG *c, const Expr *e, int depth);
 void layout_free(CG *c);
@@ -650,6 +666,9 @@ static inline void ex_global(CG *c, const Expr *e) {
 
 /* ----- proofs.c ----- */
 const char *pc_msg(CG *c, int line, const char *what, char *buf, size_t cap);
+/* --check-proofs: the arguments closing a (call $pc_fid <closure>) that checks
+ * a direct call's closure is K's. */
+void pc_fid_close(CG *c, int line, const LuaFunc *K, int depth);
 const char *pc_helper(CG *c, const char *name, const char *ta, const char *tb, const char *rt, const char *native,
                       const char *generic);
 const char *pc_maybe_cmp(CG *c, BinOp op);

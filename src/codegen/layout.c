@@ -117,7 +117,18 @@ typedef struct {
     PtrMap read_map;
     struct ProvenRead *reads;
     int n_reads, cap_reads;
+    /* prove_call: calls and method calls whose callee is always one user
+     * function or one builtin: call -> index into calls_to */
+    PtrMap call_map;
+    struct CallTarget *calls_to;
+    int n_calls_to, cap_calls_to;
 } A;
+
+typedef struct CallTarget {
+    int func;      /* the user function's index, or -1 */
+    int builtin;   /* the builtin's index, or -1 */
+    int maybe_nil; /* the callee may be nil: the call raises */
+} CallTarget;
 
 typedef struct ProvenRead {
     int layout, slot;
@@ -1794,8 +1805,47 @@ static void prove_read(A *a, const Expr *e) {
     a->reads[a->n_reads] = r;
     pm_put(&a->read_map, e, a->n_reads++);
 }
+/* A call (or method call) whose callee is always the same user function or
+ * builtin, or nil. A builtin counts only when the callee expression reads a
+ * variable or a library field, which can't have side effects: codegen may
+ * then skip evaluating it. */
+static void prove_call(A *a, const Expr *e) {
+    AV fn;
+    int pure = 0;
+    if (e->kind == EXPR_METHOD_CALL) {
+        AV recv = eval(a, e->as.method_call.recv);
+        fn = read(a, recv, tmp(a, P_STR), key_id(a, e->as.method_call.method, e->as.method_call.method_len), 0, 0);
+    } else {
+        const Expr *callee = e->as.call.callee;
+        int b = frozen_builtin_of(a->c, callee);
+        if (b >= 0) {
+            fn = tmp(a, 0);
+            set_bit(&fn, blt_bit(a, b));
+        } else {
+            fn = eval(a, callee);
+        }
+        pure = b >= 0 || callee->kind == EXPR_VAR;
+    }
+    if ((fn.prim & ~P_NIL) != 0) return;
+    int func = -1, builtin = -1, n = 0;
+    for (int i = 0; i < a->ns + a->nf + a->nb; i++) {
+        if (!bit(&fn, i)) continue;
+        if (++n > 1 || i < a->ns) return;
+        if (i < a->ns + a->nf) func = i - a->ns;
+        else builtin = i - a->ns - a->nf;
+    }
+    if (n != 1 || (builtin >= 0 && (!pure || (fn.prim & P_NIL)))) return;
+    if (a->n_calls_to == a->cap_calls_to) {
+        a->cap_calls_to = a->cap_calls_to ? a->cap_calls_to * 2 : 64;
+        a->calls_to = xrealloc(a->calls_to, sizeof(CallTarget) * (size_t)a->cap_calls_to);
+    }
+    a->calls_to[a->n_calls_to] = (CallTarget){func, builtin, (fn.prim & P_NIL) != 0};
+    pm_put(&a->call_map, e, a->n_calls_to++);
+}
+
 static void prove_expr(const Expr *e, void *ctx) {
     if (e->kind == EXPR_INDEX) prove_read(ctx, e);
+    if (e->kind == EXPR_CALL || e->kind == EXPR_METHOD_CALL) prove_call(ctx, e);
     for_each_subexpr(e, prove_expr, ctx);
 }
 static void prove_stmt(const Stmt *s, void *ctx) {
@@ -1811,7 +1861,6 @@ static void prove_stmt(const Stmt *s, void *ctx) {
             }
 }
 static void prove_reads(A *a) {
-    if (!a->n_layouts) return;
     a->cur_fn = -1;
     walk_stmts(&a->pr->main_body, prove_stmt, a);
     arena_reset(a);
@@ -1985,6 +2034,22 @@ int layout_read_mixed(const CG *c, const Expr *e, int *int_line, int *float_line
     return 1;
 }
 
+int layout_call_target(const CG *c, const Expr *call, int *maybe_nil) {
+    const Layouts *L = c->lay;
+    if (!L || !L->analyzed) return -1;
+    int i = pm_get(&L->a.call_map, call);
+    if (i < 0 || L->a.calls_to[i].func < 0) return -1;
+    if (maybe_nil) *maybe_nil = L->a.calls_to[i].maybe_nil;
+    return L->a.calls_to[i].func;
+}
+
+int layout_call_builtin(const CG *c, const Expr *call) {
+    const Layouts *L = c->lay;
+    if (!L || !L->analyzed) return -1;
+    int i = pm_get(&L->a.call_map, call);
+    return i < 0 ? -1 : L->a.calls_to[i].builtin;
+}
+
 int layout_count(const CG *c) { return c->lay && c->lay->analyzed ? c->lay->a.n_layouts : 0; }
 
 const LayoutDesc *layout_desc(const CG *c, int l) { return &c->lay->a.layouts[l]; }
@@ -2020,6 +2085,8 @@ void layout_free(CG *c) {
     free(a->site_why);
     free(a->read_map.slots);
     free(a->reads);
+    free(a->call_map.slots);
+    free(a->calls_to);
     free(a->int_line);
     free(a->float_line);
     while (a->arena) {

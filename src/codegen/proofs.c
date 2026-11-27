@@ -14,9 +14,10 @@
  *     a second entry fails.
  * The typed operators go through helper functions generated here from the
  * same opcode tables the inline paths use (int_binop_native & co., expr.c),
- * so a helper computes exactly what the unchecked code computes. Not checked:
- * which function a direct call reaches (its closure can't be compared with
- * the bound function's code; a funcref has no identity test). */
+ * so a helper computes exactly what the unchecked code computes;
+ *   - every direct call: its closure must be the function it was compiled to
+ *     reach (a closure's $fid is its function's index; a funcref has no
+ *     identity test of its own). */
 #include "internal.h"
 
 int codegen_check_proofs;
@@ -165,4 +166,20 @@ void pc_finish(CG *c) {
     wat_free(&c->pc_defs);
     for (int i = 0; i < c->pc_n; i++) free(c->pc_names[i]);
     free(c->pc_names);
+}
+
+/* `(call $pc_fid <closure>` ... the rest: the function the direct call was
+ * compiled for, and the message if the closure is another's. */
+void pc_fid_close(CG *c, int line, const LuaFunc *K, int depth) {
+    if (!pc_once(c, "$pc_fid"))
+        wat_append(&c->pc_defs, "  (func $pc_fid (param $f (ref $LuaClosure)) (param $want i32) (param $msg anyref)"
+                                " (result (ref $LuaClosure))\n"
+                                "    (if (i32.ne (struct.get $LuaClosure $fid (local.get $f)) (local.get $want))\n"
+                                "      (then (call $proof_failed (local.get $msg))))\n"
+                                "    (local.get $f))\n");
+    char what[160], mb[160];
+    snprintf(what, sizeof what, "lua2wasm --check-proofs: %s:%d: a direct call to the function at line %d reached another\n",
+             c->src_name, line, K->line);
+    pc_str(c, what, mb, sizeof mb);
+    emit_linef(c, depth, "(i32.const %d) %s)\n", K->func_idx, mb);
 }

@@ -852,7 +852,7 @@
             (i64.extend_i32_s (i32.sub (local.get $init) (i32.const 1)))))
           (struct.new $Box (call $make_int (i64.const -1)))
           (struct.new $Box (array.new $CapArr (i32.const 0) (i32.const 64)))) (i32.const 256)
-        (ref.func $builtin_string_gmatch_iter_f))))
+        (ref.func $builtin_string_gmatch_iter_f) (i32.const -1))))
 
   ;; --- byte-builder for string.gsub output (step 7) ---
   (func $builder_new (result (ref $Builder))

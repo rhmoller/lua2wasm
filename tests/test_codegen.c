@@ -360,6 +360,27 @@ static MunitResult test_inline_caches(const MunitParameter params[], void *fixtu
     return MUNIT_OK;
 }
 
+/* A method call the table-layout analysis pins to one function calls its
+ * direct entry, with the call frame the generic path pushes; a math builtin
+ * reached through a local alias, with a typed argument, is computed inline
+ * (design note 26, phase 3). */
+static MunitResult test_direct_method_calls(const MunitParameter params[], void *fixture) {
+    (void)params; (void)fixture;
+    char *m = main_func_wat("local V = {}\n"
+                            "V.__index = V\n"
+                            "function V:get() return self.x end\n"
+                            "local v = setmetatable({x = 1}, V)\n"
+                            "local sqrt = math.sqrt\n"
+                            "local r = sqrt(2.0)\n"
+                            "print(v:get(), r)\n");
+    /* the method (function 0) is looked up, then called through its direct entry */
+    munit_assert_not_null(strstr(m, "(call $user_0_da1"));
+    munit_assert_not_null(strstr(m, "$push_call_frame"));
+    munit_assert_not_null(strstr(m, "f64.sqrt"));
+    free(m);
+    return MUNIT_OK;
+}
+
 /* type() returns preallocated name strings, and a literal type name in the
  * program is that same object, so `type(x) == "number"` needs no allocation
  * and compares by identity. */
@@ -513,6 +534,7 @@ static MunitTest tests[] = {
     { "/dynamic_call_fast",    test_dynamic_call_fast,      NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/ctor_shape",           test_ctor_shape,             NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/inline_caches",        test_inline_caches,          NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
+    { "/direct_method_calls",  test_direct_method_calls,    NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/type_names_shared",    test_type_names_shared,      NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/concat_flatten",       test_concat_flatten,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/run_once_loops",       test_run_once_loops,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
