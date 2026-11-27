@@ -664,3 +664,52 @@ Per-caller allocation sites (context-sensitive heap cloning) were
 measured first and set aside. Hand-splitting entities' constructors bounds
 them at about 5%. They also need a metatable strong update, because a
 subclass constructor re-metatables the table its base constructor built.
+
+## As built: restartable versions of loops (2026-11-27)
+
+Commits `3eaa221`, `98001f3` and `d2c4a84`: Bun's loop versioning with
+iteration restart, for array elements (`stmt.c`, `SpecLoop`). The float
+version of a numeric `for` with an integer counter becomes a "typed copy"
+that can hand any iteration to the generic copy.
+
+- **Speculated reads.** `t[k]`, where the analysis says `t`'s elements
+  are only numbers (`layout_elems_numeric`), reads as an `f64` or an `i64`
+  behind a check: a table, `k` in its array part, the right kind there. A
+  failed check branches to `$sr`, and the generic copy runs that iteration.
+- **The boundary.** A restart is sound only while the iteration has done
+  nothing visible. So every check runs before the body's first statement
+  with an effect: a store, an assignment to a local from outside the loop,
+  a call statement.
+  - A read past the boundary is checked at it ("hoisted"), when its table
+    and key are variables the rest of the iteration doesn't assign.
+  - The check also fetches it into a local (`$svf`/`$svi`), when no
+    earlier store in the iteration can write that element.
+  - Stores of the wrong kind into a table a later read can be give the
+    speculation up (`spec_stores_ok`, by allocation sites and statement
+    order).
+- **Kinds and leniency.**
+  - Maybe-typed locals get an integer or a float view, from the analysis's
+    value set for them (`layout_local_num`).
+  - A float read whose arithmetic would make a float of an integer anyway
+    (`/`, `^`, or a float other operand) is lenient: it takes an integer
+    element too, converted as Lua would convert it.
+  - Checks unbox boxed floats in place.
+- **Re-entry.** The loop sets up once. When the version's entry checks fail
+  (an integer accumulator), one generic iteration runs and the checks run
+  again. Failed reads do the same, until `SPEC_RESTARTS` (8) of them, after
+  which the loop stays generic.
+- **Calls.** A float version may call a pure function (`fn_float_pure`:
+  typed number parameters, arithmetic on locals, calls only to math
+  builtins and other pure functions), through a direct call without a call
+  frame.
+- **Where.** Loops nested in the main chunk's outlined loops qualify. A
+  version whose view would drop a local a nested loop uses is left to the
+  nested loops.
+- **Testing.** `--spec-fail=N` makes every Nth check fail
+  (`test_diff_reference_specfail`). Under `--check-proofs`, reads past the
+  boundary are checked again, and the diff cases `spec_restart`,
+  `spec_lenient` and `float_version_calls` each fail when one of these rules
+  is removed.
+
+Wall clock against before this work: nbody_arr 0.212 -> 0.119, spectralnorm
+0.193 -> 0.104, particles 0.423 -> 0.338.

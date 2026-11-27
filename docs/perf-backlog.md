@@ -107,7 +107,10 @@ constructor site in `Entity.new`; per-caller allocation sites would pin it,
 but need a metatable strong update too (Enemy.new re-metatables the table
 Entity.new made) and measured at most 5% (hand-split constructors), so
 they wait. A fast entry's `return f(...)` to a known function stays an
-indirect tail call (only generic entries tail-call direct entries). Typed array
+indirect tail call (only generic entries tail-call direct entries). Array
+elements: restartable versions of loops speculate on them (note 26, "As
+built: restartable versions"; nbody_arr 0.21 -> 0.12, spectralnorm 0.19 ->
+0.10, particles 0.42 -> 0.34); tilemap's loops don't qualify yet. Typed array
 parts (phase 2: element reads are int-or-float-or-nil, so they need bounds
 or speculation to pay), vectors' metamethods running in two entries, and
 int-or-float values in short-lived tables (the field counters don't drop
