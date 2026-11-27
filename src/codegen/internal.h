@@ -109,6 +109,14 @@ typedef struct {
     int n_params;
     NumTy ret_ty; /* single-value return type, NT_ANY if not monomorphic */
     int has_site; /* a direct-call site somewhere targets this function */
+    /* [n_params] An NT_ANY parameter the direct entries take as a maybe
+     * cell (tag i32, i64, f64, boxed anyref; tag 0: the boxed value), so a
+     * number needn't be boxed to be passed: some direct site passes a number
+     * or arithmetic, and the function computes with it or stores it into an
+     * unboxed table field. While inferring: a candidate (not reassigned or
+     * captured) that some site has passed a number. */
+    unsigned char *cell;
+    unsigned char *num_hint; /* inference only: a site passed a number or arithmetic */
 } FuncSig;
 
 /* --explain: why a slot analysis dropped a local (the first store that

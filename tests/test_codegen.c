@@ -491,6 +491,29 @@ static MunitResult test_super_call_direct(const MunitParameter params[], void *f
     return MUNIT_OK;
 }
 
+/* A function that stores a parameter into an unboxed (int-or-float) field
+ * of a table it constructs, called with arithmetic, takes that parameter as
+ * a maybe cell: its direct entry has the four cell parameters, and the
+ * caller passes the sum's cell, without $box_num on the way (FuncSig.cell). */
+static MunitResult test_cell_params(const MunitParameter params[], void *fixture) {
+    (void)params; (void)fixture;
+    char *m = module_wat("local function v(x) return {x = x} end\n"
+                         "local function add(a, b) return v(a.x + b.x) end\n"
+                         "local p = add(v(1), v(2.5))\n"
+                         "print(p.x, add(p, v(1)).x)\n",
+                         1);
+    munit_assert_not_null(strstr(m, "(func $user_0_da1 (param $closure (ref $LuaClosure)) (param $pt0 i32)"));
+    const char *add = strstr(m, "(func $user_1 ");
+    munit_assert_not_null(add);
+    const char *end = strstr(add + 1, "(func ");
+    const char *call = strstr(add, "$user_0_da");
+    munit_assert_true(call && call < end);
+    /* the sum goes as a cell: the only boxing left is the generic fallback for non-numbers */
+    munit_assert_int(count_of(add, "$box_num") - count_of(end, "$box_num"), <=, 2);
+    free(m);
+    return MUNIT_OK;
+}
+
 /* The main chunk's outermost loops, and those of a local function it calls
  * exactly once outside any loop, run in functions of their own ($ol_N) that
  * the caller calls until they report the loop done (src/codegen/outline.c). */
@@ -593,6 +616,7 @@ static MunitTest tests[] = {
     { "/direct_method_calls",  test_direct_method_calls,    NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/table_locals_not_maybe", test_table_locals_not_maybe, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/super_call_direct", test_super_call_direct, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
+    { "/cell_params", test_cell_params, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/type_names_shared",    test_type_names_shared,      NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/concat_flatten",       test_concat_flatten,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/run_once_loops",       test_run_once_loops,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },

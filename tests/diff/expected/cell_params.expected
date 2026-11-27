@@ -1,0 +1,19 @@
+1	2	integer	integer
+1.5	-0.0	float	float
+9007199254740992.0	1	float	integer
+9223372036854775807	-9223372036854775808	integer	integer
+4	6.5	integer	float
+2	5.0	integer	float
+2	5.0	integer	float
+0.5	1.25	float	float
+-1	-2.5	integer	float
+3	7.5	integer	float
+1.5	3.75	float	float
+7	17.5	integer	float
+75.0
+1	2.5	integer	float
+2.5	6.25	float	float
+3	7.5	integer	float
+false
+false
+true

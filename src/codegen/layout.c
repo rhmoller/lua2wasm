@@ -2717,6 +2717,61 @@ static const char *const BASE_FIELDS =
     " (field $alen (mut i32)) (field $fvals (mut (ref null $FArr))) (field $farr (mut (ref null $FArr)))"
     " (field $desc (ref $LDesc))";
 
+/* A constructor's value for a field of kind k, as the field stores it: an
+ * i64 (int), an f64 (float), an i64 payload and a kind (int-or-float: the
+ * float's bits, kind 1 for a float), or the Lua value. A typed value goes
+ * unboxed, a maybe-typed one through its cell; a boxed one is split, which
+ * checks its kind as the field's setter would. */
+static void emit_field_value(CG *c, const Expr *v, LayoutKind k, int depth) {
+    switch (k) {
+    case LK_INT:
+        if (expr_is_int(c, v)) {
+            emit_int_expr(c, v, depth);
+            return;
+        }
+        emit_line(c, depth, "(call $layout_int\n");
+        break;
+    case LK_FLOAT:
+        if (expr_is_float(c, v)) {
+            emit_float_expr(c, v, depth);
+            return;
+        }
+        emit_line(c, depth, "(call $layout_float\n");
+        break;
+    case LK_NUM:
+        if (expr_is_int(c, v)) {
+            emit_int_expr(c, v, depth);
+            emit_line(c, depth, "(i32.const 0)\n");
+            return;
+        }
+        if (expr_is_float(c, v)) {
+            emit_line(c, depth, "(i64.reinterpret_f64\n");
+            emit_float_expr(c, v, depth + 1);
+            emit_line(c, depth, ")\n(i32.const 1)\n");
+            return;
+        }
+        if (v->kind == EXPR_VAR && v->as.var.kind == VAR_LOCAL && slot_is_maybe(c, v->as.var.idx)) {
+            MCell cell = mcell_slot(v->as.var.idx);
+            emit_linef(c, depth, "(call $cell_num %s %s %s %s)\n", cell.t, cell.i, cell.f, cell.b);
+            return;
+        }
+        if ((v->kind == EXPR_BINOP || v->kind == EXPR_UNOP) && expr_involves_maybe(c, v)) {
+            int t = mt_alloc(c, 1);
+            MCell cell = mcell_tmp(t);
+            emit_line(c, depth, "(block (result i64 i32)\n");
+            emit_maybe_lower(c, v, &cell, depth + 1);
+            emit_linef(c, depth + 1, "(call $cell_num %s %s %s %s))\n", cell.t, cell.i, cell.f, cell.b);
+            c->mt_depth = t;
+            return;
+        }
+        emit_line(c, depth, "(call $layout_num_split\n");
+        break;
+    case LK_ANY: emit_expr(c, v, depth); return;
+    }
+    emit_expr(c, v, depth + 1);
+    emit_line(c, depth, ")\n");
+}
+
 /* `{k1 = v1, ...}` at a layout site: its values, in source order, to the
  * site's constructor function, which builds the struct. */
 void emit_layout_ctor(CG *c, const Expr *e, int l, int depth) {
@@ -2739,8 +2794,13 @@ void emit_layout_ctor(CG *c, const Expr *e, int l, int depth) {
             lc->slot[i] = en->kind == TENT_POSITIONAL ? -2 : layout_slot(d, en->key->as.s.bytes, en->key->as.s.len);
         }
     }
+    const LayoutDesc *d = layout_desc(c, l);
     emit_linef(c, depth, "(call $lnew_%d\n", k);
-    for (int i = 0; i < e->as.table_ctor.n_entries; i++) emit_expr(c, e->as.table_ctor.entries[i].value, depth + 1);
+    for (int i = 0; i < e->as.table_ctor.n_entries; i++) {
+        const Expr *v = e->as.table_ctor.entries[i].value;
+        int s = lctors[k].slot[i];
+        emit_field_value(c, v, s >= 0 ? d->kind[s] : LK_ANY, depth + 1);
+    }
     emit_line(c, depth, ")\n");
 }
 
@@ -3079,7 +3139,14 @@ void layout_emit_module(CG *c) {
         }
         wat_appendf(c->w, ")))))\n    (ref.as_non_null (global.get $lshape%d)))\n", k);
         wat_appendf(c->w, "  (func $lnew_%d", k);
-        for (int i = 0; i < lc->n; i++) wat_appendf(c->w, " (param $p%d anyref)", i);
+        /* a field's value comes as the field stores it (emit_field_value) */
+        for (int i = 0; i < lc->n; i++) {
+            LayoutKind fk = lc->slot[i] >= 0 ? d->kind[lc->slot[i]] : LK_ANY;
+            if (fk == LK_INT) wat_appendf(c->w, " (param $p%d i64)", i);
+            else if (fk == LK_FLOAT) wat_appendf(c->w, " (param $p%d f64)", i);
+            else if (fk == LK_NUM) wat_appendf(c->w, " (param $p%d i64) (param $q%d i32)", i, i);
+            else wat_appendf(c->w, " (param $p%d anyref)", i);
+        }
         wat_appendf(c->w, " (result anyref)\n    (local $id i32) (local $t (ref null $Lay%d))\n", lc->layout);
         wat_append(c->w, "    (local.set $id (global.get $g_next_table_id))\n"
                          "    (global.set $g_next_table_id (i32.add (local.get $id) (i32.const 1)))\n");
@@ -3091,12 +3158,11 @@ void layout_emit_module(CG *c) {
                           " (ref.null $FArr) (ref.null $FArr) (global.get $ldesc%d)\n     ",
                     lc->layout);
         for (int s = 0; s < d->n; s++) {
-            int p = 0;
-            while (p < lc->n && lc->slot[p] != s) p++;
-            char src[32];
-            snprintf(src, sizeof src, "(local.get $p%d)", p);
-            wat_append(c->w, " ");
-            emit_unbox(c, d, s, src);
+            int p = lc->n - 1; /* a key given twice: the later value, as the stores would leave it */
+            while (p >= 0 && lc->slot[p] != s) p--;
+            if (d->kind[s] == LK_NUM) wat_appendf(c->w, " (local.get $p%d) (local.get $q%d)", p, p);
+            else if (d->kind[s] == LK_ANY) wat_appendf(c->w, " (call $layout_any (local.get $p%d))", p);
+            else wat_appendf(c->w, " (local.get $p%d)", p);
         }
         wat_append(c->w, "))\n");
         for (int s = 0; s < d->n; s++)

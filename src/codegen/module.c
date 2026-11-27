@@ -236,9 +236,11 @@ static void emit_user_function(CG *c, const LuaFunc *fn, FnEntry entry) {
          * return. Same body as $user_N either way. */
         wat_appendf(w, "  (func $user_%d_%s (param $closure (ref $LuaClosure))",
                     fn->func_idx, entry == ENTRY_DIRECT1 ? "da1" : "da");
-        for (int i = 0; i < fn->n_params; i++)
-            wat_appendf(w, " (param $p%d %s)", i,
-                        num_wat_ty(param_seed ? param_seed[i] : NT_ANY));
+        for (int i = 0; i < fn->n_params; i++) {
+            if (sg && sg->cell[i]) /* a maybe cell (FuncSig.cell) */
+                wat_appendf(w, " (param $pt%d i32) (param $pi%d i64) (param $pf%d f64) (param $p%d anyref)", i, i, i, i);
+            else wat_appendf(w, " (param $p%d %s)", i, num_wat_ty(param_seed ? param_seed[i] : NT_ANY));
+        }
         if (entry == ENTRY_DIRECT1) wat_appendf(w, " (result %s)\n", num_wat_ty(ret_ty));
         else wat_append(w, " (result (ref $ArgArr))\n");
     } else if (fast) {
@@ -262,6 +264,11 @@ static void emit_user_function(CG *c, const LuaFunc *fn, FnEntry entry) {
     c->cur_ret_ty = ret_ty;
     Body b = function_body(c, fn);
     body_begin(c, &b, param_seed);
+    /* a cell parameter is a maybe slot, set from its cell (fewer temporaries
+     * than body_begin sized for: its reads become immediate) */
+    const unsigned char *cell = direct && sg && b.ismaybe ? sg->cell : NULL;
+    for (int i = 0; cell && i < fn->n_params; i++)
+        if (cell[i]) b.ismaybe[i] = 1;
     body_declare_locals(c, &b, fast, fn->is_vararg);
 
     /* Param extraction: from args[i] (normal), the direct $pi param, or the
@@ -275,6 +282,13 @@ static void emit_user_function(CG *c, const LuaFunc *fn, FnEntry entry) {
             cg_error(c, "param-extraction expression too long");
             body_end(c, &b);
             return;
+        }
+        if (cell && cell[i]) {
+            wat_appendf(w,
+                        "    (local.set $L%d (local.get $p%d))\n    (local.set $Lt%d (local.get $pt%d))\n"
+                        "    (local.set $Li%d (local.get $pi%d))\n    (local.set $Lf%d (local.get $pf%d))\n",
+                        i, i, i, i, i, i, i, i);
+            continue;
         }
         if (fn->captured && fn->captured[i])
             wat_appendf(w, "    (local.set $L%d (struct.new $Box %s))\n", i, src);

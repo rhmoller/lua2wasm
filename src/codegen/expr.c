@@ -532,7 +532,14 @@ static int emit_direct_metamethod(CG *c, const Expr *e, int depth) {
     if (!unary || e->as.unop.op == UN_NEG) ex_op(c, e, OPC_GENERIC); /* as the generic path counts */
     int k = mt_alloc(c, 2);
     MCell t[2] = {mcell_tmp(k), mcell_tmp(k + 1)};
+    const unsigned char *cell = sg->cell;
     for (int i = 0; i < n_ops; i++) {
+        if (cell && i < K->n_params && cell[i]) { /* the operand as a cell (FuncSig.cell) */
+            emit_line(c, depth, "(block\n");      /* one folded instruction: this may be an operand */
+            emit_maybe_lower(c, ops[i], &t[i], depth + 1);
+            emit_line(c, depth, ")\n");
+            continue;
+        }
         const char *dst = pt[i] == NT_INT ? t[i].si : pt[i] == NT_FLOAT ? t[i].sf
                                                                         : t[i].sb;
         emit_linef(c, depth, "(local.set %s\n", dst);
@@ -550,7 +557,9 @@ static int emit_direct_metamethod(CG *c, const Expr *e, int depth) {
         emit_linef(c, depth, "(if (result anyref) (ref.is_null %s)\n", t[rhs].b);
         emit_linef(c, depth + 1, "(then (call %s", unary ? (e->as.unop.op == UN_NEG ? "$lua_neg" : "$lua_len") : binop_helper(e->as.binop.op));
         for (int i = 0; i < n_ops; i++) {
-            if (pt[i] == NT_INT) wat_appendf(c->w, " (call $make_int %s)", t[i].i);
+            if (cell && i < K->n_params && cell[i])
+                wat_appendf(c->w, " (call $box_num %s %s %s %s)", t[i].t, t[i].i, t[i].f, t[i].b);
+            else if (pt[i] == NT_INT) wat_appendf(c->w, " (call $make_int %s)", t[i].i);
             else if (pt[i] == NT_FLOAT) wat_appendf(c->w, " (call $make_float %s)", t[i].f);
             else wat_appendf(c->w, " %s", t[i].b);
         }
@@ -567,7 +576,11 @@ static int emit_direct_metamethod(CG *c, const Expr *e, int depth) {
     if (c->check) pc_fid_close(c, e->line, K, depth + 2);
     for (int i = 0; i < K->n_params; i++) {
         const MCell *a = i < 2 ? &t[unary ? 0 : i] : NULL;
-        if (!a) emit_line(c, depth + 2, "(ref.null any)\n");
+        int is_cell = cell && cell[i];
+        if (!a) emit_line(c, depth + 2, is_cell ? "(i32.const 0) (i64.const 0) (f64.const 0) (ref.null any)\n" : "(ref.null any)\n");
+        else if (is_cell && (unary ? !(cell[0]) : 0)) /* the operand passed again, lowered boxed */
+            emit_linef(c, depth + 2, "(call $unbox_num %s) %s\n", a->b, a->b);
+        else if (is_cell) emit_linef(c, depth + 2, "%s %s %s %s\n", a->t, a->i, a->f, a->b);
         else emit_linef(c, depth + 2, "%s\n", pt[i] == NT_INT ? a->i : pt[i] == NT_FLOAT ? a->f
                                                                                          : a->b);
     }
@@ -794,13 +807,55 @@ int direct_args_typed_ok(CG *c, const Expr *e, const LuaFunc *K) {
     return 1;
 }
 
+/* `a` as a maybe cell, the four values a cell parameter takes (FuncSig.cell):
+ * a typed number unboxed, a maybe-typed expression through its lowering,
+ * anything else evaluated and classified ($unbox_num). `parked`: the value
+ * is already in $tmp_any (a method call's receiver). */
+static void emit_cell_arg(CG *c, const Expr *a, int parked, int depth) {
+    if (parked) {
+        emit_line(c, depth, "(call $unbox_num (local.get $tmp_any)) (local.get $tmp_any)\n");
+        return;
+    }
+    if (expr_is_int(c, a)) {
+        emit_line(c, depth, "(i32.const 1)\n");
+        emit_int_expr(c, a, depth);
+        emit_line(c, depth, "(f64.const 0) (ref.null any)\n");
+        return;
+    }
+    if (expr_is_float(c, a)) {
+        emit_line(c, depth, "(i32.const 2) (i64.const 0)\n");
+        emit_float_expr(c, a, depth);
+        emit_line(c, depth, "(ref.null any)\n");
+        return;
+    }
+    int k = mt_alloc(c, 1);
+    MCell cell = mcell_tmp(k);
+    emit_line(c, depth, "(block (result i32 i64 f64 anyref)\n");
+    if ((a->kind == EXPR_VAR && a->as.var.kind == VAR_LOCAL && slot_is_maybe(c, a->as.var.idx)) ||
+        ((a->kind == EXPR_BINOP || a->kind == EXPR_UNOP) && expr_involves_maybe(c, a))) {
+        emit_maybe_lower(c, a, &cell, depth + 1);
+    } else {
+        emit_linef(c, depth + 1, "(local.set %s\n", cell.sb);
+        emit_expr(c, a, depth + 2);
+        emit_line(c, depth + 1, ")\n");
+        emit_linef(c, depth + 1, "(call $unbox_num %s)\n", cell.b);
+        emit_linef(c, depth + 1, "local.set %s\n", cell.sf);
+        emit_linef(c, depth + 1, "local.set %s\n", cell.si);
+        emit_linef(c, depth + 1, "local.set %s\n", cell.st);
+    }
+    emit_linef(c, depth + 1, "%s %s %s %s)\n", cell.t, cell.i, cell.f, cell.b);
+    c->mt_depth = k;
+}
+
 /* Emit each argument of a direct call at its parameter's declared numeric type:
- * a raw i64 for NT_INT, a raw f64 for NT_FLOAT, else a boxed anyref. */
+ * a raw i64 for NT_INT, a raw f64 for NT_FLOAT, a cell for a cell parameter,
+ * else a boxed anyref. */
 static void emit_typed_args(CG *c, const Expr *e, const FuncSig *sg, int depth) {
     for (size_t i = 0; i < call_argc(e); i++) {
         NumTy pt = (sg && sg->param_ty) ? sg->param_ty[i] : NT_ANY;
         const Expr *a = call_arg(e, i);
-        if (e->kind == EXPR_METHOD_CALL && i == 0) emit_line(c, depth, "(local.get $tmp_any)\n");
+        if (sg && sg->cell && sg->cell[i]) emit_cell_arg(c, a, e->kind == EXPR_METHOD_CALL && i == 0, depth);
+        else if (e->kind == EXPR_METHOD_CALL && i == 0) emit_line(c, depth, "(local.get $tmp_any)\n");
         else if (pt == NT_INT) emit_int_expr(c, a, depth);
         else if (pt == NT_FLOAT) emit_num_as_f64(c, a, depth);
         else emit_expr(c, a, depth);

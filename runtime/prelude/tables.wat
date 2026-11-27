@@ -71,6 +71,15 @@
     (i64.reinterpret_f64 (call $as_float (local.get $v))))
   (func $layout_num_kind (param $v anyref) (result i32)
     (i32.eqz (call $is_int (local.get $v))))
+  ;; An int-or-float field's payload and kind from a Lua value, or from a
+  ;; maybe-typed cell (tag 1 int, 2 float, else the boxed value): what a
+  ;; layout constructor takes (layout.c, emit_field_value).
+  (func $layout_num_split (param $v anyref) (result i64 i32)
+    (call $layout_num_bits (local.get $v)) (call $layout_num_kind (local.get $v)))
+  (func $cell_num (param $t i32) (param $i i64) (param $f f64) (param $b anyref) (result i64 i32)
+    (if (i32.eq (local.get $t) (i32.const 1)) (then (return (local.get $i) (i32.const 0))))
+    (if (i32.eq (local.get $t) (i32.const 2)) (then (return (i64.reinterpret_f64 (local.get $f)) (i32.const 1))))
+    (call $layout_num_split (local.get $b)))
   (func $layout_any (param $v anyref) (result anyref)
     (if (ref.is_null (local.get $v)) (then (call $layout_mismatch)))
     (local.get $v))

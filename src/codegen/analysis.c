@@ -524,7 +524,7 @@ static int expr_temp_need(CG *c, const Expr *e) {
     case EXPR_METHOD_CALL:
         m = 1 + expr_temp_need(c, e->as.method_call.recv);
         for (size_t i = 0; i < e->as.method_call.nargs; i++)
-            if ((v = 1 + expr_temp_need(c, e->as.method_call.args[i])) > m) m = v;
+            if ((v = 2 + expr_temp_need(c, e->as.method_call.args[i])) > m) m = v; /* +1: a cell argument */
         return m;
     case EXPR_INDEX:
         m = 1 + expr_temp_need(c, e->as.index.table);
@@ -928,6 +928,14 @@ typedef struct {
 } SiteInfer;
 /* Meet each direct-call site's argument types into its callee's signature
  * (sub-expressions first: their calls are sites too). */
+/* An argument that is a number or arithmetic: a cell parameter takes it
+ * without boxing (FuncSig.cell). */
+static int arg_is_numberish(CG *c, const Expr *a) {
+    if (expr_num_ty(c, a) != NT_ANY) return 1;
+    if (a->kind == EXPR_BINOP) return maybe_arith_op(a->as.binop.op);
+    return a->kind == EXPR_UNOP && a->as.unop.op == UN_NEG;
+}
+
 static void infer_sites_visit(const Expr *e, void *ctx) {
     SiteInfer *si = ctx;
     for_each_subexpr(e, infer_sites_visit, si); /* function bodies: walked on their own row */
@@ -941,6 +949,7 @@ static void infer_sites_visit(const Expr *e, void *ctx) {
         const Expr *op[2] = {e->kind == EXPR_UNOP ? e->as.unop.operand : e->as.binop.lhs,
                              e->kind == EXPR_UNOP ? e->as.unop.operand : e->as.binop.rhs};
         for (int i = 0; i < 2 && i < sg->n_params; i++) {
+            if (arg_is_numberish(si->c, op[i])) sg->num_hint[i] = 1;
             if (sg->param_ty[i] == NT_ANY) continue;
             NumTy nw = num_meet(sg->param_ty[i], expr_num_ty(si->c, op[i]));
             if (nw != sg->param_ty[i]) {
@@ -956,9 +965,11 @@ static void infer_sites_visit(const Expr *e, void *ctx) {
     FuncSig *sg = &si->c->sigs[K->func_idx];
     sg->has_site = 1;
     for (size_t i = 0; i < call_argc(e) && (int)i < sg->n_params; i++) {
+        int receiver = e->kind == EXPR_METHOD_CALL && i == 0;
+        if (!receiver && arg_is_numberish(si->c, call_arg(e, i))) sg->num_hint[i] = 1;
         if (sg->param_ty[i] == NT_ANY) continue;
         /* a method call passes its receiver as a Lua value */
-        NumTy at = e->kind == EXPR_METHOD_CALL && i == 0 ? NT_ANY : expr_num_ty(si->c, call_arg(e, i));
+        NumTy at = receiver ? NT_ANY : expr_num_ty(si->c, call_arg(e, i));
         NumTy nw = num_meet(sg->param_ty[i], at);
         if (nw != sg->param_ty[i]) {
             sg->param_ty[i] = nw;
@@ -1028,16 +1039,57 @@ static void init_signatures(CG *c, const ParseResult *pr, const unsigned char *g
         sg->ret_ty = NT_INT;
         sg->has_site = 0;
         free(sg->param_ty);
+        free(sg->cell);
+        free(sg->num_hint);
         sg->param_ty = fn->n_params ? xcalloc(fn->n_params, sizeof(NumTy)) : NULL;
+        sg->cell = xcalloc((size_t)fn->n_params + 1, 1);
+        sg->num_hint = xcalloc((size_t)fn->n_params + 1, 1);
         int nl = fn->n_locals;
         unsigned char *reassigned = xcalloc(nl, 1);
         walk_stmts(&fn->body, mark_reassigned_visit, &(Reassigned){reassigned, nl});
         for (int p = 0; p < fn->n_params; p++) {
             int pinned = (generic && generic[i]) || reassigned[p] || (fn->captured && fn->captured[p]);
             sg->param_ty[p] = pinned ? NT_ANY : NT_UNSET;
+            sg->cell[p] = !reassigned[p] && !(fn->captured && fn->captured[p]); /* a candidate */
         }
         free(reassigned);
     }
+}
+
+/* Does fn compute with parameter p (an operand of arithmetic or a
+ * comparison) or store it into an unboxed field of a table it constructs? */
+typedef struct {
+    CG *c;
+    int p, hit;
+} FieldUse;
+static void field_use_visit(const Expr *e, void *ctx) {
+    FieldUse *u = ctx;
+    if (u->hit) return;
+    for_each_subexpr(e, field_use_visit, ctx);
+    if (e->kind != EXPR_TABLE) return;
+    int l = layout_of_ctor(u->c, e);
+    if (l < 0) return;
+    const LayoutDesc *d = layout_desc(u->c, l);
+    for (int i = 0; i < e->as.table_ctor.n_entries; i++) {
+        const TableEntry *en = &e->as.table_ctor.entries[i];
+        const Expr *v = en->value;
+        if (en->kind != TENT_KEY_EXPR || en->key->kind != EXPR_STRING || v->kind != EXPR_VAR ||
+            v->as.var.kind != VAR_LOCAL || v->as.var.idx != u->p)
+            continue;
+        int s = layout_slot(d, en->key->as.s.bytes, en->key->as.s.len);
+        if (s >= 0 && d->kind[s] != LK_ANY) u->hit = 1;
+    }
+}
+static int param_num_use(CG *c, const LuaFunc *fn, int p) {
+    NumUse u = {.use = xcalloc((size_t)fn->n_locals + 1, 1), .key = xcalloc((size_t)fn->n_locals + 1, 1), .n = fn->n_locals};
+    walk_block_exprs(&fn->body, numuse_visit, &u);
+    int hit = u.use[p];
+    free(u.use);
+    free(u.key);
+    if (hit) return 1;
+    FieldUse f = {c, p, 0};
+    walk_block_exprs(&fn->body, field_use_visit, &f);
+    return f.hit;
 }
 
 static void infer_fixpoint(CG *c, const ParseResult *pr) {
@@ -1081,12 +1133,20 @@ void infer_signatures(CG *c, const ParseResult *pr) {
             for (int p = 0; p < sg->n_params; p++)
                 if (sg->param_ty[p] == NT_UNSET) sg->param_ty[p] = NT_ANY;
         }
+        const LuaFunc *fn = pr->funcs.items[i];
+        for (int p = 0; p < sg->n_params; p++)
+            sg->cell[p] = sg->cell[p] && sg->has_site && sg->param_ty[p] == NT_ANY && sg->num_hint[p] &&
+                          param_num_use(c, fn, p);
     }
 }
 
 void free_signatures(CG *c) {
     if (!c->sigs) return;
-    for (int i = 0; i < c->n_sigs; i++) free(c->sigs[i].param_ty);
+    for (int i = 0; i < c->n_sigs; i++) {
+        free(c->sigs[i].param_ty);
+        free(c->sigs[i].cell);
+        free(c->sigs[i].num_hint);
+    }
     free(c->sigs);
     c->sigs = NULL;
     c->n_sigs = 0;
