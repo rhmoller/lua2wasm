@@ -184,3 +184,7 @@ pass	layout_sound_init_newindex	layout analysis: initialization stores through _
 pass	layout_sound_float_ctor	layout analysis: a constructor inside a float version of a loop
 pass	layout_sound_os_time	layout analysis: os.time reads through __index
 pass	layout_sound_round_cap	layout analysis: a fixpoint that hits the round cap isn't trusted
+xfail	unpack_len_meta	table.unpack ignores __len
+xfail	insert_shift_meta	table.insert/remove shift raw, not through __index/__newindex
+xfail	os_time_normalize	os.time doesn't write normalized fields back
+xfail	string_mt_index_hook	a replaced string-metatable __index isn't seen by string method calls
