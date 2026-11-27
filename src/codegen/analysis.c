@@ -62,6 +62,7 @@ int expr_is_int(CG *c, const Expr *e) {
         const FuncSig *sg = target_sig(c, K);
         return sg && sg->ret_ty == NT_INT && direct_args_typed_ok(c, e, K);
     }
+    case EXPR_INDEX: return layout_read(c, e, NULL, NULL) == LK_INT; /* an int field (note 26) */
     default: return 0;
     }
 }
@@ -105,6 +106,7 @@ int expr_is_float(CG *c, const Expr *e) {
         const FuncSig *sg = target_sig(c, K);
         return sg && sg->ret_ty == NT_FLOAT && direct_args_typed_ok(c, e, K);
     }
+    case EXPR_INDEX: return layout_read(c, e, NULL, NULL) == LK_FLOAT; /* a float field (note 26) */
     default: return 0;
     }
 }

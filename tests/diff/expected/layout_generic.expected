@@ -11,3 +11,4 @@ hi obj	class	3	nil
 first	second	false	3	0
 1	1.5	10	20	2	nil	nil	nil	1=20 2=40 id=2 tag=m w=3.0
 3	set	1=20 2=40 3=60 id=2 maybe=set tag=m w=3.0
+5.0	8.0	false

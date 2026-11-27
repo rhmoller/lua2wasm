@@ -105,13 +105,25 @@ typedef struct {
     Key *keys;
     int n_keys, cap_keys;
     int changed, line, cur_fn, collect, debug_meta;
+    int *int_line, *float_line; /* by node: the first statement that stored one there */
     Chunk *arena;
     /* compute_layouts: each site's layout (-1: none) and why not */
     int *site_layout;
     const char **site_why;
     LayoutDesc *layouts;
     int n_layouts;
+    /* prove_reads: constant-key reads whose receiver is always one layout's
+     * table (or nil): read -> index into reads */
+    PtrMap read_map;
+    struct ProvenRead *reads;
+    int n_reads, cap_reads;
 } A;
+
+typedef struct ProvenRead {
+    int layout, slot;
+    LayoutKind kind;
+    int int_line, float_line; /* LK_NUM: where an integer and a float are first stored */
+} ProvenRead;
 
 /* ----- small infrastructure ----- */
 
@@ -191,6 +203,11 @@ static int new_node(A *a) {
         a->nodes = xrealloc(a->nodes, sizeof(AV) * (size_t)a->cap_nodes);
     }
     a->nodes[a->n_nodes] = (AV){0, xcalloc((size_t)a->words, sizeof(uint64_t))};
+    if (a->n_nodes % 1024 == 0) {
+        a->int_line = xrealloc(a->int_line, sizeof(int) * (size_t)(a->n_nodes + 1024));
+        a->float_line = xrealloc(a->float_line, sizeof(int) * (size_t)(a->n_nodes + 1024));
+    }
+    a->int_line[a->n_nodes] = a->float_line[a->n_nodes] = 0;
     return a->n_nodes++;
 }
 
@@ -218,8 +235,16 @@ static void join(A *a, AV *dst, AV src, int persistent) {
     }
     if (grew && persistent) a->changed = 1;
 }
-static void join_node(A *a, int n, AV src) { join(a, &a->nodes[n], src, 1); }
+static void note_lines(A *a, int n, unsigned prim) {
+    if ((prim & P_INT) && !(a->nodes[n].prim & P_INT)) a->int_line[n] = a->line;
+    if ((prim & P_FLOAT) && !(a->nodes[n].prim & P_FLOAT)) a->float_line[n] = a->line;
+}
+static void join_node(A *a, int n, AV src) {
+    note_lines(a, n, src.prim);
+    join(a, &a->nodes[n], src, 1);
+}
 static void join_prim(A *a, int n, unsigned prim) {
+    note_lines(a, n, prim);
     if (prim & ~a->nodes[n].prim) a->changed = 1;
     a->nodes[n].prim |= prim;
 }
@@ -1087,7 +1112,21 @@ static AV eval_ctor(A *a, const Expr *e) {
         AV v = eval(a, en[i].value);
         if (en[i].key->kind == EXPR_STRING) {
             int kc = key_id(a, en[i].key->as.s.bytes, en[i].key->as.s.len);
-            join_node(a, site_field(a, s, kc), v);
+            int saved = a->line; /* a field's store is on its value's line */
+            a->line = en[i].value->line;
+            int fn = site_field(a, s, kc);
+            unsigned had = a->nodes[fn].prim;
+            join_node(a, fn, v);
+            a->line = saved;
+            /* A value read from a variable (a parameter, say): the number
+             * kinds arrived where they reached the variable. */
+            const Expr *ve = en[i].value;
+            if (ve->kind == EXPR_VAR && (ve->as.var.kind == VAR_LOCAL || ve->as.var.kind == VAR_UPVAL)) {
+                int vn = var_node(a, ve->as.var.kind, ve->as.var.idx);
+                if (!(had & P_INT) && (a->nodes[fn].prim & P_INT) && a->int_line[vn]) a->int_line[fn] = a->int_line[vn];
+                if (!(had & P_FLOAT) && (a->nodes[fn].prim & P_FLOAT) && a->float_line[vn])
+                    a->float_line[fn] = a->float_line[vn];
+            }
             join_prim(a, a->sites[s].keys, P_STR);
         } else {
             AV k = eval(a, en[i].key);
@@ -1716,6 +1755,74 @@ static void calls_expr(const Expr *e, void *ctx) {
 }
 static void calls_stmt(const Stmt *s, void *ctx) { for_each_own_expr(s, calls_expr, ctx); }
 
+/* ----- proven reads (phase 1) ----- */
+
+/* `t.k` reads whose receiver can only be a table of one layout that has k,
+ * or nil (which raises the usual error): their type is the field's kind,
+ * so the numeric analyses can type them (expr_is_int / expr_is_float). */
+static void prove_read(A *a, const Expr *e) {
+    const Expr *key = e->as.index.key;
+    if (key->kind != EXPR_STRING || key->as.s.len > KSTR_MAX || lib_class(a, e->as.index.table) >= 0) return;
+    AV v = eval(a, e->as.index.table);
+    if ((v.prim & ~P_NIL) != 0) return;
+    for (int i = a->ns; i < a->ns + a->nf + a->nb; i++)
+        if (bit(&v, i)) return;
+    int lay = -1;
+    for (int s = 0; s < a->ns; s++) {
+        if (!bit(&v, s)) continue;
+        int l = a->site_layout[s];
+        if (l < 0 || (lay >= 0 && l != lay)) return;
+        lay = l;
+    }
+    if (lay < 0) return;
+    int slot = layout_slot(&a->layouts[lay], key->as.s.bytes, key->as.s.len);
+    if (slot < 0) return;
+    if (a->n_reads == a->cap_reads) {
+        a->cap_reads = a->cap_reads ? a->cap_reads * 2 : 64;
+        a->reads = xrealloc(a->reads, sizeof(ProvenRead) * (size_t)a->cap_reads);
+    }
+    ProvenRead r = {lay, slot, a->layouts[lay].kind[slot], 0, 0};
+    if (r.kind == LK_NUM) {
+        int kid = key_id(a, key->as.s.bytes, key->as.s.len);
+        for (int s = 0; s < a->ns; s++) {
+            if (a->site_layout[s] != lay) continue;
+            int n = site_field(a, s, kid);
+            if (a->int_line[n] && (!r.int_line || a->int_line[n] < r.int_line)) r.int_line = a->int_line[n];
+            if (a->float_line[n] && (!r.float_line || a->float_line[n] < r.float_line)) r.float_line = a->float_line[n];
+        }
+    }
+    a->reads[a->n_reads] = r;
+    pm_put(&a->read_map, e, a->n_reads++);
+}
+static void prove_expr(const Expr *e, void *ctx) {
+    if (e->kind == EXPR_INDEX) prove_read(ctx, e);
+    for_each_subexpr(e, prove_expr, ctx);
+}
+static void prove_stmt(const Stmt *s, void *ctx) {
+    A *a = ctx;
+    a->line = s->line;
+    for_each_own_expr(s, prove_expr, ctx);
+    /* an assignment target's table and key are evaluated too */
+    if (s->kind == STMT_ASSIGN)
+        for (int i = 0; i < s->as.assign.n_targets; i++)
+            if (s->as.assign.targets[i].kind == TGT_INDEX) {
+                prove_expr(s->as.assign.targets[i].as.index.table, ctx);
+                prove_expr(s->as.assign.targets[i].as.index.key, ctx);
+            }
+}
+static void prove_reads(A *a) {
+    if (!a->n_layouts) return;
+    a->cur_fn = -1;
+    walk_stmts(&a->pr->main_body, prove_stmt, a);
+    arena_reset(a);
+    for (int f = 0; f < a->nf; f++) {
+        a->cur_fn = f;
+        walk_stmts(&a->pr->funcs.items[f]->body, prove_stmt, a);
+        arena_reset(a);
+    }
+    a->cur_fn = -1;
+}
+
 /* ----- entry ----- */
 
 typedef struct Layouts Layouts;
@@ -1804,6 +1911,7 @@ void layout_analyze(CG *c, int closed, const TreeShakeEscape *esc) {
         if (!ap->changed || rounds > 1000) break;
     }
     compute_layouts(ap);
+    prove_reads(ap);
     L->analyzed = 1;
 }
 
@@ -1857,6 +1965,26 @@ int layout_of_ctor(const CG *c, const Expr *ctor) {
     return s < 0 ? -1 : L->a.site_layout[s];
 }
 
+int layout_read(const CG *c, const Expr *e, int *lay, int *slot) {
+    const Layouts *L = c->lay;
+    if (!L || !L->analyzed || e->kind != EXPR_INDEX) return -1;
+    int i = pm_get(&L->a.read_map, e);
+    if (i < 0) return -1;
+    if (lay) *lay = L->a.reads[i].layout;
+    if (slot) *slot = L->a.reads[i].slot;
+    return (int)L->a.reads[i].kind;
+}
+
+int layout_read_mixed(const CG *c, const Expr *e, int *int_line, int *float_line) {
+    const Layouts *L = c->lay;
+    if (!L || !L->analyzed || e->kind != EXPR_INDEX) return 0;
+    int i = pm_get(&L->a.read_map, e);
+    if (i < 0 || L->a.reads[i].kind != LK_NUM) return 0;
+    *int_line = L->a.reads[i].int_line;
+    *float_line = L->a.reads[i].float_line;
+    return 1;
+}
+
 int layout_count(const CG *c) { return c->lay && c->lay->analyzed ? c->lay->a.n_layouts : 0; }
 
 const LayoutDesc *layout_desc(const CG *c, int l) { return &c->lay->a.layouts[l]; }
@@ -1890,6 +2018,10 @@ void layout_free(CG *c) {
     free(a->layouts);
     free(a->site_layout);
     free(a->site_why);
+    free(a->read_map.slots);
+    free(a->reads);
+    free(a->int_line);
+    free(a->float_line);
     while (a->arena) {
         Chunk *n = a->arena->next;
         free(a->arena);
@@ -2033,6 +2165,50 @@ static int receiver_layouts(CG *c, const Expr *tab, const char *key, size_t len,
     arena_reset(a);
     a->cur_fn = saved;
     return n > max ? 0 : n;
+}
+
+/* Typed reads of a proven `t.k` (int or float field): a function per
+ * (layout, slot, key) that reads the field behind a test and otherwise
+ * indexes the value the ordinary way, which raises (t is nil). */
+typedef struct {
+    int layout, slot;
+    const char *key;
+    size_t len;
+} LTyped;
+static LTyped *ltyped;
+static int n_ltyped, cap_ltyped;
+
+void emit_layout_read_typed(CG *c, const Expr *e, int depth) {
+    int lay, slot;
+    layout_read(c, e, &lay, &slot);
+    const Expr *key = e->as.index.key;
+    int k = 0;
+    for (; k < n_ltyped; k++)
+        if (ltyped[k].layout == lay && ltyped[k].slot == slot) break;
+    if (k == n_ltyped) {
+        if (n_ltyped == cap_ltyped) {
+            cap_ltyped = cap_ltyped ? cap_ltyped * 2 : 32;
+            ltyped = xrealloc(ltyped, sizeof(LTyped) * (size_t)cap_ltyped);
+        }
+        ltyped[n_ltyped++] = (LTyped){lay, slot, key->as.s.bytes, key->as.s.len};
+    }
+    ex_index(c, e, IDX_CONST);
+    emit_linef(c, depth, "(call $lrdt%d\n", k);
+    emit_expr(c, e->as.index.table, depth + 1);
+    emit_linef(c, depth + 1, "(i32.const %d))\n", e->line);
+}
+
+static void emit_typed_read_fn(CG *c, int k) {
+    const LTyped *t = &ltyped[k];
+    const LayoutDesc *d = layout_desc(c, t->layout);
+    const char *ty = d->kind[t->slot] == LK_INT ? "i64" : "f64";
+    char eb[160];
+    wat_appendf(c->w, "  (func $lrdt%d (param $tv anyref) (param $line i32) (result %s)\n"
+                      "    (if (ref.test (ref $Lay%d) (local.get $tv))\n"
+                      "      (then (return (struct.get $Lay%d $f%d (ref.cast (ref $Lay%d) (local.get $tv))))))\n"
+                      "    (drop (call $lua_index_sk (local.get $tv) %s (local.get $line)))\n"
+                      "    unreachable)\n",
+                k, ty, t->layout, t->layout, t->slot, t->layout, kstr_expr(c, t->key, t->len, eb, sizeof eb));
 }
 
 enum { LACC_MAX = 4 };
@@ -2247,7 +2423,11 @@ void layout_emit_module(CG *c) {
     for (int s = 0; s < max_n; s++)
         wat_appendf(c->w, "  (global $g_lmark%d (ref $LMark) (struct.new $LMark (i32.const %d)))\n", s, s);
     for (int k = 0; k < n_laccs; k++) emit_access_fn(c, k);
+    for (int k = 0; k < n_ltyped; k++) emit_typed_read_fn(c, k);
 done:
+    free(ltyped);
+    ltyped = NULL;
+    n_ltyped = cap_ltyped = 0;
     free(laccs);
     laccs = NULL;
     n_laccs = cap_laccs = 0;

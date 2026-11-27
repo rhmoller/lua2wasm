@@ -33,6 +33,7 @@ typedef enum {
     CAUSE_RETURN,
     CAUSE_CALL_RESULT,
     CAUSE_TABLE_READ,
+    CAUSE_FIELD_MIXED,
     CAUSE_LENGTH,
     CAUSE_VARARG,
     CAUSE_AND_OR,
@@ -73,6 +74,7 @@ static const struct {
     [CAUSE_RETURN] = {"mixed-return", 1, 0},
     [CAUSE_CALL_RESULT] = {"call-result", 0, 0},
     [CAUSE_TABLE_READ] = {"table-read", 0, 0},
+    [CAUSE_FIELD_MIXED] = {"mixed-field", 1, 1},
     [CAUSE_LENGTH] = {"length", 0, 0},
     [CAUSE_VARARG] = {"vararg", 0, 0},
     [CAUSE_AND_OR] = {"and-or", 0, 0},
@@ -413,10 +415,20 @@ static int cause_of(CG *c, const Expr *e, Cause *k, Trace *t) {
         case VAR_UPVAL: cause_set(k, CAUSE_UPVALUE, e->line, name); return 1;
         default: cause_set(k, CAUSE_GLOBAL, e->line, name); return 1;
         }
-    case EXPR_INDEX:
+    case EXPR_INDEX: {
+        int il, fl;
+        if (layout_read_mixed(c, e, &il, &fl)) {
+            /* a field of a layout table (note 26) given both kinds of number */
+            const Expr *key = e->as.index.key;
+            cause_set(k, CAUSE_FIELD_MIXED, il, "");
+            copy_name(k->name, sizeof k->name, key->as.s.bytes, key->as.s.len);
+            k->line2 = fl;
+            return 1;
+        }
         expr_text(c, e, name, sizeof name);
         cause_set(k, CAUSE_TABLE_READ, e->line, name);
         return 1;
+    }
     case EXPR_CALL: {
         const LuaFunc *K = direct_call_target(c, e);
         if (K && direct_args_typed_ok(c, e, K)) {
@@ -837,6 +849,11 @@ static void cause_text(const Cause *k, char *why, size_t wc, char *fix, size_t f
     case CAUSE_CALL_RESULT:
         snprintf(why, wc, "the result of `%s(...)`, a call the compiler can't see into, is checked when used", n);
         snprintf(fix, fc, "nothing to change; a result that doesn't change can be computed before the loop");
+        break;
+    case CAUSE_FIELD_MIXED:
+        snprintf(why, wc, "field `%s` holds both integers (line %d) and floats (line %d), so its type is checked when it is used",
+                 n, k->line, k->line2);
+        snprintf(fix, fc, "store a float at line %d (`0.0`, not `0`), so the field holds only floats", k->line);
         break;
     case CAUSE_TABLE_READ:
         snprintf(why, wc, "`%s` is read from a table, so its type is checked when it is used", n);

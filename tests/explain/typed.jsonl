@@ -1,0 +1,1 @@
+{"summary":{"operations":{"typed":8,"checked":0,"generic":0},"calls":{"direct":3,"indirect":1},"table_reads":{"constant_key":0,"integer_key":0,"computed_key":0},"global_lookups":{"total":0,"in_loops":0},"tree_shaking":{"state":"on","removed":94,"builtins":96}}}

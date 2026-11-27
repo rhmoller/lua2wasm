@@ -139,3 +139,10 @@ m1.maybe = nil
 print(m1.id, m1.w, m1[1], m1[2], #m1, m1.gone, m1.maybe, m2.maybe, sorted(m2))
 m2.maybe = "set"; m2[3] = 60
 print(#m2, m2.maybe, sorted(m2))
+
+-- a read the compiler types (the receiver is a layout table or nil): nil
+-- raises the ordinary, catchable error
+local function pt(x) return {px = x * 1.0, py = 2.0} end
+local function dist(p) return p.px * p.px + p.py * p.py end
+local pts = {pt(1), pt(2)}
+print(dist(pts[1]), dist(pts[2]), (pcall(dist, pts[3])))

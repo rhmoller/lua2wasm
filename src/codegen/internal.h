@@ -593,6 +593,14 @@ int layout_of_ctor(const CG *c, const Expr *ctor); /* the constructor's layout, 
 int layout_count(const CG *c);
 const LayoutDesc *layout_desc(const CG *c, int l);
 int layout_slot(const LayoutDesc *d, const char *key, size_t len);
+/* A constant-key read whose receiver is always a table of one layout (or
+ * nil): its field's kind (and the layout and slot), else -1. */
+int layout_read(const CG *c, const Expr *e, int *lay, int *slot);
+/* Such a read of an int-or-float field: where an integer and a float are
+ * first stored into it (for --explain); 0 otherwise. */
+int layout_read_mixed(const CG *c, const Expr *e, int *int_line, int *float_line);
+/* Emit such a read of an int or float field as a raw i64 / f64. */
+void emit_layout_read_typed(CG *c, const Expr *e, int depth);
 void layout_free(CG *c);
 void emit_layout_ctor(CG *c, const Expr *e, int l, int depth);
 /* A constant-key access whose receiver may be a layout table: the function to

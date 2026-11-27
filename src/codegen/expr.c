@@ -1190,6 +1190,9 @@ void emit_int_expr(CG *c, const Expr *e, int depth) {
     case EXPR_INT:
         emit_linef(c, depth, "(i64.const %lld)\n", (long long)e->as.i_val);
         return;
+    case EXPR_INDEX: /* an int field of a layout table (note 26) */
+        emit_layout_read_typed(c, e, depth);
+        return;
     case EXPR_VAR:
         if (e->as.var.kind == VAR_UPVAL || slot_is_ibox(c, e->as.var.idx)) {
             emit_line(c, depth, "(struct.get $IBox $i ");
@@ -1266,6 +1269,9 @@ void emit_float_expr(CG *c, const Expr *e, int depth) {
     switch (e->kind) {
     case EXPR_FLOAT:
         emit_linef(c, depth, "(f64.const %.17g)\n", e->as.f_val);
+        return;
+    case EXPR_INDEX: /* a float field of a layout table (note 26) */
+        emit_layout_read_typed(c, e, depth);
         return;
     case EXPR_VAR:
         emit_linef(c, depth, "(local.get $L%d)\n", e->as.var.idx);
