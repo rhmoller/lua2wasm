@@ -588,3 +588,40 @@ Commits `7a1510c`, `a7b705b` and `1606558`, behind the diff cases
 
 Results, wall clock, against main before phase 3: entities 0.381 -> 0.255,
 vectors 0.470 -> 0.449, closures 0.047 -> 0.037. The rest is unchanged.
+
+## Soundness review (2026-11-27)
+
+A review of the analysis against reference Lua found 13 holes. Each is now
+a `tests/diff/cases/layout_sound_*` case, run in every compile mode.
+
+**Wrong output, or a trap at a layout field:**
+
+- Builtin models that stopped at position R (8), "R and beyond":
+  - `__tostring` from the tenth argument of `print` or `string.format`;
+  - a return's values past the 17th;
+  - `pcall`'s and `assert`'s results past the 8th.
+
+  A model must cover every fixed argument and the whole tail
+  (`args_from`, `multi_from`), not positions 0..R.
+- Builtin effects that weren't modelled:
+  - `assert(false, v)` raising `v`;
+  - `table.insert(t, pos, f())` (the value is the tail);
+  - the table library's implicit `__len`;
+  - `math.modf` of an integer;
+  - the string key `"n"` of `table.pack` and of named vararg tables;
+  - `os.time` reading through `__index`.
+- An `__index` or `__newindex` chain deeper than the analysis follows
+  (depth 6). The table, key and value now escape, so the handlers past the
+  limit see unknown arguments.
+- Initialization-phase stores were taken as raw. A store into a site whose
+  metatable may have `__newindex` now goes through the handler
+  (`may_newindex`).
+- A constructor inside a float version of a loop could raise a counter the
+  version relied on. A loop that builds a table with an int-or-float field
+  no longer gets a float version.
+- A fixpoint that hit the 1000-round cap was used anyway. Now the program
+  is "not analyzed".
+
+A value that reaches a layout field the analysis didn't predict hits
+`$layout_mismatch`: a bare `unreachable`, or under `--check-proofs` a
+message first.

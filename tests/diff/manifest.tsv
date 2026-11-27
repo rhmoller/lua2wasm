@@ -173,3 +173,14 @@ pass	type_tests	type(x) == "name" as a direct test, and the analysis narrowing x
 pass	literal_compares	v == "literal" by identity then bytes, and setmetatable({...}, mt) inline
 pass	raw_length	#x with no reachable __len as the raw length, a typed integer
 pass	metamethod_nil_operand	a direct metamethod whose table operand may be nil: nil takes the generic operator
+pass	layout_sound_tostring_args	layout analysis: __tostring runs on every argument of print/tostring/string.format
+pass	layout_sound_many_returns	layout analysis: values past the R-th of a return, pcall's and assert's results
+pass	layout_sound_assert_error	layout analysis: assert(false, v) raises v
+pass	layout_sound_table_insert	layout analysis: insert(t, pos, f()) and the table library's __len
+pass	layout_sound_modf	layout analysis: math.modf of an integer returns the integer
+pass	layout_sound_pack_n	layout analysis: table.pack's and a vararg table's "n" is a string key
+pass	layout_sound_deep_index	layout analysis: __index/__newindex chains deeper than followed
+pass	layout_sound_init_newindex	layout analysis: initialization stores through __newindex
+pass	layout_sound_float_ctor	layout analysis: a constructor inside a float version of a loop
+pass	layout_sound_os_time	layout analysis: os.time reads through __index
+pass	layout_sound_round_cap	layout analysis: a fixpoint that hits the round cap isn't trusted

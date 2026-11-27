@@ -34,7 +34,8 @@
 
 LayoutOpts codegen_layouts;
 
-enum { R = 8 }; /* positions tracked one by one; position R is "R and beyond" */
+enum { MAX_ROUNDS = 1000 }; /* the fixpoint's bound; one that hits it is not trusted */
+enum { R = 8 };             /* positions tracked one by one; position R is "R and beyond" */
 
 enum {
     P_NIL = 1u,
@@ -522,12 +523,36 @@ static Args args2(A *a, AV x, AV y) {
 static int key_is_num(AV k) { return (k.prim & ~(P_NUM | P_NIL)) == 0 && !(k.prim & P_UNK); }
 static int key_may_str(AV k) { return (k.prim & (P_STR | P_UNK)) != 0; }
 
+/* May site s's metatable have a __newindex field? (Then a store of an
+ * absent key goes to the handler, initialization stores too.) */
+static int may_newindex(A *a, int s) {
+    AV m = node(a, a->sites[s].meta);
+    if (m.prim & P_UNK) return 1;
+    int kc = key_lit(a, "__newindex");
+    for (int j = 0; j < a->ns; j++) {
+        if (!bit(&m, j)) continue;
+        if (a->sites[j].escaped) return 1;
+        AV h = copy(a, node(a, a->sites[j].dyn));
+        for (int i = 0; i < a->sites[j].n_fields; i++) /* no field: never stored */
+            if (a->sites[j].fields[i].key == kc) join(a, &h, node(a, a->sites[j].fields[i].node), 0);
+        if ((h.prim & ~P_NIL) || has_tables(a, h)) return 1;
+        for (int i = a->ns; i < a->ns + a->nf + a->nb; i++)
+            if (bit(&h, i)) return 1;
+    }
+    return 0;
+}
+
 /* Is constant string key kc always present (never nil) in site s? */
 static int present(A *a, int s, int kc) {
     Site *st = &a->sites[s];
     int found = 0;
     for (int i = 0; i < st->ctor_keys; i++) found |= st->fields[i].key == kc;
-    for (int i = 0; i < st->n_init; i++) found |= st->init_keys[i] == kc;
+    if (!found && st->n_init) {
+        /* an initialization store makes the key present only when it is a
+         * raw store: no __newindex to take it */
+        for (int i = 0; i < st->n_init; i++) found |= st->init_keys[i] == kc;
+        if (found && may_newindex(a, s)) return 0;
+    }
     if (!found) return 0;
     if (node(a, st->dyn).prim & (P_NIL | P_UNK)) return 0;
     AV v = node(a, site_field(a, s, kc));
@@ -554,6 +579,10 @@ static AV read(A *a, AV t, AV k, int kc, int raw, int depth) {
     AV out = tmp(a, t.prim & P_UNK);
     if (t.prim & P_STR) join(a, &out, read_string(a, kc), 0);
     if (depth > 6) {
+        /* a chain longer than followed: its handlers get t and k from code
+         * the analysis doesn't see */
+        escape(a, t, "read through a long __index chain");
+        escape(a, k, "used as a key through a long __index chain");
         out.prim |= P_UNK;
         return out;
     }
@@ -596,6 +625,8 @@ static void store(A *a, AV t, AV k, int kc, AV v, int raw, int depth) {
         escape(a, k, "used as a key of a table the analysis can't see");
     }
     if (depth > 6) {
+        escape(a, t, "stored into through a long __newindex chain");
+        escape(a, k, "used as a key through a long __newindex chain");
         escape(a, v, "stored through a long __newindex chain");
         return;
     }
@@ -656,20 +687,35 @@ static void put_builtin(A *a, AV *v, const char *n) {
     else v->prim |= P_UNK;
 }
 
+/* __tostring runs on the tables among arguments `from` and on (print,
+ * tostring, string.format): every fixed argument, and the whole tail. */
+static void tostring_args(A *a, const Args *g, int from) {
+    for (int i = 0; i <= g->n_fixed; i++) {
+        AV x = i < g->n_fixed ? (i >= from ? g->fixed[i] : tmp(a, 0))
+                              : multi_from(a, &g->tail, from > g->n_fixed ? from - g->n_fixed : 0);
+        if (has_tables(a, x) || (x.prim & P_UNK)) {
+            Args h = args2(a, x, tmp(a, P_NIL));
+            h.n_fixed = 1;
+            call_meta(a, x, key_lit(a, "__tostring"), &h, NULL, 0);
+        }
+    }
+}
+
+/* The table library's implicit `#t` (insert, remove, concat, unpack, sort)
+ * honours __len. */
+static void table_len(A *a, AV t) {
+    if (!has_tables(a, t)) return;
+    Args h = args2(a, t, t);
+    call_meta(a, t, key_lit(a, "__len"), &h, NULL, 0);
+}
+
 /* A builtin called with g: what it does to the values, and its results. */
 static void call_builtin(A *a, int b, const Args *g, Res r) {
     BuiltinClass cls = builtin_class(b);
     AV a0 = args_at(a, g, 0), a1 = args_at(a, g, 1), a2 = args_at(a, g, 2);
     if (cls == BLT_TOPLEVEL) {
         if (name_is(b, "print") || name_is(b, "warn") || name_is(b, "tostring")) {
-            for (int i = 0; i <= R; i++) {
-                AV x = args_at(a, g, i);
-                if (has_tables(a, x)) {
-                    Args h = args2(a, x, tmp(a, P_NIL));
-                    h.n_fixed = 1;
-                    call_meta(a, x, key_lit(a, "__tostring"), &h, NULL, 0);
-                }
-            }
+            tostring_args(a, g, 0);
             if (name_is(b, "tostring")) res_prim(a, r, 0, P_STR);
             res_n(a, r, name_is(b, "tostring") ? 1 : 0);
         } else if (name_is(b, "error")) {
@@ -700,6 +746,7 @@ static void call_builtin(A *a, int b, const Args *g, Res r) {
                 res_join(a, r, p, res_at(a, fr, p - 1));
                 res_join(a, r, p, err);
             }
+            res_join(a, r, R, res_at(a, fr, R)); /* the callee's "R and beyond" */
         } else if (name_is(b, "type")) {
             res_prim(a, r, 0, P_STR);
             res_n(a, r, 1);
@@ -764,7 +811,9 @@ static void call_builtin(A *a, int b, const Args *g, Res r) {
             res_n(a, r, 1);
         } else if (name_is(b, "assert") || name_is(b, "select")) {
             if (name_is(b, "assert")) {
-                for (int p = 0; p <= R; p++) res_join(a, r, p, args_at(a, g, p));
+                for (int p = 0; p < R; p++) res_join(a, r, p, args_at(a, g, p));
+                res_join(a, r, R, args_from(a, g, R));
+                join_node(a, a->err_node, args_at(a, g, 1)); /* assert(false, v) raises v */
             } else {
                 AV all = args_from(a, g, 1);
                 all.prim |= P_INT;
@@ -807,7 +856,8 @@ static void call_builtin(A *a, int b, const Args *g, Res r) {
                  name_is(b, "log") || name_is(b, "deg") || name_is(b, "rad") || name_is(b, "fmod"))
             res_prim(a, r, 0, name_is(b, "fmod") ? P_NUM : P_FLOAT);
         else if (name_is(b, "modf")) {
-            res_prim(a, r, 0, P_FLOAT);
+            /* an integer is its own integral part */
+            res_prim(a, r, 0, P_FLOAT | ((a0.prim & (P_INT | P_UNK)) ? P_INT : 0));
             res_prim(a, r, 1, P_FLOAT);
         } else res_prim(a, r, 0, P_NUM);
         res_n(a, r, name_is(b, "modf") ? 2 : 1);
@@ -820,16 +870,7 @@ static void call_builtin(A *a, int b, const Args *g, Res r) {
             Args h = {.n_fixed = 0, .tail = {.kind = M_ALL, .one = tmp(a, P_STR | P_INT | P_NIL)}};
             call_value(a, only_funcs(a, a2), &h, res_tmp(a));
         }
-        if (name_is(b, "format")) {
-            for (int i = 1; i <= R; i++) {
-                AV x = args_at(a, g, i);
-                if (has_tables(a, x)) {
-                    Args h = args2(a, x, tmp(a, P_NIL));
-                    h.n_fixed = 1;
-                    call_meta(a, x, key_lit(a, "__tostring"), &h, NULL, 0);
-                }
-            }
-        }
+        if (name_is(b, "format")) tostring_args(a, g, 1);
         if (name_is(b, "gmatch")) {
             res_prim(a, r, 0, P_UNK);
         } else {
@@ -839,21 +880,30 @@ static void call_builtin(A *a, int b, const Args *g, Res r) {
     }
     if (cls == BLT_LIB_TABLE) {
         if (name_is(b, "insert")) {
+            /* the value is the last argument: insert(t, v) or insert(t, pos, v) */
             int n = g->n_fixed;
             AV v = n >= 3 ? a2 : a1;
+            if (n == 2 && g->tail.kind != M_NONE) {
+                v = copy(a, a1);
+                join(a, &v, args_at(a, g, 2), 0);
+            }
             if (n < 2 && g->tail.kind != M_NONE) v = args_from(a, g, 1);
+            table_len(a, a0);
             store_elem(a, a0, v);
             res_n(a, r, 0);
         } else if (name_is(b, "remove")) {
+            table_len(a, a0);
             AV v = read_elem(a, a0);
             v.prim |= P_NIL;
             res_join(a, r, 0, v);
             res_n(a, r, 1);
         } else if (name_is(b, "concat")) {
+            table_len(a, a0);
             read_elem(a, a0);
             res_prim(a, r, 0, P_STR);
             res_n(a, r, 1);
         } else if (name_is(b, "unpack")) {
+            table_len(a, a0);
             AV v = read_elem(a, a0);
             v.prim |= P_NIL;
             for (int p = 0; p <= R; p++) res_join(a, r, p, v);
@@ -870,6 +920,7 @@ static void call_builtin(A *a, int b, const Args *g, Res r) {
             res_join(a, r, 0, dst);
             res_n(a, r, 1);
         } else if (name_is(b, "sort")) {
+            table_len(a, a0);
             AV v = read_elem(a, a0);
             store_elem(a, a0, v);
             Args h = args2(a, v, v);
@@ -903,8 +954,11 @@ static void call_builtin(A *a, int b, const Args *g, Res r) {
          * which nothing else holds. Arguments are strings and numbers, so
          * nothing escapes. */
         if (name_is(b, "clock") || name_is(b, "difftime")) res_prim(a, r, 0, P_FLOAT);
-        else if (name_is(b, "time")) res_prim(a, r, 0, P_INT | P_NIL);
-        else if (name_is(b, "getenv")) res_prim(a, r, 0, P_STR | P_NIL);
+        else if (name_is(b, "time")) {
+            /* os.time(t) reads t's date fields, through __index */
+            if (has_tables(a, a0) || (a0.prim & P_UNK)) read(a, a0, tmp(a, P_STR), -1, 0, 0);
+            res_prim(a, r, 0, P_INT | P_NIL);
+        } else if (name_is(b, "getenv")) res_prim(a, r, 0, P_STR | P_NIL);
         else if (cls == BLT_LIB_IO && name_is(b, "read")) {
             for (int p = 0; p <= R; p++) res_prim(a, r, p, P_STR | P_NUM | P_NIL);
         } else res_all(a, r, P_UNK);
@@ -1008,7 +1062,7 @@ static void eval_call(A *a, const Expr *e, int base) {
         int b = callee_builtin(a, e->as.call.callee);
         if (b >= 0 && name_is(b, "pack")) {
             join_node(a, a->sites[s].elems, args_from(a, &g, 0));
-            join_prim(a, a->sites[s].keys, P_INT);
+            join_prim(a, a->sites[s].keys, P_INT | P_STR); /* the elements, and "n" */
             int n = site_field(a, s, key_lit(a, "n"));
             join_prim(a, n, P_INT);
         }
@@ -1334,7 +1388,7 @@ static AV eval(A *a, const Expr *e) {
         int s = pm_get(&a->ctors, e);
         if (s >= 0) {
             join_node(a, a->sites[s].elems, node(a, a->va_node[a->cur_fn]));
-            join_prim(a, a->sites[s].keys, P_INT);
+            join_prim(a, a->sites[s].keys, P_INT | P_STR); /* the elements, and "n" */
             join_prim(a, site_field(a, s, key_lit(a, "n")), P_INT);
             return site_value(a, s);
         }
@@ -1484,9 +1538,10 @@ static void walk_stmt(A *a, const Stmt *s) {
         List l = eval_list(a, s->as.return_stmt.values, s->as.return_stmt.n_values);
         int base = a->ret_base[a->cur_fn];
         for (int p = 0; p < R; p++) join_node(a, base + p, list_at(a, &l, p));
+        /* "R and beyond": the fixed values from R on, and the tail's from there */
         AV rest = tmp(a, P_NIL);
-        for (int p = R; p <= 2 * R; p++) join(a, &rest, list_at(a, &l, p), 0);
-        if (l.tail.kind != M_ONE && l.tail.kind != M_NONE) join(a, &rest, multi_from(a, &l.tail, 0), 0);
+        for (int p = R; p < l.n; p++) join(a, &rest, l.fixed[p], 0);
+        join(a, &rest, multi_from(a, &l.tail, l.n < R ? R - l.n : 0), 0);
         join_node(a, base + R, rest);
         break;
     }
@@ -2238,8 +2293,9 @@ struct Layouts {
  * integer there. That holds for the whole loop only if nothing in it can
  * store an integer into such a field behind the version's back: no user
  * code may run (a call other than a math builtin, a metamethod, an __index
- * or __newindex function, a generic for's iterator), and no store with a
- * computed key may reach a table of a layout with such fields. */
+ * or __newindex function, a generic for's iterator), no store with a
+ * computed key may reach a table of a layout with such fields, and no
+ * constructor of such a layout may run. */
 
 typedef struct {
     A *a;
@@ -2269,6 +2325,17 @@ static void fl_expr(const Expr *e, void *ctx) {
         break;
     }
     case EXPR_METHOD_CALL: x->ok = 0; break;
+    case EXPR_TABLE: {
+        /* a constructor stores into its layout's fields and keeps their
+         * counters: one with an int-or-float field may raise a counter the
+         * version relies on */
+        int s = pm_get(&a->ctors, e);
+        int l = s < 0 ? -1 : a->site_layout[s];
+        if (l >= 0)
+            for (int i = 0; i < a->layouts[l].n; i++)
+                if (a->layouts[l].kind[i] == LK_NUM) x->ok = 0;
+        break;
+    }
     case EXPR_INDEX: {
         if (lib_class(a, e->as.index.table) >= 0) break;
         int r = pm_get(&a->read_map, e);
@@ -2454,7 +2521,11 @@ void layout_analyze(CG *c, int closed, const TreeShakeEscape *esc) {
         for (int f = 0; f < ap->nf; f++) walk_body(ap, f, &pr->funcs.items[f]->body);
         settle_escapes(ap);
         arena_reset(ap);
-        if (!ap->changed || rounds > 1000) break;
+        if (!ap->changed) break;
+        if (rounds == MAX_ROUNDS) { /* not a fixpoint: nothing it says holds */
+            snprintf(L->why_not, sizeof L->why_not, "the analysis didn't settle within %d rounds", MAX_ROUNDS);
+            return;
+        }
     }
     compute_layouts(ap);
     prove_reads(ap);

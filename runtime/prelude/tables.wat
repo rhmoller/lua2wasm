@@ -53,7 +53,9 @@
     (array.set $FArr (call $fvals_ensure (local.get $t)) (local.get $i) (local.get $f)))
   ;; A layout's setter given a value its field can't hold (or nil): the
   ;; analysis that chose the field's type missed a store, a compiler bug.
-  (func $layout_mismatch unreachable)
+  ;; $layout_mismatch, the trap for a value the analysis didn't predict (a
+  ;; bug in lua2wasm), comes from src/codegen/module.c: under --check-proofs
+  ;; it says so first. (A bare `unreachable` keeps its callers cheapest.)
   ;; A layout field's storage from a Lua value, by the field's kind (int:
   ;; i64; float: f64; num: an i64 payload, the float's bits for a float, and
   ;; a kind, 1 for a float; any: the value, never nil).

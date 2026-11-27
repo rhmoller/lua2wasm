@@ -67,8 +67,8 @@ static const char PRELUDE[] = {
  * LITERAL_SLAB below; verify_literal_slab() checks that LITERAL_PREFIX and
  * that map agree, so an edit to one without the other fails the build
  * instead of silently corrupting messages or reading past the slab. */
-#define LITERAL_PREFIX     "niltruefalsenumberstringtablefunctionboolean'for' step is zeroattempt to call a non-function valuemodule '' not loadedvalue out of rangedata does not fitinvalid UTF-8 codeattempt to perform arithmeticattempt to index a valuetable index is niltable index is NaNtoo largeyearmonthdayhourminsecwdayydayisdsttable overflowout of limitsmissing sizevariable-length formatnot power of 2invalid formatattempt to divide by zeroattempt to perform 'n%0'attempt to compare two values'__tostring' must return a string'__newindex' chain too long; possible loopvalue expectedcannot change a protected metatablestring expectedtable expectedtable or string expectedinvalid replacement valuestring contains zeros<no error object>invalid value in table for 'concat'base out of rangeposition out of boundsinitial position is a continuation bytefield missing in date tablewrong number of argumentsnumber expected, got stack overflownumber has no integer representationinvalid key to 'next'function expectedfield is not an integervariable '' got a non-closable valueinvalid order function for sortingbad 'for' limit (bad 'for' step (bad 'for' initial value ()error in error handlingattempt to call a  value (metamethod 'close')vararg table has no proper 'n'global '' already defined"
-#define LITERAL_PREFIX_LEN 1260
+#define LITERAL_PREFIX     "niltruefalsenumberstringtablefunctionboolean'for' step is zeroattempt to call a non-function valuemodule '' not loadedvalue out of rangedata does not fitinvalid UTF-8 codeattempt to perform arithmeticattempt to index a valuetable index is niltable index is NaNtoo largeyearmonthdayhourminsecwdayydayisdsttable overflowout of limitsmissing sizevariable-length formatnot power of 2invalid formatattempt to divide by zeroattempt to perform 'n%0'attempt to compare two values'__tostring' must return a string'__newindex' chain too long; possible loopvalue expectedcannot change a protected metatablestring expectedtable expectedtable or string expectedinvalid replacement valuestring contains zeros<no error object>invalid value in table for 'concat'base out of rangeposition out of boundsinitial position is a continuation bytefield missing in date tablewrong number of argumentsnumber expected, got stack overflownumber has no integer representationinvalid key to 'next'function expectedfield is not an integervariable '' got a non-closable valueinvalid order function for sortingbad 'for' limit (bad 'for' step (bad 'for' initial value ()error in error handlingattempt to call a  value (metamethod 'close')vararg table has no proper 'n'global '' already definedlua2wasm --check-proofs: an unpredicted value reached a layout field\n"
+#define LITERAL_PREFIX_LEN 1329
 static_assert(sizeof(LITERAL_PREFIX) - 1 == LITERAL_PREFIX_LEN,
               "LITERAL_PREFIX_LEN must match the byte length of LITERAL_PREFIX");
 
@@ -109,50 +109,51 @@ static const struct {
     {291, "wday"},
     {295, "yday"},
     {299, "isdst"},
-    {304, "table overflow"},                             /* table size guards ($vals_reserve, …) */
-    {318, "out of limits"},                              /* pack size/align validation */
-    {331, "missing size"},                               /* pack 'c' missing [N] */
-    {343, "variable-length format"},                     /* packsize on 's'/'z' */
-    {365, "not power of 2"},                             /* pack '!N' validation */
-    {379, "invalid format"},                             /* packsize 'c' overflow */
-    {393, "attempt to divide by zero"},                  /* $lua_fdiv divisor 0 */
-    {418, "attempt to perform 'n%0'"},                   /* $lua_mod divisor 0 */
-    {442, "attempt to compare two values"},              /* $compare_mm */
-    {471, "'__tostring' must return a string"},          /* $lua_tostring */
-    {504, "'__newindex' chain too long; possible loop"}, /* $lua_tabset */
-    {546, "value expected"},                             /* pcall/xpcall/select */
-    {560, "cannot change a protected metatable"},        /* $builtin_setmetatable */
-    {595, "string expected"},                            /* require/os.getenv */
-    {610, "table expected"},                             /* $builtin_rawget */
-    {624, "table or string expected"},                   /* $builtin_rawlen */
-    {648, "invalid replacement value"},                  /* gsub replacement paths */
-    {673, "string contains zeros"},                      /* $builtin_string_pack 'z' */
-    {694, "<no error object>"},                          /* $raised */
-    {711, "invalid value in table for 'concat'"},        /* $builtin_table_concat */
-    {746, "base out of range"},                          /* $builtin_tonumber */
-    {763, "position out of bounds"},                     /* $builtin_utf8_offset */
-    {785, "initial position is a continuation byte"},    /* $builtin_utf8_offset */
-    {824, "field missing in date table"},                /* $os_date_field */
-    {851, "wrong number of arguments"},                  /* $builtin_table_insert */
-    {876, "number expected, got "},                      /* $as_float_co / $as_int_co */
-    {897, "stack overflow"},                             /* $push_call_frame depth guard */
-    {911, "number has no integer representation"},       /* $as_int_co */
-    {947, "invalid key to 'next'"},                      /* $builtin_next */
-    {968, "function expected"},                          /* $builtin_table_sort */
-    {985, "field is not an integer"},                    /* $os_date_field */
-    {1008, "variable '"},                                /* $check_closable */
-    {1018, "' got a non-closable value"},                /* $check_closable */
-    {1044, "invalid order function for sorting"},        /* $partition */
-    {1078, "bad 'for' limit ("},                         /* $for_limit / $for_prep */
-    {1095, "bad 'for' step ("},                          /* $for_prep */
-    {1111, "bad 'for' initial value ("},                 /* $for_prep */
-    {1136, ")"},                                         /* $for_error */
-    {1137, "error in error handling"},                   /* $raised */
-    {1160, "attempt to call a "},                        /* $call_close */
-    {1178, " value (metamethod 'close')"},               /* $call_close */
-    {1205, "vararg table has no proper 'n'"},            /* $vararg_count */
-    {1235, "global '"},                                  /* $global_init */
-    {1243, "' already defined"},                         /* $global_init */
+    {304, "table overflow"},                                                          /* table size guards ($vals_reserve, …) */
+    {318, "out of limits"},                                                           /* pack size/align validation */
+    {331, "missing size"},                                                            /* pack 'c' missing [N] */
+    {343, "variable-length format"},                                                  /* packsize on 's'/'z' */
+    {365, "not power of 2"},                                                          /* pack '!N' validation */
+    {379, "invalid format"},                                                          /* packsize 'c' overflow */
+    {393, "attempt to divide by zero"},                                               /* $lua_fdiv divisor 0 */
+    {418, "attempt to perform 'n%0'"},                                                /* $lua_mod divisor 0 */
+    {442, "attempt to compare two values"},                                           /* $compare_mm */
+    {471, "'__tostring' must return a string"},                                       /* $lua_tostring */
+    {504, "'__newindex' chain too long; possible loop"},                              /* $lua_tabset */
+    {546, "value expected"},                                                          /* pcall/xpcall/select */
+    {560, "cannot change a protected metatable"},                                     /* $builtin_setmetatable */
+    {595, "string expected"},                                                         /* require/os.getenv */
+    {610, "table expected"},                                                          /* $builtin_rawget */
+    {624, "table or string expected"},                                                /* $builtin_rawlen */
+    {648, "invalid replacement value"},                                               /* gsub replacement paths */
+    {673, "string contains zeros"},                                                   /* $builtin_string_pack 'z' */
+    {694, "<no error object>"},                                                       /* $raised */
+    {711, "invalid value in table for 'concat'"},                                     /* $builtin_table_concat */
+    {746, "base out of range"},                                                       /* $builtin_tonumber */
+    {763, "position out of bounds"},                                                  /* $builtin_utf8_offset */
+    {785, "initial position is a continuation byte"},                                 /* $builtin_utf8_offset */
+    {824, "field missing in date table"},                                             /* $os_date_field */
+    {851, "wrong number of arguments"},                                               /* $builtin_table_insert */
+    {876, "number expected, got "},                                                   /* $as_float_co / $as_int_co */
+    {897, "stack overflow"},                                                          /* $push_call_frame depth guard */
+    {911, "number has no integer representation"},                                    /* $as_int_co */
+    {947, "invalid key to 'next'"},                                                   /* $builtin_next */
+    {968, "function expected"},                                                       /* $builtin_table_sort */
+    {985, "field is not an integer"},                                                 /* $os_date_field */
+    {1008, "variable '"},                                                             /* $check_closable */
+    {1018, "' got a non-closable value"},                                             /* $check_closable */
+    {1044, "invalid order function for sorting"},                                     /* $partition */
+    {1078, "bad 'for' limit ("},                                                      /* $for_limit / $for_prep */
+    {1095, "bad 'for' step ("},                                                       /* $for_prep */
+    {1111, "bad 'for' initial value ("},                                              /* $for_prep */
+    {1136, ")"},                                                                      /* $for_error */
+    {1137, "error in error handling"},                                                /* $raised */
+    {1160, "attempt to call a "},                                                     /* $call_close */
+    {1178, " value (metamethod 'close')"},                                            /* $call_close */
+    {1205, "vararg table has no proper 'n'"},                                         /* $vararg_count */
+    {1235, "global '"},                                                               /* $global_init */
+    {1243, "' already defined"},                                                      /* $global_init */
+    {1260, "lua2wasm --check-proofs: an unpredicted value reached a layout field\n"}, /* $layout_mismatch (--check-proofs) */
 };
 
 /* Returns the offending entry's string on drift between LITERAL_PREFIX and
@@ -1251,6 +1252,12 @@ int codegen_module(const ParseResult *pr, const char *src_name,
 
     wat_append(out, "(module\n");
     wat_append(out, PRELUDE);
+    if (c.check) { /* the trap for a value the layout analysis missed (tables.wat) */
+        const char *msg = slab_ref("lua2wasm --check-proofs: an unpredicted value reached a layout field\n");
+        wat_appendf(out, "  (func $layout_mismatch\n    (call $proof_failed (call $lit %s)))\n", msg);
+    } else {
+        wat_append(out, "  (func $layout_mismatch unreachable)\n");
+    }
     /* Section markers — purely cosmetic, but the playground's WAT viewer
      * splits the file by `;; @@SECTION:name@@` lines so users can collapse
      * the 5000-line runtime/stdlib block and focus on what their code
