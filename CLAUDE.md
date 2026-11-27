@@ -64,7 +64,12 @@ work (`src/codegen/explain.c`; goldens in `tests/explain/`, `test_explain`).
 `src/codegen/count.c`, `test_count`). Measure with it before choosing what to specialize.
 `--dump-layouts` prints the whole-program table analysis of design note 26
 (`src/codegen/layout.c`: allocation sites, layouts, field types, call targets;
-goldens in `tests/layout/`, `test_layouts`). It doesn't change the module yet.
+goldens in `tests/layout/`, `test_layouts`). At the default level, record
+constructors it lays out build typed WasmGC structs (`$LuaLayout` subtypes);
+generic runtime code reaches their fields through `$LMark` value slots
+(`$hval` / `$hset` in `runtime/prelude/tables.wat`), so any code that reads or
+writes a table's `$vals` must go through those. `layout_generic` (diff case)
+drives layout tables through the generic paths.
 Compatibility scorecard over the official Lua suite: `scripts/smoke-official-tests.sh`.
 
 ## Freestanding wasm build (the compiler, compiled to wasm)

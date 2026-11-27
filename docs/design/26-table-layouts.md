@@ -1,9 +1,12 @@
 # 26 — Table layouts: typed WasmGC structs for tables the program builds
 
-Status: accepted (2026-11-27), with the decisions at the end. Phase 0
-(the analysis) is implemented: `src/codegen/layout.c`, printed by
-`--dump-layouts`, goldens in `tests/layout/` (`test_layouts`). It changes
-no code yet. What it found is under "Phase 0 findings".
+Status: accepted (2026-11-27), with the decisions at the end.
+- **Phase 0, the analysis:** implemented in `src/codegen/layout.c`, printed
+  by `--dump-layouts`, goldens in `tests/layout/` (`test_layouts`).
+- **Phase 1, layout structs and typed field access:** implemented, with the
+  changes from the plan listed under "Phase 1 as built".
+
+The analysis's results on the benchmarks are under "Phase 0 findings".
 
 ## Problem
 
@@ -379,4 +382,76 @@ Precision gaps that later phases must close:
 4. **`ipairs` values include nil.** This is conservative: the loop stops at
    the first nil, so the value is never nil inside the body. It's cheap to
    refine when phase 1 needs it.
+
+## Phase 1 as built (2026-11-27)
+
+Three commits: `43778e8` (layout structs, and field access through a cast),
+`d4567f8` (typed reads and the `mixed-field` explain cause), plus the
+analysis of phase 0. Where it differs from the plan above:
+
+- **Generic code reaches layout fields through markers, not a descriptor
+  lookup.** A layout table's shape lists its layout keys like any table's.
+  Their value slots hold an `$LMark` naming the struct field, and generic
+  readers and writers resolve it through the layout's getter and setter.
+  - Readers go through `$hval`: `next`, the inline caches, the hash-part
+    getters.
+  - Writers go through `$hset` / `$hset_f`.
+
+  This reuses the shapes and inline caches unchanged, and a table shares a
+  shape with ordinary tables of the same keys. The alternative,
+  `br_on_cast $LuaLayout` in every generic accessor, would have touched
+  about 60 sites instead of about 25.
+- **No typed locals, no proof needed for the fast path.** A constant-key
+  access whose receiver may be a layout table calls a generated function
+  with the inline-cache entry's signature. It does a `ref.test` per possible
+  layout, then `struct.get` / `struct.set`, and otherwise falls back to the
+  entry. Each layout's struct type is `final`, so the test alone proves the
+  field is present and of its kind. The microbenchmark showed the cast costs
+  nothing, so locals of type `(ref $L)` would buy nothing.
+- **Typed reads need a proof.** A read whose receiver can only be one
+  layout's table (or nil) is proven after the fixpoint (`prove_reads`). For
+  an int or float field, `expr_is_int` / `expr_is_float` hold, so the
+  numeric analyses type the locals it feeds. The read emits as a raw
+  `i64`/`f64`, and a nil receiver raises the ordinary error.
+- **Mixed constructors qualify.** A constructor's always-present constant
+  keys are its layout. Its other entries are stored the ordinary way right
+  after the struct is built: a key that may be nil, `k = nil`, positional
+  values. A constructor with none of those keys, a computed key or a
+  multi-value tail gets no layout.
+- **`--explain` reports `mixed-field`.** A proven read of an int-or-float
+  field gets this cause, naming where an integer and a float are first
+  stored. When the store is from a variable, it names where the number
+  reached the variable.
+- **Not built:**
+  - `--check-proofs` checks for layouts. A setter given a value its field
+    can't hold traps through `$layout_mismatch`.
+  - Explain causes for sites that get no layout: `--dump-layouts` gives the
+    reason.
+
+Results, wall clock, best of 5, against main before layouts:
+
+| bench | before | after |
+|---|---:|---:|
+| nbody | 0.324 | 0.212 |
+| oo | 0.222 | 0.187 |
+| entities | 0.419 | 0.386 |
+| vectors | 0.525 | 0.475 |
+| tilemap | 0.166 | 0.155 |
+
+Every other benchmark is unchanged.
+
+The main limit is `num` fields (integer and float). nbody's sun is built
+with `x = 0`, so every body's fields hold both kinds and are checked on use.
+Written `x = 0.0`, the fields are floats, the reads typed, and nbody runs in
+0.070 s (reference Lua: 0.434). `--explain` points at that line. oo and
+entities have the same pattern: an integer passed to a vector constructor.
+Options for the compiler itself, in order of how much they change:
+
+1. A field written only with integer constants at construction and floats
+   everywhere else could be represented as float when the program never
+   observes the difference (`math.type`, `//`, `%`, integer division
+   semantics, string conversion). That needs an analysis of how the field's
+   values are used.
+2. Bun's typed/generic versions of the loops and functions that read such
+   fields (the plan's item 1 in the performance discussion).
 
