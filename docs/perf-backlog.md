@@ -7,26 +7,28 @@ item lands or a measurement changes.
 
 ## Where we stand
 
-Seconds (`TIME`, best of five) on one machine, Node 24. `TIME` is
-`os.clock()`, CPU time, which for lua2wasm includes V8's background compiler
-and parallel GC threads; `wall` is the same run timed by the wall clock
-(`LUA2WASM_CLOCK=wall`), the fairer comparison with single-threaded Lua:
+Seconds, best of three, on one machine, Node 26, 2026-11-27 (after design
+note 26: table layouts, direct calls and metamethods, float versions).
+`TIME` is `os.clock()`, CPU time, which for lua2wasm includes V8's
+background compiler and parallel GC threads; `wall` is the same run timed
+by the wall clock (`LUA2WASM_CLOCK=wall`), the fairer comparison with
+single-threaded Lua. LuaJIT is there for scale.
 
-| bench | lua5.5 | lua2wasm | ratio | wall | wall ratio |
-|---|---:|---:|---:|---:|---:|
-| binarytrees | 0.360 | 0.122 | 0.34× | 0.090 | 0.25× |
-| fannkuch | 0.822 | 0.331 | 0.40× | 0.331 | 0.40× |
-| spectralnorm | 0.950 | 0.530 | 0.56× | 0.521 | 0.55× |
-| oo | 0.461 | 0.263 | 0.57× | 0.246 | 0.53× |
-| nbody_arr | 0.383 | 0.234 | 0.61× | 0.228 | 0.60× |
-| vectors | 1.077 | 0.675 | 0.63× | 0.631 | 0.59× |
-| particles | 0.587 | 0.451 | 0.77× | 0.421 | 0.72× |
-| tilemap | 0.297 | 0.233 | 0.78× | 0.180 | 0.61× |
-| nbody | 0.430 | 0.351 | 0.82× | 0.346 | 0.80× |
-| entities | 0.678 | 0.562 | 0.83× | 0.489 | 0.72× |
-| closures | 0.074 | 0.069 | 0.93× | 0.049 | 0.66× |
-| hashtab | 0.098 | 0.104 | 1.06× | 0.071 | 0.72× |
-| strings | 0.068 | 0.104 | 1.53× | 0.061 | 0.90× |
+| bench | lua5.5 | luajit | lua2wasm | ratio | wall | wall ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| nbody | 0.435 | 0.038 | 0.074 | 0.17× | 0.070 | 0.16× |
+| spectralnorm | 0.902 | 0.034 | 0.198 | 0.22× | 0.195 | 0.22× |
+| binarytrees | 0.358 | 0.172 | 0.122 | 0.34× | 0.080 | 0.22× |
+| fannkuch | 0.820 | 0.210 | 0.339 | 0.41× | 0.337 | 0.41× |
+| oo | 0.458 | 0.071 | 0.194 | 0.42× | 0.177 | 0.39× |
+| vectors | 1.078 | 0.526 | 0.560 | 0.52× | 0.482 | 0.45× |
+| entities | 0.673 | 0.076 | 0.359 | 0.53× | 0.309 | 0.46× |
+| nbody_arr | 0.386 | 0.034 | 0.222 | 0.58× | 0.215 | 0.56× |
+| tilemap | 0.286 | 0.125 | 0.210 | 0.73× | 0.147 | 0.51× |
+| particles | 0.594 | 0.103 | 0.446 | 0.75× | 0.413 | 0.70× |
+| closures | 0.074 | 0.051 | 0.061 | 0.82× | 0.044 | 0.59× |
+| hashtab | 0.099 | 0.031 | 0.113 | 1.14× | 0.073 | 0.74× |
+| strings | 0.066 | 0.037 | 0.107 | 1.62× | 0.059 | 0.89× |
 
 ## Measuring
 
@@ -82,10 +84,12 @@ and parallel GC threads; `wall` is the same run timed by the wall clock
 ## Backlog
 
 **Table layouts** ([note 26](design/26-table-layouts.md), accepted
-2026-11-27; phases 0 and 1 landed, see the note's "Phase 1 as built":
-nbody 0.324 -> 0.212, oo 0.222 -> 0.187, entities 0.419 -> 0.386, vectors
-0.525 -> 0.475; with the sun written `0.0`, nbody 0.070. Next: int-or-float
-fields, typed array parts (phase 2), direct method calls (phase 3)). `scripts/count.sh` shows that under 3% of the arithmetic that runs
+2026-11-27; phases 0, 1 and 3 landed with direct metamethods and float
+versions of loops, see the note's "As built" sections. Open: typed array
+parts (phase 2: element reads are int-or-float-or-nil, so they need bounds
+or speculation to pay), vectors' metamethods running in two entries, and
+int-or-float values in short-lived tables (the field counters don't drop
+when a table dies)). `scripts/count.sh` shows that under 3% of the arithmetic that runs
 is typed on spectralnorm, vectors, oo, nbody, nbody_arr and entities, because
 the operands come out of tables: 37–53M constant-key reads per run on the
 OO-style benchmarks, and 40–128M integer-key reads on the array ones. Every

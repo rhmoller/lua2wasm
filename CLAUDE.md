@@ -69,7 +69,17 @@ constructors it lays out build typed WasmGC structs (`$LuaLayout` subtypes);
 generic runtime code reaches their fields through `$LMark` value slots
 (`$hval` / `$hset` in `runtime/prelude/tables.wat`), so any code that reads or
 writes a table's `$vals` must go through those. `layout_generic` (diff case)
-drives layout tables through the generic paths.
+drives layout tables through the generic paths. Invariants a change must keep
+(note 26, "As built"):
+- Every store into an int-or-float layout field updates its counter
+  (`$lnum<l>_<s>`, `emit_num_count` in layout.c). The float versions of loops
+  trust it.
+- A closure's `$fid` is its function's index (-1 for builtins). Direct calls
+  the analysis pinned are checked against it under `--check-proofs`.
+- Calls the analysis pins (`prove_call`, `prove_metamethod`) go direct only
+  when sound for every value the analysis says the callee or handler can be;
+  extend the analysis's builtin models (`call_builtin`) before relying on a
+  new builtin.
 Compatibility scorecard over the official Lua suite: `scripts/smoke-official-tests.sh`.
 
 ## Freestanding wasm build (the compiler, compiled to wasm)

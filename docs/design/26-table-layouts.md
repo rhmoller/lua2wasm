@@ -5,6 +5,10 @@ Status: accepted (2026-11-27), with the decisions at the end.
   by `--dump-layouts`, goldens in `tests/layout/` (`test_layouts`).
 - **Phase 1, layout structs and typed field access:** implemented, with the
   changes from the plan listed under "Phase 1 as built".
+- **Phase 3 and the float versions of loops:** implemented, described under
+  "As built: calls, metamethods, float versions".
+- **Phase 2 (typed array parts) and phase 4 (scalar replacement):** not
+  started. They are open in `docs/perf-backlog.md`.
 
 The analysis's results on the benchmarks are under "Phase 0 findings".
 
@@ -454,4 +458,94 @@ Options for the compiler itself, in order of how much they change:
    values are used.
 2. Bun's typed/generic versions of the loops and functions that read such
    fields (the plan's item 1 in the performance discussion).
+
+## As built: calls, metamethods, float versions (2026-11-27)
+
+Commits `f11e21b`, `e1e9c7a` and `9caff0d`. Each change landed behind diff
+cases checked against reference Lua in every compile mode: `direct_calls`
+and `float_versions`.
+
+**What the analysis proves after its fixpoint** (`prove_reads`; all of
+these are queried by codegen in O(1)):
+
+- **`prove_call`:** a call or method call whose callee is always one user
+  function (or nil), or one builtin read from a variable or library field.
+- **`prove_metamethod`:** an arithmetic or bitwise operator, `-x` or `#x`,
+  whose metamethod is always one function. Either the left operand is a
+  table whose metatable is never missing and holds that handler as a
+  present key, or the left operand is always a number and the right one is
+  such a table.
+
+**Two precision rules close gap 2 of phase 0:**
+
+- **Initialization phases.** Keys stored right after `local C = {...}` (or
+  an inert `setmetatable` of one) are present from the start, as long as
+  nothing in between can run code: only `local` declarations of inert
+  values, `local function`, and `X.k = <inert>` stores to tables in their
+  phase. A class's methods and metamethods are therefore never nil.
+- **Born with a metatable.** A table built as `setmetatable({...}, m)`
+  never lacks `m`. An absent key reads nil only when there may be no
+  metatable, or no `__index`.
+
+**Codegen:**
+
+- **Direct calls through tables.** `direct_call_target` takes the pinned
+  callee: `Vec.new(...)`, `obj:m(...)`, a global function. Signature
+  inference runs after the layout analysis, so these sites type their
+  callee's parameters and results. Unlike a bound local call, such a call
+  keeps the call frame the generic path pushes: the depth guard behind
+  "stack overflow", and the positions `error(msg, 2)` reports. A callee
+  that may be nil raises as the generic call would. `return f(...)` stays a
+  proper tail call (`return_call` to the direct entry, frame replaced).
+- **Closure identity.** Closures carry their function's index (`$fid`), so
+  `--check-proofs` checks which function each direct call reaches.
+- **Typed math builtins.** A call pinned to a math builtin, with a
+  typed-number argument, computes inline: `f64.sqrt`, the host's Math,
+  `abs`, and `floor`/`ceil` of an integer.
+- **Direct metamethods.** A pinned operator evaluates its operands into
+  temporaries typed as the handler's parameters. It reads the handler from
+  the table operand's metatable (a raw read of a present key, through an
+  inline cache) and calls the handler's direct entry. Metamethod calls,
+  direct or through `$call_mm1`, count against the stack budget without a
+  frame entry, so recursion through a metamethod raises "stack overflow".
+- **Float versions of loops.** These address the main limit of phase 1.
+  - **Counters.** Every int-or-float field has a counter, `$lnum<l>_<s>`:
+    how many tables hold an integer there. Constructors, the setter and
+    the access functions keep it.
+  - **Two copies.** A numeric for that reads or stores such fields, or
+    uses maybe-typed locals, is emitted twice. In the float copy those
+    locals are `f64` (the view, `c->fview`) and those fields read as
+    floats.
+  - **When the float copy runs.** At the loop's start, if every counter is
+    0 and the live-in maybe-typed locals hold floats.
+  - **Why it stays valid.** `layout_float_loop` checks that no user code
+    runs in the loop and that no computed-key store reaches such a table.
+    The copy stores only floats into those fields and locals; anything it
+    can't type gives the version up. Under `--check-proofs` a float read of
+    such a field checks its kind.
+  - **Limit.** A table that dies holding an integer keeps its counter
+    raised, so this pays off for long-lived records (nbody), not
+    temporaries.
+
+Results, wall clock, best of 5, against main before phase 3:
+
+| bench | before | after |
+|---|---:|---:|
+| nbody | 0.212 | 0.071 |
+| spectralnorm | 0.520 | 0.193 |
+| entities | 0.393 | 0.320 |
+| oo | 0.186 | 0.178 |
+| vectors | 0.473 | 0.485 |
+
+Every other benchmark is unchanged. The perf backlog has the full table
+against reference Lua and LuaJIT.
+
+Open:
+
+- **vectors.** Its metamethods now run in two compiled entries: direct and,
+  from the sites that stay generic, the fast entry.
+- **Array elements are still checked.** Their reads include nil (out of
+  range), so phase 2 needs bounds or per-iteration speculation (Bun's loop
+  restart) before typed array parts pay.
+- **Polymorphic method calls** (entities' three `update`s) stay indirect.
 
