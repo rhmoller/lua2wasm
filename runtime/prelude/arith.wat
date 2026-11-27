@@ -357,12 +357,12 @@
         (if (ref.is_null (local.get $mm))
           (then (return (call $make_int (i64.extend_i32_s
             (call $tab_len (ref.cast (ref $LuaTable) (local.get $a))))))))
-        (return (call $call_mm1 (local.get $mm) (local.get $a) (ref.null any) (ref.null any) (i32.const 1)))))
+        (return (call $call_mm1 (local.get $mm) (local.get $a) (local.get $a) (ref.null any) (i32.const 2)))))
     (local.set $mm (call $get_metamethod (local.get $a)
       (ref.as_non_null (global.get $g_mkey_len))))
     (if (ref.is_null (local.get $mm))
       (then (call $throw_lit (i32.const 200) (i32.const 24))))   ;; "attempt to index a value" (closest available)
-    (call $call_mm1 (local.get $mm) (local.get $a) (ref.null any) (ref.null any) (i32.const 1)))
+    (call $call_mm1 (local.get $mm) (local.get $a) (local.get $a) (ref.null any) (i32.const 2)))
 
   ;; --- comparison ---
   ;; Equality on the numeric type pair. The mixed int-vs-float case can't

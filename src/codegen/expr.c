@@ -430,6 +430,70 @@ static void emit_concat_parts(CG *c, const Expr *const *parts, int k, int depth)
     emit_line(c, depth, ")\n");
 }
 
+/* `a op b`, `-a` or `#a` whose metamethod the table-layout analysis pins
+ * (layout.c, prove_metamethod): the operands are evaluated, in order, into
+ * temporaries typed as the handler's parameters, then the handler is read
+ * from the table operand's metatable (a present key, so a raw read: through
+ * an inline cache) and called through its direct entry, counted against the
+ * stack budget as the generic metamethod call is ($call_mm1, which pushes no
+ * frame entry either). A unary operator passes its operand twice, as Lua
+ * does. 0 (emitting nothing) when the handler's signature doesn't fit. */
+static int emit_direct_metamethod(CG *c, const Expr *e, int depth) {
+    int rhs = 0;
+    int f = layout_metamethod(c, e, &rhs);
+    if (f < 0) return 0;
+    const LuaFunc *K = c->pr->funcs.items[f];
+    const FuncSig *sg = target_sig(c, K);
+    if (!sg || K->is_vararg) return 0;
+    int unary = e->kind == EXPR_UNOP;
+    const Expr *ops[2] = {unary ? e->as.unop.operand : e->as.binop.lhs, unary ? NULL : e->as.binop.rhs};
+    int n_ops = unary ? 1 : 2;
+    /* argument i's operand: a unary operator passes its one operand twice */
+    NumTy pt[2] = {NT_ANY, NT_ANY};
+    for (int i = 0; i < 2 && i < K->n_params; i++) pt[i] = sg->param_ty ? sg->param_ty[i] : NT_ANY;
+    if (unary && pt[1] != NT_ANY) return 0;
+    for (int i = 0; i < n_ops; i++) {
+        if (pt[i] == NT_INT && !expr_is_int(c, ops[i])) return 0;
+        if (pt[i] == NT_FLOAT && !expr_is_int(c, ops[i]) && !expr_is_float(c, ops[i])) return 0;
+    }
+    const char *event = unary ? (e->as.unop.op == UN_NEG ? "__unm" : "__len") : binop_event(e->as.binop.op);
+    if (!unary || e->as.unop.op == UN_NEG) ex_op(c, e, OPC_GENERIC); /* as the generic path counts */
+    int k = mt_alloc(c, 2);
+    MCell t[2] = {mcell_tmp(k), mcell_tmp(k + 1)};
+    for (int i = 0; i < n_ops; i++) {
+        const char *dst = pt[i] == NT_INT ? t[i].si : pt[i] == NT_FLOAT ? t[i].sf
+                                                                        : t[i].sb;
+        emit_linef(c, depth, "(local.set %s\n", dst);
+        if (pt[i] == NT_INT) emit_int_expr(c, ops[i], depth + 1);
+        else if (pt[i] == NT_FLOAT) emit_num_as_f64(c, ops[i], depth + 1);
+        else emit_expr(c, ops[i], depth + 1);
+        emit_line(c, depth, ")\n");
+    }
+    const char *rt = da1_result_type(c, K);
+    const char *box = strcmp(rt, "i64") == 0 ? "(call $make_int\n" : strcmp(rt, "f64") == 0 ? "(call $make_float\n"
+                                                                                            : NULL;
+    char icb[48], kb[160];
+    const char *ic = ic_new(c, icb, sizeof icb);
+    emit_line(c, depth, "(block (result anyref)\n");
+    if (box) emit_line(c, depth + 1, box);
+    emit_linef(c, depth + 1, "(call $user_%d_da1\n", K->func_idx);
+    if (c->check) emit_line(c, depth + 2, "(call $pc_fid\n");
+    emit_linef(c, depth + 2, "(ref.cast (ref $LuaClosure) (call $lua_index_ic (struct.get $LuaTable $meta (ref.cast (ref $LuaTable) %s)) %s (i32.const %d) %s))\n",
+               t[rhs].b, kstr_expr(c, event, strlen(event), kb, sizeof kb), e->line, ic);
+    if (c->check) pc_fid_close(c, e->line, K, depth + 2);
+    for (int i = 0; i < K->n_params; i++) {
+        const MCell *a = i < 2 ? &t[unary ? 0 : i] : NULL;
+        if (!a) emit_line(c, depth + 2, "(ref.null any)\n");
+        else emit_linef(c, depth + 2, "%s\n", pt[i] == NT_INT ? a->i : pt[i] == NT_FLOAT ? a->f
+                                                                                         : a->b);
+    }
+    emit_linef(c, depth + 2, "(call $mm_stack_enter (i32.const %d)))\n", fn_frame_weight(c, K));
+    if (box) emit_line(c, depth + 1, ")\n");
+    emit_linef(c, depth + 1, "(call $mm_stack_leave (i32.const %d)))\n", fn_frame_weight(c, K));
+    c->mt_depth = k;
+    return 1;
+}
+
 static void emit_binop(CG *c, const Expr *e, int depth) {
     BinOp op = e->as.binop.op;
     if (op == BIN_AND || op == BIN_OR) {
@@ -454,6 +518,7 @@ static void emit_binop(CG *c, const Expr *e, int depth) {
         emit_line(c, depth, ")\n");
         return;
     }
+    if (emit_direct_metamethod(c, e, depth)) return;
     if (expr_involves_maybe(c, e)) {
         if (is_cmp_op(op)) {
             emit_line(c, depth, "(select (result anyref)\n");
@@ -510,6 +575,7 @@ static void emit_unop(CG *c, const Expr *e, int depth) {
         emit_maybe_boxed(c, e, depth);
         return;
     }
+    if (emit_direct_metamethod(c, e, depth)) return;
     if (e->as.unop.op == UN_NEG || e->as.unop.op == UN_BNOT) ex_op(c, e, OPC_GENERIC);
     emit_expr(c, e->as.unop.operand, depth);
     emit_indent(c, depth);
@@ -705,13 +771,20 @@ static void emit_direct_call(CG *c, const Expr *e, const LuaFunc *K, const char 
     emit_direct_call_as(c, e, K, entry, 0, depth);
 }
 
-/* `return f(args)` in a single-value entry: a proper tail call to f's
- * single-value entry when the call is direct and that entry returns what
- * this one does; 0 (emitting nothing) otherwise. */
+/* `return f(args)` as a proper tail call to a direct callee's entry: from
+ * an entry returning the result array (ret_type "(ref $ArgArr)"), to f's
+ * $user_K_da; from a single-value entry, to f's $user_K_da1 when it returns
+ * the same type. 0 (emitting nothing) when the call isn't direct or the
+ * types differ. */
 int emit_direct_tail_call(CG *c, const Expr *e, const char *ret_type, int depth) {
     if (e->paren || (e->kind != EXPR_CALL && e->kind != EXPR_METHOD_CALL)) return 0;
     const LuaFunc *K = direct_call_target(c, e);
-    if (!K || !direct_args_typed_ok(c, e, K) || strcmp(da1_result_type(c, K), ret_type) != 0) return 0;
+    if (!K || !direct_args_typed_ok(c, e, K)) return 0;
+    if (strcmp(ret_type, "(ref $ArgArr)") == 0) {
+        emit_direct_call_as(c, e, K, "da", 1, depth);
+        return 1;
+    }
+    if (strcmp(da1_result_type(c, K), ret_type) != 0) return 0;
     emit_direct_call_as(c, e, K, "da1", 1, depth);
     return 1;
 }

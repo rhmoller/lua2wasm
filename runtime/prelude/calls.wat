@@ -14,6 +14,7 @@
   ;; that, since frame sizes differ by an order of magnitude across functions.
   (global $stack_cost (mut i32) (i32.const 0))
   (global $stack_budget i32 (i32.const 819200))
+  (global $mm_frame_extra i32 (i32.const 2048))
   ;; How far past the budget an error's message handler and the <close>
   ;; handlers of an error unwind may go, so they still run after a stack
   ;; overflow (reference Lua runs both with extra stack, the closes only once
@@ -225,15 +226,37 @@
   ;; arguments and no call frame of its own (like $lua_call): a closure goes
   ;; through its fast entry; anything else — a callable table — through
   ;; $lua_call_any (which walks __call and raises for a non-callable).
+  ;; The call counts against the stack budget like any call (a metamethod
+  ;; may recurse through itself: a catchable "stack overflow", not the
+  ;; host's trap), with $mm_frame_extra for the runtime's own frames between
+  ;; the operator and the handler ($lua_add, the dispatch, this, the fast
+  ;; entry's adapter), which the handler's weight doesn't count. It pushes
+  ;; no frame entry: the positions error() reports stay those of the frame
+  ;; below, and pcall restores $stack_cost if the call raises.
+  ;; The same accounting for a metamethod codegen calls directly
+  ;; (expr.c, emit_direct_metamethod): $weight is the handler's.
+  (func $mm_stack_enter (param $weight i32)
+    (global.set $stack_cost (i32.add (global.get $stack_cost) (i32.add (local.get $weight) (global.get $mm_frame_extra))))
+    (if (i32.gt_s (global.get $stack_cost) (global.get $stack_budget))
+      (then (call $throw_lit (i32.const 897) (i32.const 14)))))   ;; "stack overflow"
+  (func $mm_stack_leave (param $weight i32)
+    (global.set $stack_cost (i32.sub (global.get $stack_cost) (i32.add (local.get $weight) (global.get $mm_frame_extra)))))
+
   (func $call_mm1 (param $f anyref) (param $a0 anyref) (param $a1 anyref) (param $a2 anyref)
                   (param $n i32) (result anyref)
-    (local $c (ref $LuaClosure))
+    (local $c (ref $LuaClosure)) (local $r anyref) (local $w i32)
     (if (ref.test (ref $LuaClosure) (local.get $f))
       (then
         (local.set $c (ref.cast (ref $LuaClosure) (local.get $f)))
-        (return (call_ref $LuaFn1 (local.get $c)
+        (local.set $w (i32.add (struct.get $LuaClosure $weight (local.get $c)) (global.get $mm_frame_extra)))
+        (global.set $stack_cost (i32.add (global.get $stack_cost) (local.get $w)))
+        (if (i32.gt_s (global.get $stack_cost) (global.get $stack_budget))
+          (then (call $throw_lit (i32.const 897) (i32.const 14))))   ;; "stack overflow"
+        (local.set $r (call_ref $LuaFn1 (local.get $c)
           (local.get $a0) (local.get $a1) (local.get $a2) (ref.null any) (local.get $n)
-          (struct.get $LuaClosure $fast (local.get $c))))))
+          (struct.get $LuaClosure $fast (local.get $c))))
+        (global.set $stack_cost (i32.sub (global.get $stack_cost) (local.get $w)))
+        (return (local.get $r))))
     (call $args_first (call $lua_call_any (local.get $f)
       (call $pack_args4 (local.get $a0) (local.get $a1) (local.get $a2) (ref.null any) (local.get $n))
       (i32.const 0))))

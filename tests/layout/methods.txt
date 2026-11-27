@@ -1,12 +1,12 @@
 lua2wasm --dump-layouts: tests/layout/methods.lua
 site 2: no layout, an empty constructor
 site 4: layout L1
-  metatable: nil|table(2)
+  metatable: table(2)
 site 8.1: no layout, an empty constructor
-  metatable: nil|table(8.2)
+  metatable: table(8.2)
 site 8.2: layout L2
 site 11: layout L3
-  metatable: nil|table(8.1)
+  metatable: table(8.1)
 site 16: no layout, its constructor ends in a multi-value call or `...`
   [other keys]: nil|table(4,11)
 layout L1, from site 4
@@ -21,9 +21,9 @@ function 5(self: nil|table(4,11)) -> integer
 function 6(self: nil|table(4,11)) -> string
 function 10(x: integer, y: float) -> table(11)
 function 14(self: nil|table(4,11)) -> string
-call line 16 .new -> nil|function(4) (direct)
-call line 16 .new -> nil|function(4,10)
-call line 20 :get -> nil|function(5) (direct)
-call line 21 :name -> nil|function(6,14)
-call line 23 .new -> nil|function(4,10)
-call line 24 :name -> nil|function(6,14)
+call line 16 .new -> function(4) (direct)
+call line 16 .new -> function(10) (direct)
+call line 20 :get -> function(5) (direct)
+call line 21 :name -> function(6,14)
+call line 23 .new -> function(10) (direct)
+call line 24 :name -> function(14) (direct)

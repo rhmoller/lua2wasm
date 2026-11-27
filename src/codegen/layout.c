@@ -60,10 +60,13 @@ typedef struct {
     int line;
     FieldRef *fields;
     int n_fields, cap_fields;
-    int ctor_keys; /* the first ctor_keys of fields are set by the constructor */
+    int ctor_keys;  /* the first ctor_keys of fields are set by the constructor */
+    int *init_keys; /* keys stored right after it, before anything can read it (find_init_phases) */
+    int n_init;
     int elems, dyn, keys, meta;
     int escaped, esc_line;
     const char *esc_why;
+    int born_meta; /* built as setmetatable(<this constructor>, m): never seen without m */
     int dynstr, dyn_line;
 } Site;
 
@@ -122,6 +125,9 @@ typedef struct {
     PtrMap call_map;
     struct CallTarget *calls_to;
     int n_calls_to, cap_calls_to;
+    /* prove_metamethod: operators whose metamethod is always one function:
+     * expression -> (function index << 1) | (1 when the table is the rhs) */
+    PtrMap mm_map;
 } A;
 
 typedef struct CallTarget {
@@ -502,6 +508,7 @@ static int present(A *a, int s, int kc) {
     Site *st = &a->sites[s];
     int found = 0;
     for (int i = 0; i < st->ctor_keys; i++) found |= st->fields[i].key == kc;
+    for (int i = 0; i < st->n_init; i++) found |= st->init_keys[i] == kc;
     if (!found) return 0;
     if (node(a, st->dyn).prim & (P_NIL | P_UNK)) return 0;
     AV v = node(a, site_field(a, s, kc));
@@ -548,13 +555,13 @@ static AV read(A *a, AV t, AV k, int kc, int raw, int depth) {
             join(a, &out, node(a, a->sites[s].dyn), 0);
         }
         if (!absent) continue;
-        out.prim |= P_NIL;
-        if (raw) continue;
-        /* __index: a table to read instead, or a function to call. */
+        /* An absent key reads nil, unless a metatable's __index supplies it:
+         * a table to read instead, or a function to call. */
         AV m = node(a, a->sites[s].meta);
-        if (!has_tables(a, m)) continue;
+        if (raw || (m.prim & P_NIL) || !has_tables(a, m)) out.prim |= P_NIL;
+        if (raw || !has_tables(a, m)) continue;
         AV h = read(a, m, tmp(a, P_STR), key_lit(a, "__index"), 1, depth + 1);
-        if (h.prim & P_UNK) out.prim |= P_UNK;
+        if (h.prim & (P_NIL | P_UNK)) out.prim |= h.prim & (P_NIL | P_UNK);
         join(a, &out, read(a, only_sites(a, (AV){0, h.b}), k, kc, 0, depth + 1), 0);
         Args g = args2(a, site_value(a, s), k);
         Res r = res_tmp(a);
@@ -1051,7 +1058,8 @@ static unsigned arith_prim(BinOp op, unsigned l, unsigned r) {
     }
 }
 
-static const char *event_of(BinOp op) {
+/* The metamethod event of a binary operator (NULL for and / or). */
+const char *binop_event(BinOp op) {
     switch (op) {
     case BIN_ADD: return "__add";
     case BIN_SUB: return "__sub";
@@ -1097,7 +1105,7 @@ static AV eval_binop(A *a, const Expr *e) {
     if (has_tables(a, l) || has_tables(a, r)) {
         Args g = args2(a, l, r);
         AV res = tmp(a, 0);
-        int ev = key_lit(a, event_of(op));
+        int ev = key_lit(a, binop_event(op));
         call_meta(a, l, ev, &g, &res, 0);
         call_meta(a, r, ev, &g, &res, 0);
         if (op < BIN_EQ) join(a, &out, res, 0);
@@ -1459,6 +1467,12 @@ static void collect_expr(const Expr *e, void *ctx) {
     if (e->kind == EXPR_CALL) {
         int b = frozen_builtin_of(a->c, e->as.call.callee);
         if (b >= 0 && builtin_class(b) == BLT_LIB_TABLE && (name_is(b, "pack") || name_is(b, "create"))) add_site(a, e);
+        /* setmetatable({...}, m): nothing can see the table before m is set
+         * (m's evaluation can't reach it), so it never lacks m */
+        if (b >= 0 && name_is(b, "setmetatable") && e->as.call.nargs >= 1 && e->as.call.args[0]->kind == EXPR_TABLE) {
+            add_site(a, e->as.call.args[0]);
+            a->sites[pm_get(&a->ctors, e->as.call.args[0])].born_meta = 1;
+        }
     }
     for_each_subexpr(e, collect_expr, ctx);
 }
@@ -1766,6 +1780,111 @@ static void calls_expr(const Expr *e, void *ctx) {
 }
 static void calls_stmt(const Stmt *s, void *ctx) { for_each_own_expr(s, calls_expr, ctx); }
 
+/* ----- initialization phases -----
+ * A class is usually built as `local C = {}` followed by `C.k = v` stores
+ * (`function C:m() ... end`). A flow-insensitive analysis can't tell those
+ * keys are set before anything reads them, so every read of them would
+ * include nil. But when the stores directly follow the constructor, with
+ * nothing in between that can run code which reaches the table, they are
+ * part of its construction: such keys count as present from the start
+ * (present()). Statements that continue a phase: a `local` whose values are
+ * inert, `local function`, and `X.k = <inert, non-nil>` for a table X in its
+ * phase. Anything else ends every phase of its block. A value is inert when
+ * evaluating it runs no code: a constant, a function expression, a variable
+ * read, a constructor of inert values, `setmetatable(<constructor>,
+ * <inert>)` through the frozen builtin. Only these keys' presence changes;
+ * a layout's keys still come from its constructor alone. */
+
+static int inert(A *a, const Expr *e) {
+    switch (e->kind) {
+    case EXPR_TRUE:
+    case EXPR_FALSE:
+    case EXPR_INT:
+    case EXPR_FLOAT:
+    case EXPR_STRING:
+    case EXPR_FUNCTION:
+    case EXPR_VAR: return lib_class(a, e) < 0;
+    case EXPR_NIL: return 1;
+    case EXPR_TABLE:
+        for (int i = 0; i < e->as.table_ctor.n_entries; i++) {
+            const TableEntry *en = &e->as.table_ctor.entries[i];
+            if ((en->key && !inert(a, en->key)) || !inert(a, en->value)) return 0;
+            if (en->key && en->key->kind == EXPR_NIL) return 0; /* raises */
+        }
+        return 1;
+    case EXPR_CALL: {
+        int b = frozen_builtin_of(a->c, e->as.call.callee);
+        return b >= 0 && name_is(b, "setmetatable") && e->as.call.nargs == 2 &&
+               e->as.call.args[0]->kind == EXPR_TABLE && inert(a, e->as.call.args[0]) && inert(a, e->as.call.args[1]);
+    }
+    default: return 0;
+    }
+}
+
+/* The site a value builds when it's a constructor (directly, or through an
+ * inert setmetatable), else -1. */
+static int built_site(A *a, const Expr *e) {
+    if (e->kind == EXPR_CALL && inert(a, e)) e = e->as.call.args[0];
+    return e->kind == EXPR_TABLE ? pm_get(&a->ctors, e) : -1;
+}
+
+static void add_init_key(A *a, int s, int key) {
+    Site *st = &a->sites[s];
+    for (int i = 0; i < st->n_init; i++)
+        if (st->init_keys[i] == key) return;
+    st->init_keys = xrealloc(st->init_keys, sizeof(int) * (size_t)(st->n_init + 1));
+    st->init_keys[st->n_init++] = key;
+}
+
+typedef struct {
+    int slot, site;
+} Phase;
+
+static void init_phases_block(const Block *b, void *ctx);
+static void init_phases_nested(A *a, const Stmt *s) { for_each_nested_block(s, init_phases_block, a); }
+
+static void init_phases_block(const Block *b, void *ctx) {
+    A *a = ctx;
+    Phase *ph = xcalloc(b->count + 1, sizeof(Phase));
+    int n = 0;
+    for (size_t i = 0; i < b->count; i++) {
+        const Stmt *s = b->items[i];
+        int cont = 0;
+        if (s->kind == STMT_LOCAL_FUNC) {
+            cont = 1;
+        } else if (s->kind == STMT_LOCAL) {
+            cont = 1;
+            for (int j = 0; j < s->as.local.n_values; j++) cont &= inert(a, s->as.local.values[j]);
+            if (s->as.local.attribs) cont = 0; /* <close> / <const>: keep it simple */
+            if (cont)
+                for (int j = 0; j < s->as.local.n_names && j < s->as.local.n_values; j++) {
+                    int site = built_site(a, s->as.local.values[j]);
+                    if (site >= 0) ph[n++] = (Phase){s->as.local.local_idxs[j], site};
+                }
+        } else if (s->kind == STMT_ASSIGN && s->as.assign.n_targets == 1 && s->as.assign.n_values == 1) {
+            const AssignTarget *t = &s->as.assign.targets[0];
+            const Expr *v = s->as.assign.values[0];
+            if (t->kind == TGT_INDEX && t->as.index.table->kind == EXPR_VAR &&
+                t->as.index.table->as.var.kind == VAR_LOCAL && t->as.index.key->kind == EXPR_STRING &&
+                v->kind != EXPR_NIL && inert(a, v)) {
+                for (int p = 0; p < n; p++)
+                    if (ph[p].slot == t->as.index.table->as.var.idx) {
+                        add_init_key(a, ph[p].site, key_id(a, t->as.index.key->as.s.bytes, t->as.index.key->as.s.len));
+                        cont = 1;
+                    }
+            }
+        }
+        if (!cont) n = 0;
+        init_phases_nested(a, s);
+    }
+    free(ph);
+}
+
+static void find_init_phases(A *a) {
+    init_phases_block(&a->pr->main_body, a);
+    for (int f = 0; f < a->nf; f++) init_phases_block(&a->pr->funcs.items[f]->body, a);
+}
+
 /* ----- proven reads (phase 1) ----- */
 
 /* `t.k` reads whose receiver can only be a table of one layout that has k,
@@ -1843,8 +1962,66 @@ static void prove_call(A *a, const Expr *e) {
     pm_put(&a->call_map, e, a->n_calls_to++);
 }
 
+/* The one function every table in t calls for `event`: t holds only tables,
+ * each with a metatable (never missing), whose `event` field is present and
+ * always that function. -1 otherwise. */
+static int handler_of(A *a, AV t, int event) {
+    if (t.prim) return -1;
+    int f = -1, any = 0;
+    for (int i = 0; i < a->ns + a->nf + a->nb; i++) {
+        if (!bit(&t, i)) continue;
+        if (i >= a->ns) return -1;
+        any = 1;
+        AV m = node(a, a->sites[i].meta);
+        if (m.prim) return -1;
+        for (int j = 0; j < a->ns + a->nf + a->nb; j++) {
+            if (!bit(&m, j)) continue;
+            if (j >= a->ns || !present(a, j, event)) return -1;
+            AV h = copy(a, node(a, site_field(a, j, event)));
+            join(a, &h, node(a, a->sites[j].dyn), 0);
+            if (h.prim) return -1;
+            int g = -1;
+            for (int k = 0; k < a->ns + a->nf + a->nb; k++) {
+                if (!bit(&h, k)) continue;
+                if (k < a->ns || k >= a->ns + a->nf || g >= 0) return -1;
+                g = k - a->ns;
+            }
+            if (g < 0 || (f >= 0 && f != g)) return -1;
+            f = g;
+        }
+    }
+    return any ? f : -1;
+}
+
+/* An arithmetic or bitwise operator, `-x` or `#x` whose metamethod is
+ * always one function: the left operand is always a table with a handler
+ * for it, or always a number (never a string, which has metamethods of its
+ * own) with the right one such a table. */
+static void prove_metamethod(A *a, const Expr *e) {
+    int f = -1, rhs = 0;
+    if (e->kind == EXPR_BINOP) {
+        BinOp op = e->as.binop.op;
+        if (op > BIN_SHR) return; /* arithmetic and bitwise only (not .., comparisons, and/or) */
+        int ev = key_lit(a, binop_event(op));
+        AV l = eval(a, e->as.binop.lhs), r = eval(a, e->as.binop.rhs);
+        f = handler_of(a, l, ev);
+        if (f < 0 && l.prim && (l.prim & ~P_NUM) == 0 && !has_tables(a, l)) {
+            int other = 0;
+            for (int i = a->ns; i < a->ns + a->nf + a->nb; i++) other |= bit(&l, i);
+            if (!other) {
+                f = handler_of(a, r, ev);
+                rhs = 1;
+            }
+        }
+    } else if (e->kind == EXPR_UNOP && (e->as.unop.op == UN_NEG || e->as.unop.op == UN_LEN)) {
+        f = handler_of(a, eval(a, e->as.unop.operand), key_lit(a, e->as.unop.op == UN_NEG ? "__unm" : "__len"));
+    }
+    if (f >= 0) pm_put(&a->mm_map, e, (f << 1) | rhs);
+}
+
 static void prove_expr(const Expr *e, void *ctx) {
     if (e->kind == EXPR_INDEX) prove_read(ctx, e);
+    if (e->kind == EXPR_BINOP || e->kind == EXPR_UNOP) prove_metamethod(ctx, e);
     if (e->kind == EXPR_CALL || e->kind == EXPR_METHOD_CALL) prove_call(ctx, e);
     for_each_subexpr(e, prove_expr, ctx);
 }
@@ -1940,7 +2117,8 @@ void layout_analyze(CG *c, int closed, const TreeShakeEscape *esc) {
         ap->sites[s].dyn = new_node(ap);
         ap->sites[s].keys = new_node(ap);
         ap->sites[s].meta = new_node(ap);
-        join_prim(ap, ap->sites[s].meta, P_NIL); /* no metatable until setmetatable */
+        /* no metatable until setmetatable, unless built inside its call */
+        if (!ap->sites[s].born_meta) join_prim(ap, ap->sites[s].meta, P_NIL);
         /* the constructor's own constant string keys come first */
         const Expr *e = ap->sites[s].expr;
         if (e->kind == EXPR_TABLE)
@@ -1951,6 +2129,7 @@ void layout_analyze(CG *c, int closed, const TreeShakeEscape *esc) {
             }
         ap->sites[s].ctor_keys = ap->sites[s].n_fields;
     }
+    find_init_phases(ap);
     for (int rounds = 0;; rounds++) {
         ap->changed = 0;
         walk_body(ap, -1, &pr->main_body);
@@ -2043,6 +2222,15 @@ int layout_call_target(const CG *c, const Expr *call, int *maybe_nil) {
     return L->a.calls_to[i].func;
 }
 
+int layout_metamethod(const CG *c, const Expr *e, int *table_rhs) {
+    const Layouts *L = c->lay;
+    if (!L || !L->analyzed) return -1;
+    int v = pm_get(&L->a.mm_map, e);
+    if (v < 0) return -1;
+    if (table_rhs) *table_rhs = v & 1;
+    return v >> 1;
+}
+
 int layout_call_builtin(const CG *c, const Expr *call) {
     const Layouts *L = c->lay;
     if (!L || !L->analyzed) return -1;
@@ -2066,7 +2254,10 @@ void layout_free(CG *c) {
     A *a = &L->a;
     for (int i = 0; i < a->n_nodes; i++) free(a->nodes[i].b);
     free(a->nodes);
-    for (int s = 0; s < a->ns; s++) free(a->sites[s].fields);
+    for (int s = 0; s < a->ns; s++) {
+        free(a->sites[s].fields);
+        free(a->sites[s].init_keys);
+    }
     free(a->sites);
     free(a->local_base);
     free(a->ret_base);
@@ -2087,6 +2278,7 @@ void layout_free(CG *c) {
     free(a->reads);
     free(a->call_map.slots);
     free(a->calls_to);
+    free(a->mm_map.slots);
     free(a->int_line);
     free(a->float_line);
     while (a->arena) {

@@ -24,7 +24,9 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 # shellcheck disable=SC2086  # L2W_FLAGS: extra compiler flags, word-split
 "${L2W_BIN:-$root/build/lua2wasm}" "$src" ${L2W_FLAGS:-} -o "$tmp/prog.wat"
-wasm-as --all-features -g "$tmp/prog.wat" -o "$tmp/prog.wasm"
+# Binaryen's custom-descriptors feature would turn casts to final types (the
+# table layouts' structs) into exact casts, which Node doesn't enable.
+wasm-as --all-features --disable-custom-descriptors -g "$tmp/prog.wat" -o "$tmp/prog.wasm"
 
 node --experimental-wasm-exnref --cpu-prof --cpu-prof-interval "${PROFILE_INTERVAL_US:-100}" \
     --cpu-prof-dir="$tmp/prof" "$root/runtime/host.mjs" "$tmp/prog.wasm" >"$tmp/out.txt"
@@ -34,7 +36,7 @@ node "$root/scripts/profile-report.mjs" top "$tmp"/prof/*.cpuprofile "$n" ${TREE
 if [ -n "${INLINING:-}" ]; then
     echo
     echo "V8 inlining decisions in \$$INLINING:"
-    wasm-opt --all-features --print-function-map "$tmp/prog.wasm" -o /dev/null >"$tmp/fmap.txt"
+    wasm-opt --all-features --disable-custom-descriptors --print-function-map "$tmp/prog.wasm" -o /dev/null >"$tmp/fmap.txt"
     node --experimental-wasm-exnref --trace-wasm-inlining "$root/runtime/host.mjs" "$tmp/prog.wasm" >"$tmp/trace.txt" 2>&1
     node "$root/scripts/profile-report.mjs" inlining "$tmp/fmap.txt" "$tmp/trace.txt" "$INLINING"
 fi

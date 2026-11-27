@@ -612,6 +612,11 @@ int layout_read_mixed(const CG *c, const Expr *e, int *int_line, int *float_line
 /* A call or method call whose callee is always one user function (or nil,
  * when *maybe_nil): its index, else -1. */
 int layout_call_target(const CG *c, const Expr *call, int *maybe_nil);
+/* An operator (`a + b`, `-a`, `#a`, ...) whose metamethod is always one user
+ * function: its index (and *table_rhs when the table operand, whose
+ * metatable holds it, is the right one), else -1. */
+int layout_metamethod(const CG *c, const Expr *e, int *table_rhs);
+const char *binop_event(BinOp op); /* "__add", ...; NULL for and / or */
 /* A call whose callee is always one builtin, read from a variable or a
  * library field (so the callee needs no evaluating): its index, else -1. */
 int layout_call_builtin(const CG *c, const Expr *call);

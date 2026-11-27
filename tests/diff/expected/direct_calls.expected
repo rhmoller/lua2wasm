@@ -5,3 +5,11 @@ false	true
 500000	done
 133.3915191599	true	integer	float
 integer	float	1.0	0.0	1.0
+m	m
+nil
+1
+false	hello
+1	nil
+1.5	1	1.5	-3	4	2	2	1
+false	90: no division
+false	true

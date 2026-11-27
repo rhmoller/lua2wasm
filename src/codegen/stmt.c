@@ -703,6 +703,8 @@ static void emit_return(CG *c, const Stmt *s, int depth) {
      * `return obj:m(args)` (not parenthesized, which forces adjust-to-
      * one and so isn't a tail call). */
     if (n_values == 1 && !values[0]->paren && (values[0]->kind == EXPR_CALL || values[0]->kind == EXPR_METHOD_CALL)) {
+        /* a direct callee's multi-value entry returns the result array too */
+        if (emit_direct_tail_call(c, values[0], "(ref $ArgArr)", depth)) return;
         emit_tail_call(c, values[0], depth);
         return;
     }

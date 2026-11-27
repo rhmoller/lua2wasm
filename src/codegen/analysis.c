@@ -371,6 +371,9 @@ static int expr_numeric_evidence(CG *c, const Expr *e) {
  * nodes.) */
 int expr_involves_maybe(CG *c, const Expr *e) {
     if (!c->opt_int || !c->cur_is_maybe) return 0;
+    /* an operator with a proven metamethod has a table operand: no number
+     * lowering applies (expr.c calls the handler directly) */
+    if (layout_metamethod(c, e, NULL) >= 0) return 0;
     if (e->kind == EXPR_BINOP && is_cmp_op(e->as.binop.op))
         return expr_has_opaque(c, e) &&
                (expr_numeric_evidence(c, e->as.binop.lhs) || expr_numeric_evidence(c, e->as.binop.rhs));
@@ -920,6 +923,25 @@ typedef struct {
 static void infer_sites_visit(const Expr *e, void *ctx) {
     SiteInfer *si = ctx;
     for_each_subexpr(e, infer_sites_visit, si); /* function bodies: walked on their own row */
+    if (e->kind == EXPR_BINOP || e->kind == EXPR_UNOP) {
+        /* an operator whose metamethod is called directly (expr.c,
+         * emit_direct_metamethod): its operands are the handler's arguments */
+        int f = layout_metamethod(si->c, e, NULL);
+        if (f < 0 || f >= si->c->n_sigs) return;
+        FuncSig *sg = &si->c->sigs[f];
+        sg->has_site = 1;
+        const Expr *op[2] = {e->kind == EXPR_UNOP ? e->as.unop.operand : e->as.binop.lhs,
+                             e->kind == EXPR_UNOP ? e->as.unop.operand : e->as.binop.rhs};
+        for (int i = 0; i < 2 && i < sg->n_params; i++) {
+            if (sg->param_ty[i] == NT_ANY) continue;
+            NumTy nw = num_meet(sg->param_ty[i], expr_num_ty(si->c, op[i]));
+            if (nw != sg->param_ty[i]) {
+                sg->param_ty[i] = nw;
+                *si->changed = 1;
+            }
+        }
+        return;
+    }
     if (e->kind != EXPR_CALL && e->kind != EXPR_METHOD_CALL) return;
     const LuaFunc *K = direct_call_target(si->c, e);
     if (!K || K->func_idx < 0 || K->func_idx >= si->c->n_sigs) return;

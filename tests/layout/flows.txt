@@ -1,9 +1,9 @@
 lua2wasm --dump-layouts: tests/layout/flows.lua
 site 2: no layout, an empty constructor
 site 4: layout L1
-  metatable: nil|table(2)
+  metatable: table(2)
 site 6: layout L1
-  metatable: nil|table(2)
+  metatable: table(2)
 site 11: layout L2
 site 14: no layout, an empty constructor
   [other keys]: boolean

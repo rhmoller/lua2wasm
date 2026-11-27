@@ -45,3 +45,49 @@ local s = 0.0
 for i = 1, 10 do s = s + sqrt(i) + abs(-i) + floor(i) + sin(i * 0.5) end
 print(string.format("%.10f", s), abs(math.mininteger) == math.mininteger, math.type(abs(-3)), math.type(abs(-3.5)))
 print(math.type(floor(7)), math.type(sqrt(4)), math.exp(0), math.log(1), math.cos(0))
+
+-- initialization phases: keys stored right after the constructor count as
+-- present; a call in between ends the phase, so a read before the store
+-- still sees nil; a table whose metatable is only sometimes set still
+-- reads nil (and its method call raises)
+local C = {}
+local getm = function() return C.m end   -- created in the phase, called after
+C.__index = C
+function C.m() return "m" end
+print(getm()(), C.m())
+local D = {}
+print(D.x)                               -- a call: D's phase ends here
+D.x = 1
+print(D.x)
+local K = {}
+K.__index = K
+function K:hello() return "hello" end
+local maybe = {}
+if #tostring(D.x) > 5 then setmetatable(maybe, K) end
+print((pcall(function() return maybe:hello() end)), setmetatable({}, K):hello())
+local nometa = setmetatable({v = 1}, nil)
+print(nometa.v, getmetatable(nometa))
+
+-- operators whose metamethod is pinned call it directly: a number on the
+-- left gets the right operand's handler, a unary operator passes its
+-- operand twice, error levels and stack depth see the call
+local P = {}
+P.__index = P
+local function pt(x, y) return setmetatable({x = x, y = y}, P) end
+P.__add = function(a, b) return pt(a.x + b.x, a.y + b.y) end
+P.__mul = function(a, b)
+  if type(a) == "number" then return pt(a * b.x, a * b.y) end
+  return pt(a.x * b, a.y * b)
+end
+P.__unm = function(...) return select("#", ...) end
+P.__len = function(a, b) return rawequal(a, b) and 2 or 0 end
+P.__sub = function(a) return a.x end      -- fewer parameters than arguments
+P.__div = function(a, b) error("no division", 2) end
+P.__idiv = function(a, b) return a // b end -- recurses through itself
+local u, w = pt(1, 2), pt(0.5, -1)
+local s1, s2 = u + w, 3 * w
+print(s1.x, s1.y, s2.x, s2.y, (u * 2).y, -u, #u, u - w)
+local okd, errd = pcall(function() return u / w end)
+print(okd, (errd:gsub("^.-:(%d+):", "%1:")))
+local oki, erri = pcall(function() return u // w end)
+print(oki, erri:find("stack overflow") ~= nil)
