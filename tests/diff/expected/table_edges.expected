@@ -1,0 +1,31 @@
+b	b	c	c	z	integer:0 integer:1 integer:9007199254740992
+big float	minint	inf	-inf	integer
+half	one and a half	one and a half	9
+3	1
+nil	nil	nil
+false	table index is nil
+false	table index is NaN
+false	table index is nil
+false	table index is NaN
+false	table index is NaN
+nil	0	0
+kinds	true	1802	t	f	nil
+kinds after deletes	1352	2	-2	nil
+array+hash	30	30	true	true
+after demotion	3	3	true	true
+absorbed	35	35	true	true
+ctor holes	6	6	true	true
+trim under traversal	5	4	5
+trim past the current key	3	2
+true	2
+after x	true
+false	invalid key to 'next'
+false	invalid key to 'next'
+update all	151	151	17850
+demoted	integer:1 integer:8 integer:9	one	1
+stack	true	20002
+queue	10000	20001	30000	nil
+queue drained	nil
+churn	true	996
+create	nil	0
+create filled	30	60

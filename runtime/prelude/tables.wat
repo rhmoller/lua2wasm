@@ -776,6 +776,13 @@
     (if (ref.is_null (local.get $v)) (then (return (i32.const 0))))
     (local.set $alen (struct.get $LuaTable $alen (local.get $t)))
     (if (i32.ge_s (local.get $alen) (global.get $arr_max)) (then (return (i32.const 0))))
+    ;; A key the hash part holds (say, after $tab_demote moved it there) is
+    ;; updated in place: moving it would leave a second copy behind, and a
+    ;; traversal that updates fields as it goes would lose its place.
+    (if (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t)))
+      (then (if (i32.eqz (ref.is_null (call $tab_get_hash (local.get $t)
+                  (call $make_int (i64.add (i64.extend_i32_s (local.get $alen)) (i64.const 1))))))
+        (then (return (i32.const 0))))))
     (local.set $arr (struct.get $LuaTable $arr (local.get $t)))
     (if (i32.eqz (ref.is_null (local.get $arr)))
       (then (if (i32.ge_s (local.get $alen) (array.len (ref.as_non_null (local.get $arr))))

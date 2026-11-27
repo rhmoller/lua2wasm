@@ -163,3 +163,6 @@ pass	frozen_reads	read-only stdlib: frozen reads of library functions and builti
 pass	load_static	load() of a compile-time string is compiled: scope barrier, varargs, upvalues, goto, syntax errors, modes
 pass	load_replaced	a program that assigns load keeps calling its own function
 pass	load_replaced_env	_G[computed] = f can replace load: calls keep the runtime path
+pass	table_update_after_demote	writing a key after its array part moved to the hash updates it in place, once
+pass	table_edges	table storage edges: same-key spellings, every key kind in bulk, nil/NaN keys, traversals over demoted/absorbed/trimmed parts, queue, stack, churn, table.create
+pass	table_traversal_props	randomly built tables: a clearing/updating traversal visits each starting key once, `#` stays a border
