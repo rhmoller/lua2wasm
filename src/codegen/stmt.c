@@ -669,9 +669,12 @@ static void emit_return(CG *c, const Stmt *s, int depth) {
     }
     if (c->entry == ENTRY_FAST && n_values == 1 && !values[0]->paren && fast_call_nargs(c, values[0]) >= 0) {
         /* A $user_N_f body's tail call that fits the fast entry stays a
-         * proper tail call; wider ones fall to the single-value code below
-         * (an ordinary call — the callee's generic body keeps its own tail
-         * calls proper, so the stack stays bounded). */
+         * proper tail call: to a direct callee's single-value entry when it
+         * returns a Lua value too, else through the closure's fast entry;
+         * wider ones fall to the single-value code below (an ordinary call
+         * — the callee's generic body keeps its own tail calls proper, so
+         * the stack stays bounded). */
+        if (emit_direct_tail_call(c, values[0], "anyref", depth)) return;
         emit_fast_tail_call(c, values[0], depth);
         return;
     }
@@ -1042,6 +1045,11 @@ static void fv_kill_stmt(const Stmt *s, void *ctx) {
     }
 }
 
+/* The body of a loop a float version is made of (a numeric for or a while). */
+static const Block *fv_body(const Stmt *s) {
+    return s->kind == STMT_WHILE ? &s->as.while_stmt.body : &s->as.for_num.body;
+}
+
 /* ----- restartable float versions: speculated element reads -----
  * A float version can also read array elements as floats: `bj[1]` where the
  * analysis says bj's elements are numbers (layout_elems_numeric), checked
@@ -1222,7 +1230,7 @@ static void spec_free(SpecLoop *sp) {
 
 /* The speculated reads of loop `s` (a numeric for), into *sp; 0 when none. */
 static int spec_build(CG *c, const Stmt *s, const unsigned char *decl, SpecLoop *sp) {
-    const Block *body = &s->as.for_num.body;
+    const Block *body = fv_body(s);
     int nl = c->cur_n_locals;
     SpecEffect fx = {decl, nl, 0};
     size_t b = 0;
@@ -1280,7 +1288,7 @@ static void spec_store_stmt(const Stmt *s, void *ctx) {
 }
 static int spec_stores_ok(CG *c, const Stmt *s, const SpecLoop *sp) {
     SpecStores x = {c, sp, 1, 0};
-    walk_stmts(&s->as.for_num.body, spec_store_stmt, &x);
+    walk_stmts(fv_body(s), spec_store_stmt, &x);
     return x.ok;
 }
 
@@ -1318,7 +1326,7 @@ static void spec_caches(CG *c, const Stmt *s, SpecLoop *sp) {
     int k = 0;
     for (int r = 0; r < sp->n_reads; r++) sp->cache[r] = sp->hoist[r] && k < c->n_spec_locals ? k++ : -1;
     SpecCache x = {c, sp, 0};
-    walk_stmts(&s->as.for_num.body, spec_cache_stmt, &x);
+    walk_stmts(fv_body(s), spec_cache_stmt, &x);
 }
 
 /* The pool of cache locals a function declares: the most integer-key reads
@@ -1332,9 +1340,9 @@ static void spec_count_expr(const Expr *e, void *ctx) {
 }
 static void spec_count_stmt(const Stmt *s, void *ctx) { for_each_own_expr(s, spec_count_expr, ctx); }
 static void spec_pool_stmt(const Stmt *s, void *ctx) {
-    if (s->kind != STMT_FOR_NUM) return;
+    if (s->kind != STMT_FOR_NUM && s->kind != STMT_WHILE) return;
     SpecCount n = {0};
-    walk_stmts(&s->as.for_num.body, spec_count_stmt, &n);
+    walk_stmts(fv_body(s), spec_count_stmt, &n);
     int *m = ctx;
     if (n.n > *m) *m = n.n;
 }
@@ -1436,7 +1444,7 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
     unsigned char *ref = xcalloc((size_t)nl + 1, 1), *decl = xcalloc((size_t)nl + 1, 1);
     FvScan sc = {c, ref, decl};
     fv_stmt(s, &sc);
-    walk_stmts(&s->as.for_num.body, fv_stmt, &sc);
+    walk_stmts(fv_body(s), fv_stmt, &sc);
     unsigned char *refs = xcalloc((size_t)nl + 1, 1);
     memcpy(refs, ref, (size_t)nl);
     /* The view: every maybe-typed slot the loop uses, as an int when the
@@ -1448,8 +1456,8 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
      * integer there), so found again while the view drops a key of one,
      * and left out when some store could break them. */
     SpecLoop sp = {0};
-    int can_spec = s->kind == STMT_FOR_NUM && slot_is_int(c, s->as.for_num.local_idx) &&
-                   !(codegen_loop_chunk > 0 && ol_nested_candidate(c, s));
+    int can_spec = s->kind == STMT_WHILE || (s->kind == STMT_FOR_NUM && slot_is_int(c, s->as.for_num.local_idx) &&
+                                             !(codegen_loop_chunk > 0 && ol_nested_candidate(c, s)));
     int spec = 0;
     unsigned char *view = ref;
     for (int i = 0; i < nl; i++) view[i] = refs[i] ? (layout_local_num(c, i) == 2 ? FV_INT : FV_FLOAT) : FV_NONE;
@@ -1462,7 +1470,7 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
         while (k.dropped) {
             k.dropped = 0;
             fv_kill_stmt(s, &k);
-            walk_stmts(&s->as.for_num.body, fv_kill_stmt, &k);
+            walk_stmts(fv_body(s), fv_kill_stmt, &k);
         }
         int keys = 1;
         for (int r = 0; spec && r < sp.n_reads; r++) keys &= expr_is_int(c, sp.reads[r]->as.index.key);
@@ -1477,7 +1485,7 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
         while (k2.dropped) {
             k2.dropped = 0;
             fv_kill_stmt(s, &k2);
-            walk_stmts(&s->as.for_num.body, fv_kill_stmt, &k2);
+            walk_stmts(fv_body(s), fv_kill_stmt, &k2);
         }
         break;
     }
@@ -1500,8 +1508,8 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
      * nested loops their own versions instead, where it is live-in. */
     unsigned char *nested = xcalloc((size_t)nl + 1, 1);
     FvScan nsc = {c, nested, xcalloc((size_t)nl + 1, 1)};
-    for (size_t i = 0; i < s->as.for_num.body.count; i++)
-        walk_stmts(&(Block){.items = (Stmt **)&s->as.for_num.body.items[i], .count = 1}, fv_nested_loops, &nsc);
+    for (size_t i = 0; i < fv_body(s)->count; i++)
+        walk_stmts(&(Block){.items = (Stmt **)&fv_body(s)->items[i], .count = 1}, fv_nested_loops, &nsc);
     int weak = 0;
     for (int i = 0; i < nl; i++) weak |= nested[i] && refs[i] && !view[i];
     free(nested);
@@ -1527,8 +1535,9 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
     c->fv_abort = 0;
     /* a numeric for with an integer counter (and no nested outlining) sets
      * up once and can switch versions between iterations (reentry) */
-    int reentry = s->kind == STMT_FOR_NUM && slot_is_int(c, s->as.for_num.local_idx) &&
-                  !(codegen_loop_chunk > 0 && ol_nested_candidate(c, s));
+    int reentry = s->kind == STMT_WHILE || (s->kind == STMT_FOR_NUM && slot_is_int(c, s->as.for_num.local_idx) &&
+                                            !(codegen_loop_chunk > 0 && ol_nested_candidate(c, s)));
+    int is_for = s->kind == STMT_FOR_NUM;
     int vl = c->next_label++;
     if (spec) {
         sp.label = vl;
@@ -1536,7 +1545,7 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
         spec_caches(c, s, &sp);
         c->spec = &sp;
     }
-    c->for_resume = reentry;
+    c->for_resume = reentry && is_for; /* a while has no setup to skip */
     plain(c, s, depth + (reentry ? 6 : 2));
     c->fview = NULL;
     c->spec = NULL;
@@ -1556,8 +1565,10 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
          * speculated read that fails ($sr) runs its iteration in the
          * generic loop the same way; past SPEC_RESTARTS of those, the loop
          * stays generic. $sv: done. */
-        c->for_setup = 1;
-        plain(c, s, depth);
+        if (is_for) {
+            c->for_setup = 1;
+            plain(c, s, depth);
+        }
         if (spec) emit_linef(c, depth, "(local.set $for_rs_%d (i32.const 0))\n", c->for_depth);
         emit_linef(c, depth, "(block $sv_%d\n", vl);
         emit_linef(c, depth + 1, "(loop $again_%d\n", vl);
@@ -1600,8 +1611,12 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
             emit_linef(c, depth - 1, "(local.set $for_rs_%d (i32.add (local.get $for_rs_%d) (i32.const 1)))\n",
                        c->for_depth, c->for_depth);
         emit_line(c, depth - 2, ")\n"); /* $gen: one generic iteration, then the checks again */
-        c->for_resume = 1;
-        c->for_again = vl;
+        if (is_for) {
+            c->for_resume = 1;
+            c->for_again = vl;
+        } else {
+            c->while_again = vl;
+        }
         plain(c, s, depth - 2);
         emit_linef(c, depth - 2, "(br $sv_%d)\n", vl);
         emit_line(c, depth - 3, ")\n"); /* $again */
@@ -1890,7 +1905,9 @@ static void emit_call_stmt(CG *c, const Stmt *s, int depth) {
     emit_line(c, depth, "drop\n");
 }
 
-static void emit_while(CG *c, const Stmt *s, int depth) {
+static void emit_while_plain(CG *c, const Stmt *s, int depth) {
+    int again = c->while_again; /* one iteration, then the version's checks (emit_float_version) */
+    c->while_again = 0;
     int label = c->next_label++;
     if (!push_break_label(c, label)) return;
     emit_linef(c, depth, "(block $brk_%d\n", label);
@@ -1900,10 +1917,16 @@ static void emit_while(CG *c, const Stmt *s, int depth) {
     emit_line(c, depth + 2, "i32.eqz\n");
     emit_linef(c, depth + 2, "br_if $brk_%d\n", label);
     emit_block(c, &s->as.while_stmt.body, depth + 2);
-    emit_linef(c, depth + 2, "br $cont_%d\n", label);
+    if (again) emit_linef(c, depth + 2, "br $again_%d\n", again);
+    else emit_linef(c, depth + 2, "br $cont_%d\n", label);
     emit_line(c, depth + 1, ")\n");
     emit_line(c, depth, ")\n");
     c->break_depth--;
+}
+
+static void emit_while(CG *c, const Stmt *s, int depth) {
+    if (emit_float_version(c, s, depth, emit_while_plain)) return;
+    emit_while_plain(c, s, depth);
 }
 
 static void emit_repeat(CG *c, const Stmt *s, int depth) {
@@ -2471,8 +2494,11 @@ void body_declare_locals_of(CG *c, const Body *b, const unsigned char *slots, in
         int lv = max_for_nesting(b->body);
         for (int d = 0; d < lv; d++)
             wat_appendf(w, "    (local $ifor_stop_%d i64) (local $ifor_step_%d i64)"
-                           " (local $ifor_next_%d i64) (local $for_rs_%d i32)\n",
-                        d, d, d, d);
+                           " (local $ifor_next_%d i64)\n",
+                        d, d, d);
+        /* a restartable version's restart count, by the for loops around it
+         * (a while inside lv of them uses $for_rs_<lv>) */
+        for (int d = 0; d <= lv; d++) wat_appendf(w, "    (local $for_rs_%d i32)\n", d);
     }
     /* Non-null: the prologue always writes $varargs before first use. */
     if (vararg) wat_append(w, "    (local $varargs (ref $ArgArr))\n");

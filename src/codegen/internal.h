@@ -291,6 +291,7 @@ typedef struct {
      * step); for_again: its back edge goes to $again_<for_again> instead
      * (one iteration, then the version's entry checks again). */
     int for_setup, for_again;
+    int while_again;           /* the next while's back edge goes to $again_<while_again> (one iteration) */
     int n_spec_locals;         /* $svf<k> / $svi<k> declared in the current function (spec_caches) */
     unsigned char *float_pure; /* by func_idx: fn_float_pure's answers (1 yes, 2 no, 3 in progress) */
     /* Int boxes (analysis.c, compute_ibox): captured locals held in an $IBox,

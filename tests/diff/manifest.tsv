@@ -196,3 +196,4 @@ pass	spec_restart	restartable float versions: speculated element reads, every wa
 pass	float_version_calls	float versions re-enter after an integer accumulator, call pure functions without frames
 pass	and_or_idiom	`c and a or b` in the layout analysis: a or b when a is never falsy
 pass	spec_lenient	speculated float reads that take an integer in arithmetic making a float anyway
+pass	spec_while	restartable versions of while loops
