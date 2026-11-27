@@ -88,6 +88,9 @@ static void usage(const char *prog) {
             "  --explain[=json]    report, on stderr, the operations and calls that take a slow\n"
             "                      path, ranked by the change that speeds up the most in loops;\n"
             "                      without -o, only the report is produced\n"
+            "  --count             count how often each site --explain reports runs; the host\n"
+            "                      writes the counts to <out.wasm>.counts as the program exits\n"
+            "  --counts=FILE       with --explain: rank by those counts (same program and flags)\n"
             "  --check-proofs      the module checks, as it runs, what the compiler proved\n"
             "                      (typed operators, read-only stdlib, run-once functions)\n"
             "                      and traps with a message where a proof fails\n",
@@ -109,6 +112,39 @@ static int module_name_of(const char *path, char *out, size_t cap) {
 
 #define MAX_MODULES 32
 
+/* A --counts file, as runtime/host.mjs writes it:
+ *   lua2wasm-counts 1 <sites> <fingerprint>
+ * then one count per line, by site id. */
+static uint64_t *read_counts(const char *path, int *n_out, uint32_t *sig_out) {
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        perror(path);
+        return NULL;
+    }
+    int n = 0;
+    unsigned long long sig = 0;
+    if (fscanf(f, "lua2wasm-counts 1 %d %llu", &n, &sig) != 2 || n < 0) {
+        fprintf(stderr, "%s: not a lua2wasm counts file\n", path);
+        fclose(f);
+        return NULL;
+    }
+    uint64_t *v = xcalloc((size_t)n + 1, sizeof(uint64_t));
+    for (int i = 0; i < n; i++) {
+        unsigned long long x;
+        if (fscanf(f, "%llu", &x) != 1) {
+            fprintf(stderr, "%s: %d of %d counts\n", path, i, n);
+            fclose(f);
+            free(v);
+            return NULL;
+        }
+        v[i] = x;
+    }
+    fclose(f);
+    *n_out = n;
+    *sig_out = (uint32_t)sig;
+    return v;
+}
+
 int main(int argc, char **argv) {
     const char *in = NULL;
     const char *out = NULL;
@@ -119,6 +155,7 @@ int main(int argc, char **argv) {
     int embed_api = 0;
     int opt = 1; /* numeric/call specialization on by default; -O0 disables */
     int explain = EXPLAIN_OFF;
+    const char *counts_path = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             out = argv[++i];
@@ -130,6 +167,10 @@ int main(int argc, char **argv) {
             explain = EXPLAIN_TEXT;
         } else if (strcmp(argv[i], "--explain=json") == 0) {
             explain = EXPLAIN_JSON;
+        } else if (strcmp(argv[i], "--count") == 0) {
+            codegen_count = 1;
+        } else if (strncmp(argv[i], "--counts=", 9) == 0) {
+            counts_path = argv[i] + 9;
         } else if (strcmp(argv[i], "--check-proofs") == 0) {
             codegen_check_proofs = 1;
         } else if (strcmp(argv[i], "--check-proofs=selftest") == 0) {
@@ -158,7 +199,7 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (!in || (!out && !explain)) {
+    if (!in || (!out && !explain && !counts_path)) {
         usage(argv[0]);
         return 2;
     }
@@ -249,13 +290,21 @@ int main(int argc, char **argv) {
     WatBuilder report;
     wat_init(&report);
     codegen_explain = (ExplainOpts){.mode = explain, .path = in, .out = &report};
+    uint64_t *counts = NULL;
+    if (counts_path) {
+        if (!explain) codegen_explain.mode = EXPLAIN_TEXT;
+        counts = read_counts(counts_path, &codegen_explain.n_counts, &codegen_explain.counts_sig);
+        if (!counts) return 1;
+        codegen_explain.counts = counts;
+    }
     char err[256] = {0};
     if (!codegen_module(&pr, src_name, tree_shake, opt, embed_api, &w, err, sizeof(err))) {
         fprintf(stderr, "%s\n", err);
         return 1;
     }
-    if (explain) fputs(wat_cstr(&report), stderr);
+    if (codegen_explain.mode) fputs(wat_cstr(&report), stderr);
     wat_free(&report);
+    free(counts);
     if (!out) {
         wat_free(&w);
         parse_result_free(&pr);

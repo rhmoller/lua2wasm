@@ -419,6 +419,17 @@ instructions; *checked* ones test a tag first (maybe-typed values);
 *generic* ones call the runtime helper. The report never changes the module
 (`test_explain`).
 
+**What actually ran?** "In a loop" is a guess at where the time goes: a
+method called from a loop elsewhere is in no loop, and a loop may run twice.
+`--count` builds a module that counts how often each site the report covers
+runs. The host writes the counts to `<out.wasm>.counts` (or
+`$LUA2WASM_COUNTS`) as the program exits. `--explain --counts=FILE` then ranks
+the report by those counts. It adds `ran N times` to each entry and totals for
+what ran (`operations run: 2.3% typed ...`), and leaves out what never ran.
+The counts must come from a build of the same program with the same flags, and
+a fingerprint check refuses any others. `scripts/count.sh FILE.lua` does all
+three steps (`test_count`).
+
 **Is the compiler right?** `--check-proofs` builds a module that checks,
 as it runs, what the compiler proved: every typed or checked arithmetic
 operator and comparison is recomputed by the runtime helper the boxed

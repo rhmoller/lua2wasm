@@ -23,6 +23,7 @@ set(COMPILER_SOURCES
     src/codegen/arrays.c
     src/codegen/stmt.c
     src/codegen/outline.c
+    src/codegen/count.c
     src/codegen/explain.c
     src/codegen/proofs.c
     src/codegen/module.c
@@ -199,6 +200,14 @@ add_test(
             ${CMAKE_BINARY_DIR}
 )
 # --explain: report goldens, and the report leaves the module unchanged.
+# --count: counted builds behave like plain ones; --explain --counts goldens.
+add_test(
+    NAME test_count
+    COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_count.sh
+            $<TARGET_FILE:lua2wasm>
+            ${CMAKE_SOURCE_DIR}
+            ${CMAKE_BINARY_DIR}
+)
 add_test(
     NAME test_explain
     COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_explain.sh

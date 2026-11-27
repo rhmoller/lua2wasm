@@ -52,6 +52,12 @@ and parallel GC threads; `wall` is the same run timed by the wall clock
   of a program took a slow path, why, and how much of it runs in loops
   (`--explain=json` for scripts): where specialization gave up, before any
   profiling.
+- `scripts/count.sh FILE.lua` — the same report ranked by how often each
+  site actually ran (`--count` build, run, `--explain --counts=FILE`; see
+  `src/codegen/count.c`), with totals for what ran (`operations run: N%
+  typed`, `calls run: N% direct`). Static position misleads: on `entities`
+  the top entries are method bodies that no loop contains, and 97.7% of the
+  arithmetic that runs is checked, 99.7% of calls are indirect.
 - Compiler switches: `-O0` (boxed fallback), `--loop-chunk=0` (no loop
   outlining). `L2W_FLAGS` passes them through bench.sh, micro.sh, profile.sh,
   diff-test.sh and diff-fuzz.mjs.

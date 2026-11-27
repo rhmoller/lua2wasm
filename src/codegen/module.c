@@ -1240,6 +1240,7 @@ int codegen_module(const ParseResult *pr, const char *src_name,
     c.check = codegen_check_proofs;
     c.src_name = src_name ? src_name : "";
     ex_begin(&c);
+    count_begin(&c);
     /* Numeric/call specialization is on by default (opt >= 1); -O0 selects the
      * boxed fallback. Behaviour is identical either way — only code shape and
      * speed differ — so goldens are shared across levels. */
@@ -1345,10 +1346,12 @@ int codegen_module(const ParseResult *pr, const char *src_name,
     emit_kstr_globals(&c);
     emit_site_globals(&c);
     emit_data_segment(&c);
+    count_emit_module(&c);
 
     wat_append(out, ")\n");
 
     ex_finish(&c);
+    count_finish(&c);
     if (!c.ok) snprintf(err, errlen, "%s", c.err);
     strpool_free(&c.strs);
     strpool_free(&c.kstrs);

@@ -16,11 +16,6 @@
 
 ExplainOpts codegen_explain;
 
-enum { SITE_OP,
-       SITE_CALL,
-       SITE_INDEX,
-       SITE_GLOBAL };
-
 typedef enum {
     CAUSE_NONE = 0,
     /* why an operand isn't a proven number */
@@ -108,6 +103,7 @@ typedef struct {
     const void *node; /* the Expr; the dedup key */
     unsigned char kind, cls, rank, in_loop;
     int line;
+    int cid; /* the site's counter (count.c), or -1 */
     int n_cause;
     Cause cause[2];
 } Site;
@@ -117,6 +113,7 @@ typedef struct {
     Cause k;
     int checked, generic, calls, globals; /* sites by kind */
     int loops, other;                     /* in loops; with another cause too */
+    uint64_t runs;                        /* --counts: how often its sites ran */
     int uses[MAX_USES], n_uses, more_uses;
 } Entry;
 
@@ -674,6 +671,7 @@ static Site *site_begin(CG *c, const Expr *e, int kind, int cls) {
     s->cls = (unsigned char)cls;
     s->line = e->line;
     s->in_loop = (unsigned char)in_loop(c->ex, e);
+    s->cid = count_lookup(c, e);
     return s;
 }
 
@@ -932,7 +930,11 @@ static int entry_total(const Entry *e) { return e->checked + e->generic + e->cal
  * change; then the rest the same way. */
 static int entry_group(const Entry *e) { return (e->loops ? 0 : 2) + (CAUSES[e->k.kind].fixable ? 0 : 1); }
 
+/* With --counts, what ran most comes first. */
+static int by_runs;
+
 static int entry_cmp(const Entry *a, const Entry *b) {
+    if (by_runs && a->runs != b->runs) return a->runs > b->runs ? -1 : 1;
     if (entry_group(a) != entry_group(b)) return entry_group(a) - entry_group(b);
     if (a->loops != b->loops) return b->loops - a->loops;
     if (entry_total(a) != entry_total(b)) return entry_total(b) - entry_total(a);
@@ -985,17 +987,42 @@ static void ex_report(CG *c) {
     const char *path = codegen_explain.path ? codegen_explain.path : "input";
     int json = codegen_explain.mode == EXPLAIN_JSON;
 
-    /* Totals. */
+    /* --counts: only from a --count build of the same program and flags. */
+    const uint64_t *cn = codegen_explain.counts;
+    if (cn && (codegen_explain.n_counts != count_n(c) || codegen_explain.counts_sig != count_sig(c))) {
+        snprintf(c->err, sizeof c->err,
+                 "--counts: the counts are from a different build (%d sites, fingerprint %08x; "
+                 "this one has %d, %08x): compile with --count and the same flags, and run it again",
+                 codegen_explain.n_counts, (unsigned)codegen_explain.counts_sig, count_n(c), (unsigned)count_sig(c));
+        c->ok = 0;
+        return;
+    }
+    by_runs = cn != NULL;
+
+    /* Totals: sites, and with --counts how often they ran. */
     int ops[3] = {0}, calls[2] = {0}, idx[3] = {0}, globals = 0, globals_loop = 0;
+    uint64_t r_ops[3] = {0}, r_calls[2] = {0}, r_idx[3] = {0}, r_globals = 0, r_all = 0;
     for (int i = 0; i < ex->n; i++) {
         const Site *s = &ex->sites[i];
+        uint64_t r = cn && s->cid >= 0 ? cn[s->cid] : 0;
+        r_all += r;
         switch (s->kind) {
-        case SITE_OP: ops[s->cls]++; break;
-        case SITE_CALL: calls[s->cls]++; break;
-        case SITE_INDEX: idx[s->cls]++; break;
+        case SITE_OP:
+            ops[s->cls]++;
+            r_ops[s->cls] += r;
+            break;
+        case SITE_CALL:
+            calls[s->cls]++;
+            r_calls[s->cls] += r;
+            break;
+        case SITE_INDEX:
+            idx[s->cls]++;
+            r_idx[s->cls] += r;
+            break;
         case SITE_GLOBAL:
             globals++;
             globals_loop += s->in_loop;
+            r_globals += r;
             break;
         }
     }
@@ -1026,13 +1053,18 @@ static void ex_report(CG *c) {
             }
             x->loops += s->in_loop;
             x->other += s->n_cause > 1;
+            if (cn && s->cid >= 0) x->runs += cn[s->cid];
             entry_use(x, s->line);
         }
     }
-    /* Advice about hoisting a lookup out of a loop says nothing outside one. */
-    int kept = 0;
-    for (int i = 0; i < n_en; i++)
-        if (en[i].loops || en[i].k.kind != CAUSE_CALLEE_LIBRARY) en[kept++] = en[i];
+    /* Advice about hoisting a lookup out of a loop says nothing outside one.
+     * With --counts, what never ran is left out and what ran is kept. */
+    int kept = 0, cold = 0;
+    for (int i = 0; i < n_en; i++) {
+        int keep = cn ? en[i].runs > 0 : en[i].loops || en[i].k.kind != CAUSE_CALLEE_LIBRARY;
+        if (keep) en[kept++] = en[i];
+        else cold += cn != NULL;
+    }
     n_en = kept;
     Entry *tmp = xcalloc((size_t)n_en + 1, sizeof(Entry));
     sort_entries(en, tmp, n_en);
@@ -1041,6 +1073,7 @@ static void ex_report(CG *c) {
     int shown = json ? n_en : (n_en < 20 ? n_en : 20);
     if (!json) {
         wat_appendf(w, "lua2wasm --explain: %s\n", path);
+        if (cn) wat_appendf(w, "ranked by --counts: %llu runs of %d sites\n", (unsigned long long)r_all, ex->n);
         if (!c->opt_int) wat_append(w, "note: -O0 specializes nothing, so only the totals are reported\n");
         else if (!n_en) wat_append(w, "nothing to report\n");
     }
@@ -1066,7 +1099,9 @@ static void ex_report(CG *c) {
                         CAUSES[x->k.kind].fixable ? "true" : "false", x->checked, x->generic, x->calls, x->globals,
                         x->loops, x->other);
             for (int u = 0; u < x->n_uses; u++) wat_appendf(w, "%s%d", u ? "," : "", x->uses[u]);
-            wat_append(w, "]}\n");
+            wat_append(w, "]");
+            if (cn) wat_appendf(w, ",\"runs\":%llu", (unsigned long long)x->runs);
+            wat_append(w, "}\n");
             continue;
         }
         wat_appendf(w, "%s:%d: %d. %s: %s\n", path, x->k.line, i + 1, CAUSES[x->k.kind].code, why);
@@ -1081,6 +1116,13 @@ static void ex_report(CG *c) {
         else if (x->loops) wat_appendf(w, ", %d in loops", x->loops);
         else wat_append(w, ", none in loops");
         if (x->other) wat_appendf(w, "; %d also %s another cause", x->other, x->other == 1 ? "has" : "have");
+        if (cn == NULL) {
+        } else if (x->runs == 1) {
+            wat_append(w, "\n    ran once");
+        } else {
+            wat_appendf(w, "\n    ran %llu times, %.1f%% of all counted runs", (unsigned long long)x->runs,
+                        100.0 * (double)x->runs / (double)r_all);
+        }
         wat_append(w, "\n    at line");
         wat_append(w, x->n_uses > 1 ? "s " : " ");
         for (int u = 0; u < x->n_uses; u++) wat_appendf(w, "%s%d", u ? ", " : "", x->uses[u]);
@@ -1089,6 +1131,7 @@ static void ex_report(CG *c) {
         wat_appendf(w, "\n    fix: %s\n", fix);
     }
     if (!json && n_en > shown) wat_appendf(w, "... and %d more (--explain=json lists them all)\n", n_en - shown);
+    if (!json && cold) wat_appendf(w, "%d more never ran\n", cold);
 
     int n_ops = ops[0] + ops[1] + ops[2], n_calls = calls[0] + calls[1];
     if (json) {
@@ -1100,6 +1143,17 @@ static void ex_report(CG *c) {
                     ops[OPC_NATIVE], ops[OPC_TESTED], ops[OPC_GENERIC], calls[CALL_DIRECT], calls[CALL_INDIRECT],
                     idx[IDX_CONST], idx[IDX_ARRAY], idx[IDX_KEY], globals, globals_loop);
         static const char *const TS[] = {"on", "off", "forced"};
+        if (cn)
+            wat_appendf(w,
+                        "\"runs\":{\"operations\":{\"typed\":%llu,\"checked\":%llu,\"generic\":%llu},"
+                        "\"calls\":{\"direct\":%llu,\"indirect\":%llu},"
+                        "\"table_reads\":{\"constant_key\":%llu,\"integer_key\":%llu,\"computed_key\":%llu},"
+                        "\"global_lookups\":%llu,\"never_ran\":%d},",
+                        (unsigned long long)r_ops[OPC_NATIVE], (unsigned long long)r_ops[OPC_TESTED],
+                        (unsigned long long)r_ops[OPC_GENERIC], (unsigned long long)r_calls[CALL_DIRECT],
+                        (unsigned long long)r_calls[CALL_INDIRECT], (unsigned long long)r_idx[IDX_CONST],
+                        (unsigned long long)r_idx[IDX_ARRAY], (unsigned long long)r_idx[IDX_KEY],
+                        (unsigned long long)r_globals, cold);
         wat_appendf(w, "\"tree_shaking\":{\"state\":\"%s\",\"removed\":%d,\"builtins\":%d", TS[ex->ts_state],
                     ex->ts_removed, ex->ts_total);
         if (ex->ts_state != TS_ON) {
@@ -1120,6 +1174,22 @@ static void ex_report(CG *c) {
             wat_appendf(w, "table reads: %d by constant key, %d by integer key, %d by computed key\n", idx[IDX_CONST],
                         idx[IDX_ARRAY], idx[IDX_KEY]);
         if (globals) wat_appendf(w, "global lookups: %d, %d in loops\n", globals, globals_loop);
+        if (cn) {
+            uint64_t n_rops = r_ops[0] + r_ops[1] + r_ops[2], n_rcalls = r_calls[0] + r_calls[1];
+            if (n_rops)
+                wat_appendf(w, "operations run: %.1f%% typed (%llu typed, %llu checked, %llu generic)\n",
+                            100.0 * (double)r_ops[OPC_NATIVE] / (double)n_rops, (unsigned long long)r_ops[OPC_NATIVE],
+                            (unsigned long long)r_ops[OPC_TESTED], (unsigned long long)r_ops[OPC_GENERIC]);
+            if (n_rcalls)
+                wat_appendf(w, "calls run: %.1f%% direct (%llu direct, %llu indirect)\n",
+                            100.0 * (double)r_calls[CALL_DIRECT] / (double)n_rcalls,
+                            (unsigned long long)r_calls[CALL_DIRECT], (unsigned long long)r_calls[CALL_INDIRECT]);
+            if (r_idx[0] + r_idx[1] + r_idx[2])
+                wat_appendf(w, "table reads run: %llu by constant key, %llu by integer key, %llu by computed key\n",
+                            (unsigned long long)r_idx[IDX_CONST], (unsigned long long)r_idx[IDX_ARRAY],
+                            (unsigned long long)r_idx[IDX_KEY]);
+            if (r_globals) wat_appendf(w, "global lookups run: %llu\n", (unsigned long long)r_globals);
+        }
         char ts[320];
         tree_shake_text(ex, ts, sizeof ts);
         wat_appendf(w, "tree-shaking: %s\n", ts);

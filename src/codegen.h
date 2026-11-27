@@ -43,8 +43,20 @@ typedef struct {
     int mode;
     const char *path;
     WatBuilder *out;
+    /* --counts=FILE: the counts a --count build of the same program and flags
+     * recorded (see codegen_count), by site id; NULL ranks by loops instead.
+     * n_counts and counts_sig are the build's lua2wasm_count_n / _sig. */
+    const uint64_t *counts;
+    int n_counts;
+    uint32_t counts_sig;
 } ExplainOpts;
 extern ExplainOpts codegen_explain;
+
+/* --count: when set, the module counts how often each site --explain reports
+ * runs, and exports the counters (lua2wasm_count_n, lua2wasm_count_sig,
+ * lua2wasm_count); runtime/host.mjs writes them to a file as the program
+ * exits, for `--explain --counts=FILE` (src/codegen/count.c). */
+extern int codegen_count;
 
 /* --check-proofs: when set, the module checks what the compiler proved as it
  * runs (typed and checked operators against the runtime helpers, read-only

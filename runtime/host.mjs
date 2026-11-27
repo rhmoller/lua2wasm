@@ -206,6 +206,18 @@ function osTmpname() {
         os_tmpname:  ()                 => osTmpname(),
     },
 }));
+// A --count build: write its execution counters as the program exits, by any
+// path (return, os.exit, an uncaught error), for `lua2wasm --explain
+// --counts=FILE`. LUA2WASM_COUNTS names the file; else <module.wasm>.counts.
+if (instance.exports.lua2wasm_count_n) {
+    process.on("exit", () => {
+        const ex = instance.exports;
+        const n = ex.lua2wasm_count_n();
+        const lines = [`lua2wasm-counts 1 ${n} ${ex.lua2wasm_count_sig() >>> 0}`];
+        for (let i = 0; i < n; i++) lines.push(String(ex.lua2wasm_count(i)));
+        writeFileSync(process.env.LUA2WASM_COUNTS || wasmPath + ".counts", lines.join("\n") + "\n");
+    });
+}
 try {
     instance.exports.main();
 } catch (e) {

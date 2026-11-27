@@ -141,6 +141,7 @@ enum { IDX_CONST,
        IDX_ARRAY,
        IDX_KEY }; /* table reads */
 typedef struct Explain Explain;
+typedef struct Counts Counts;
 /* Tree-shaking (module.c): on (the program is globally closed), off (it can
  * reach builtins by name), or forced off-limits (--force-tree-shake). */
 enum { TS_ON,
@@ -282,6 +283,8 @@ typedef struct {
      * analyses run, where they record why slots are dropped (why_target); and
      * the reasons for the body being emitted, per analysis. */
     Explain *ex;
+    /* --count / --explain --counts (count.c): the counted sites (NULL: off). */
+    Counts *cnt;
     SlotWhy *why_target;
     const SlotWhy *cur_why_int, *cur_why_float, *cur_why_maybe;
     /* A forced tree-shake of a program that can reach builtins by name:
@@ -566,16 +569,37 @@ void ex_record_call(CG *c, const Expr *e, int cls);
 void ex_record_index(CG *c, const Expr *e, int cls);
 void ex_record_global(CG *c, const Expr *e);
 void ex_tree_shake(CG *c, int state, const TreeShakeEscape *esc, int removed, int total);
+
+/* ----- count.c ----- */
+/* Site kinds, shared by explain.c's records and count.c's fingerprint. */
+enum { SITE_OP,
+       SITE_CALL,
+       SITE_INDEX,
+       SITE_GLOBAL };
+void count_begin(CG *c);
+void count_site(CG *c, const Expr *e, int kind);
+int count_lookup(const CG *c, const void *node);
+int count_n(const CG *c);
+uint32_t count_sig(const CG *c);
+void count_emit_module(CG *c);
+void count_finish(CG *c);
+
+/* The hooks the emitters call where a site is emitted: --count instruments it
+ * (before the record, so the record can find its counter), --explain records it. */
 static inline void ex_op(CG *c, const Expr *e, int cls) {
+    if (c->cnt) count_site(c, e, SITE_OP);
     if (c->ex) ex_record_op(c, e, cls);
 }
 static inline void ex_call(CG *c, const Expr *e, int cls) {
+    if (c->cnt) count_site(c, e, SITE_CALL);
     if (c->ex) ex_record_call(c, e, cls);
 }
 static inline void ex_index(CG *c, const Expr *e, int cls) {
+    if (c->cnt) count_site(c, e, SITE_INDEX);
     if (c->ex) ex_record_index(c, e, cls);
 }
 static inline void ex_global(CG *c, const Expr *e) {
+    if (c->cnt) count_site(c, e, SITE_GLOBAL);
     if (c->ex) ex_record_global(c, e);
 }
 
