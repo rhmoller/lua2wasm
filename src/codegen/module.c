@@ -1217,7 +1217,8 @@ static void emit_site_globals(CG *c) {
     for (int i = 0; i < c->n_ctor_shapes; i++)
         wat_appendf(c->w, "  (global $cshape_%d (mut (ref null $Shape)) (ref.null $Shape))\n", i);
     for (int i = 0; i < c->n_ics; i++)
-        wat_appendf(c->w, "  (global $ic_%d (ref $IC) (struct.new $IC (ref.null $Shape) (i32.const 0)))\n", i);
+        wat_appendf(c->w,
+                    "  (global $ic_%d (ref $IC) (struct.new $IC (ref.null $Shape) (i32.const 0) (ref.null $XIC)))\n", i);
     for (int i = 0; i < c->n_mics; i++)
         wat_appendf(c->w,
                     "  (global $mic_%d (ref $MIC) (struct.new $MIC (ref.null $Shape) (ref.null $Shape) (i32.const 0)"

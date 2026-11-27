@@ -165,7 +165,21 @@
   ;; $MIC, held in an immutable module global. $pos is valid for $shape: a
   ;; shape's key positions never change (a compaction installs a new $Shape),
   ;; so "table.shape == cached shape" proves the key sits at $pos.
-  (type $IC (struct (field $shape (mut (ref null $Shape))) (field $pos (mut i32))))
+  ;; A constant-key read's chain cache (index.wat, $xic_get): for a receiver
+  ;; shape lacking the key, the __index chain that resolves it. Level i
+  ;; holds the metatable's shape, "__index"'s position in it, the table it
+  ;; holds and that table's shape; every shape was shared when cached (so
+  ;; its keys don't change). The key sits at $cp in the last level's table,
+  ;; or ($cp -1) nowhere, that table having no metatable: the read is nil.
+  (type $XLv (struct (field $ms (ref $Shape)) (field $mp i32) (field $c (ref $LuaTable)) (field $cs (ref $Shape))))
+  (type $XLvArr (array (mut (ref $XLv))))
+  (type $XIC (struct
+    (field $s1 (ref $Shape))
+    (field $lv (ref $XLvArr))
+    (field $cp i32)
+    (field $next (mut (ref null $XIC)))))
+  (type $IC (struct (field $shape (mut (ref null $Shape))) (field $pos (mut i32))
+                    (field $x (mut (ref null $XIC)))))   ;; chain cache entries (up to $xic_max)
   ;; A site's entries are a chain of up to $mic_max (a polymorphic site:
   ;; instances of several classes sharing a shape, each with its metatable).
   (type $MIC (struct

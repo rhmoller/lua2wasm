@@ -1,0 +1,30 @@
+absent	nil	nil
+b	b	b
+a	a	a
+a-nil	b	b
+false	false	false
+b-nil	nil	nil
+deep	deep	deep
+function	fn:k	fn:k
+plain	nil	nil
+swapped	swapped	swapped
+ma	ma	ma
+remeta	remeta	remeta
+back	nil	nil
+fresh	nil	nil
+own	own	own
+dict	nil	nil
+dict-k	dict-k	dict-k
+1	c1 c2 c3 c4 c5 c6 c7
+2	c1 c2 c3 c4 c5 c6 c7
+3	c1 c2 c3 c4 c5 c6 c7
+nil
+2	2
+3.5	3.5
+false
+x-absent	nil	nil
+x-deep	x-deep	x-deep
+m1	y	y
+m2	nil	nil
+z	z	z
+mine	mine	mine

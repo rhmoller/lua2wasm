@@ -188,3 +188,4 @@ xfail	unpack_len_meta	table.unpack ignores __len
 xfail	insert_shift_meta	table.insert/remove shift raw, not through __index/__newindex
 xfail	os_time_normalize	os.time doesn't write normalized fields back
 xfail	string_mt_index_hook	a replaced string-metatable __index isn't seen by string method calls
+pass	index_chain_cache	the __index chain cache sees every change to the chain at a warm read site

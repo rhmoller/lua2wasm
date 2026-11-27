@@ -84,13 +84,129 @@
     (if (i32.eqz (ref.test (ref $LuaTable) (local.get $tv))) (then (return)))
     (local.set $t (ref.cast (ref $LuaTable) (local.get $tv)))
     (local.set $i (call $tab_find_str (local.get $t) (local.get $k) (struct.get $LuaString $hash (local.get $k))))
-    (if (i32.lt_s (local.get $i) (i32.const 0)) (then (return)))
+    (if (i32.lt_s (local.get $i) (i32.const 0))
+      (then (call $xic_fill (local.get $t) (local.get $k) (local.get $ic)) (return)))  ;; absent: the chain
     (struct.set $IC $shape (local.get $ic) (struct.get $LuaTable $shape (local.get $t)))
     (struct.set $IC $pos (local.get $ic) (local.get $i)))
   (func $lua_index_ic_miss (param $tv anyref) (param $k (ref $LuaString)) (param $line i32) (param $ic (ref $IC))
                            (result anyref)
+    (local $hit i32) (local $v anyref)
+    (if (ref.test (ref $LuaTable) (local.get $tv))
+      (then
+        (call $xic_get (ref.cast (ref $LuaTable) (local.get $tv)) (local.get $ic))
+        (local.set $v)
+        (if (then (return (local.get $v))))))
     (call $ic_fill (local.get $tv) (local.get $k) (local.get $ic))
     (call $lua_index_sk (local.get $tv) (local.get $k) (local.get $line)))
+
+  ;; A read whose key the receiver lacks, resolved through its __index chain
+  ;; of tables: the chain cache ($XIC, types.wat). (1, value) on a hit.
+  (func $xic_get (param $t (ref $LuaTable)) (param $ic (ref $IC)) (result i32 anyref)
+    (local $e (ref null $XIC)) (local $cur (ref $LuaTable)) (local $m (ref null $LuaTable))
+    (local $lv (ref $XLvArr)) (local $L (ref $XLv)) (local $i i32) (local $cp i32) (local $v anyref)
+    (local.set $e (struct.get $IC $x (local.get $ic)))
+    (block $done
+      (loop $entry
+        (br_if $done (ref.is_null (local.get $e)))
+        (block $no
+          (br_if $no (i32.eqz (ref.eq (struct.get $LuaTable $shape (local.get $t))
+                                      (struct.get $XIC $s1 (ref.as_non_null (local.get $e))))))
+          (local.set $cur (local.get $t))
+          (local.set $lv (struct.get $XIC $lv (ref.as_non_null (local.get $e))))
+          (local.set $i (i32.const 0))
+          (block $levels_done
+            (loop $level
+              (br_if $levels_done (i32.ge_u (local.get $i) (array.len (local.get $lv))))
+              (local.set $L (array.get $XLvArr (local.get $lv) (local.get $i)))
+              (local.set $m (struct.get $LuaTable $meta (local.get $cur)))
+              (br_if $no (ref.is_null (local.get $m)))
+              (br_if $no (i32.eqz (ref.eq (struct.get $LuaTable $shape (ref.as_non_null (local.get $m)))
+                                          (struct.get $XLv $ms (local.get $L)))))
+              (br_if $no (i32.eqz (ref.eq
+                (ref.cast (ref null eq) (call $hval (ref.as_non_null (local.get $m)) (struct.get $XLv $mp (local.get $L))))
+                (struct.get $XLv $c (local.get $L)))))
+              (local.set $cur (struct.get $XLv $c (local.get $L)))
+              (br_if $no (i32.eqz (ref.eq (struct.get $LuaTable $shape (local.get $cur)) (struct.get $XLv $cs (local.get $L)))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $level)))
+          (local.set $cp (struct.get $XIC $cp (ref.as_non_null (local.get $e))))
+          (if (i32.lt_s (local.get $cp) (i32.const 0))
+            (then
+              (br_if $no (i32.eqz (ref.is_null (struct.get $LuaTable $meta (local.get $cur)))))
+              (return (i32.const 1) (ref.null any))))
+          (local.set $v (call $hval (local.get $cur) (local.get $cp)))
+          (br_if $no (ref.is_null (local.get $v)))
+          (if (ref.test (ref $FMark) (local.get $v))
+            (then (local.set $v (call $make_float (array.get $FArr
+              (ref.as_non_null (struct.get $LuaTable $fvals (local.get $cur))) (local.get $cp))))))
+          (return (i32.const 1) (local.get $v)))
+        (local.set $e (struct.get $XIC $next (ref.as_non_null (local.get $e))))
+        (br $entry)))
+    (i32.const 0) (ref.null any))
+
+  ;; Cache how a read of a key the receiver lacks resolves, when the chain is
+  ;; tables with shared shapes, at most $xic_depth deep, ending where the key
+  ;; is present (non-nil) or in a table without a metatable. A site keeps
+  ;; up to $xic_max entries; past that a fill replaces the first.
+  (global $xic_depth i32 (i32.const 4))
+  (global $xic_max i32 (i32.const 4))
+  (func $xic_fill (param $t (ref $LuaTable)) (param $k (ref $LuaString)) (param $ic (ref $IC))
+    (local $full i32) (local $cur (ref $LuaTable)) (local $m (ref null $LuaTable)) (local $mp i32)
+    (local $iv anyref) (local $c (ref $LuaTable)) (local $p i32) (local $n i32) (local $cp i32)
+    (local $lv (ref $XLvArr)) (local $tmp (ref $XLvArr)) (local $e (ref null $XIC)) (local $cnt i32)
+    (local.set $full (struct.get $LuaString $hash (local.get $k)))
+    (if (struct.get $LuaTable $own (local.get $t)) (then (return)))
+    (if (i32.ge_s (call $tab_find_str (local.get $t) (local.get $k) (local.get $full)) (i32.const 0)) (then (return)))
+    (local.set $cur (local.get $t))
+    (local.set $lv (array.new_fixed $XLvArr 0))
+    (local.set $cp (i32.const -1))
+    (block $end
+      (loop $level
+        (local.set $m (struct.get $LuaTable $meta (local.get $cur)))
+        (br_if $end (ref.is_null (local.get $m)))                  ;; absent everywhere: nil
+        (if (struct.get $LuaTable $own (ref.as_non_null (local.get $m))) (then (return)))
+        (local.set $mp (call $tab_find_str (ref.as_non_null (local.get $m)) (ref.as_non_null (global.get $g_mkey_index))
+                                           (struct.get $LuaString $hash (ref.as_non_null (global.get $g_mkey_index)))))
+        (if (i32.lt_s (local.get $mp) (i32.const 0)) (then (return)))  ;; no __index: not cached
+        (local.set $iv (call $hval (ref.as_non_null (local.get $m)) (local.get $mp)))
+        (if (i32.eqz (ref.test (ref $LuaTable) (local.get $iv))) (then (return)))  ;; a function: not cached
+        (local.set $c (ref.cast (ref $LuaTable) (local.get $iv)))
+        (if (struct.get $LuaTable $own (local.get $c)) (then (return)))
+        (if (i32.ge_s (local.get $n) (global.get $xic_depth)) (then (return)))
+        (local.set $tmp (array.new $XLvArr
+          (struct.new $XLv (struct.get $LuaTable $shape (ref.as_non_null (local.get $m))) (local.get $mp)
+                           (local.get $c) (struct.get $LuaTable $shape (local.get $c)))
+          (i32.add (local.get $n) (i32.const 1))))
+        (array.copy $XLvArr $XLvArr (local.get $tmp) (i32.const 0) (local.get $lv) (i32.const 0) (local.get $n))
+        (local.set $lv (local.get $tmp))
+        (local.set $n (i32.add (local.get $n) (i32.const 1)))
+        (local.set $p (call $tab_find_str (local.get $c) (local.get $k) (local.get $full)))
+        (if (i32.ge_s (local.get $p) (i32.const 0))
+          (then
+            (if (ref.is_null (call $hval (local.get $c) (local.get $p))) (then (return)))  ;; present but nil
+            (local.set $cp (local.get $p))
+            (br $end)))
+        (local.set $cur (local.get $c))
+        (br $level)))
+    ;; the site's entries: append while fewer than $xic_max, else replace the first
+    (local.set $e (struct.get $IC $x (local.get $ic)))
+    (if (ref.is_null (local.get $e))
+      (then (struct.set $IC $x (local.get $ic)
+              (struct.new $XIC (struct.get $LuaTable $shape (local.get $t)) (local.get $lv) (local.get $cp) (ref.null $XIC)))
+            (return)))
+    (local.set $cnt (i32.const 1))
+    (loop $walk
+      (if (i32.eqz (ref.is_null (struct.get $XIC $next (ref.as_non_null (local.get $e)))))
+        (then
+          (local.set $e (struct.get $XIC $next (ref.as_non_null (local.get $e))))
+          (local.set $cnt (i32.add (local.get $cnt) (i32.const 1)))
+          (br $walk))))
+    (if (i32.lt_s (local.get $cnt) (global.get $xic_max))
+      (then (struct.set $XIC $next (ref.as_non_null (local.get $e))
+              (struct.new $XIC (struct.get $LuaTable $shape (local.get $t)) (local.get $lv) (local.get $cp) (ref.null $XIC))))
+      (else (struct.set $IC $x (local.get $ic)
+              (struct.new $XIC (struct.get $LuaTable $shape (local.get $t)) (local.get $lv) (local.get $cp)
+                (struct.get $XIC $next (ref.as_non_null (struct.get $IC $x (local.get $ic)))))))))
 
   ;; The maybe-typed cell form of $lua_index_ic (see $lua_index_sk_cell).
   (func $lua_index_ic_cell (param $tv anyref) (param $k (ref $LuaString)) (param $line i32) (param $ic (ref $IC))
@@ -113,7 +229,10 @@
                 (ref.null any)
                 (return)))
             (if (i32.eqz (ref.is_null (local.get $v)))
-              (then (call $unbox_num (local.get $v)) (local.get $v) (return)))))))
+              (then (call $unbox_num (local.get $v)) (local.get $v) (return)))))
+        (call $xic_get (local.get $t) (local.get $ic))
+        (local.set $v)
+        (if (then (call $unbox_num (local.get $v)) (local.get $v) (return)))))
     (call $ic_fill (local.get $tv) (local.get $k) (local.get $ic))
     (return_call $lua_index_sk_cell (local.get $tv) (local.get $k) (local.get $line)))
 
