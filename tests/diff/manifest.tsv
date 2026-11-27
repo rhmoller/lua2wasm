@@ -168,3 +168,4 @@ pass	table_edges	table storage edges: same-key spellings, every key kind in bulk
 pass	table_traversal_props	randomly built tables: a clearing/updating traversal visits each starting key once, `#` stays a border
 pass	layout_generic	tables with a layout (design note 26) through every generic path: pairs, extra keys, compaction, private shapes, shared caches, classes, keys
 pass	direct_calls	calls pinned to one function go direct (note 26 phase 3): nil callees, error levels, stack overflow, tail calls, typed math aliases
+pass	float_versions	float versions of loops over int-or-float fields (note 26): counters, live-in locals, integer stores, break/return, nested loops

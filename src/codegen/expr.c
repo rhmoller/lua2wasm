@@ -1434,7 +1434,7 @@ void emit_float_expr(CG *c, const Expr *e, int depth) {
         emit_layout_read_typed(c, e, depth);
         return;
     case EXPR_VAR:
-        emit_linef(c, depth, "(local.get $L%d)\n", e->as.var.idx);
+        emit_linef(c, depth, "(local.get %s%d)\n", float_slot_local(c, e->as.var.idx), e->as.var.idx);
         return;
     case EXPR_UNOP: /* UN_NEG */
         ex_op(c, e, OPC_NATIVE);

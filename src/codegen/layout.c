@@ -2058,6 +2058,157 @@ struct Layouts {
     char why_not[200];
 };
 
+/* ----- float versions of loops -----
+ * A loop that reads int-or-float (LK_NUM) fields may run a float version
+ * (stmt.c, emit_float_version) while their counters say no table holds an
+ * integer there. That holds for the whole loop only if nothing in it can
+ * store an integer into such a field behind the version's back: no user
+ * code may run (a call other than a math builtin, a metamethod, an __index
+ * or __newindex function, a generic for's iterator), and no store with a
+ * computed key may reach a table of a layout with such fields. */
+
+typedef struct {
+    A *a;
+    int ok;
+    int *nums, n_nums, max_nums; /* the fields: layout << 8 | slot */
+    const Expr **stores;         /* values stored into them */
+    int n_stores, max_stores;
+} FloatLoop;
+
+/* t's tables may have a metatable (or t is unknown). */
+static int may_have_meta(A *a, AV t) {
+    if (t.prim & P_UNK) return 1;
+    for (int s = 0; s < a->ns; s++)
+        if (bit(&t, s) && has_tables(a, node(a, a->sites[s].meta))) return 1;
+    return 0;
+}
+
+static void fl_num(FloatLoop *x, int l, int s) {
+    int v = l << 8 | s;
+    for (int i = 0; i < x->n_nums; i++)
+        if (x->nums[i] == v) return;
+    if (x->n_nums == x->max_nums) x->ok = 0;
+    else x->nums[x->n_nums++] = v;
+}
+
+static void fl_expr(const Expr *e, void *ctx) {
+    FloatLoop *x = ctx;
+    A *a = x->a;
+    if (!x->ok) return;
+    switch (e->kind) {
+    case EXPR_CALL: {
+        int i = pm_get(&a->call_map, e);
+        int b = i < 0 ? -1 : a->calls_to[i].builtin;
+        if (b < 0 || builtin_class(b) != BLT_LIB_MATH) x->ok = 0;
+        break;
+    }
+    case EXPR_METHOD_CALL: x->ok = 0; break;
+    case EXPR_INDEX: {
+        if (lib_class(a, e->as.index.table) >= 0) break;
+        int r = pm_get(&a->read_map, e);
+        if (r >= 0) { /* a present field: no __index */
+            if (a->reads[r].kind == LK_NUM) fl_num(x, a->reads[r].layout, a->reads[r].slot);
+            break;
+        }
+        if (may_have_meta(a, eval(a, e->as.index.table))) x->ok = 0;
+        break;
+    }
+    case EXPR_BINOP:
+        if (e->as.binop.op != BIN_AND && e->as.binop.op != BIN_OR &&
+            (has_tables(a, eval(a, e->as.binop.lhs)) || has_tables(a, eval(a, e->as.binop.rhs))))
+            x->ok = 0;
+        break;
+    case EXPR_UNOP: {
+        AV v = eval(a, e->as.unop.operand);
+        if (e->as.unop.op == UN_LEN ? may_have_meta(a, v) : (e->as.unop.op != UN_NOT && has_tables(a, v))) x->ok = 0;
+        break;
+    }
+    default: break;
+    }
+    if (x->ok) for_each_subexpr(e, fl_expr, ctx);
+}
+
+static void fl_store(FloatLoop *x, const AssignTarget *t, const Expr *value) {
+    A *a = x->a;
+    if (lib_class(a, t->as.index.table) >= 0) {
+        x->ok = 0;
+        return;
+    }
+    AV tv = eval(a, t->as.index.table);
+    const Expr *k = t->as.index.key;
+    int kc = k->kind == EXPR_STRING ? key_id(a, k->as.s.bytes, k->as.s.len) : -1;
+    if (tv.prim & P_UNK) {
+        x->ok = 0;
+        return;
+    }
+    for (int s = 0; s < a->ns; s++) {
+        if (!bit(&tv, s)) continue;
+        if (has_tables(a, node(a, a->sites[s].meta)) && (kc < 0 || !present(a, s, kc))) {
+            x->ok = 0; /* __newindex may run */
+            return;
+        }
+        int l = a->site_layout[s];
+        if (l < 0) continue;
+        const LayoutDesc *d = &a->layouts[l];
+        if (kc < 0) {
+            for (int i = 0; i < d->n; i++)
+                if (d->kind[i] == LK_NUM) x->ok = 0; /* a computed key may name one */
+            continue;
+        }
+        int slot = layout_slot(d, a->keys[kc].s, a->keys[kc].n);
+        if (slot < 0 || d->kind[slot] != LK_NUM) continue;
+        fl_num(x, l, slot);
+        if (!value || x->n_stores == x->max_stores) x->ok = 0;
+        else x->stores[x->n_stores++] = value;
+    }
+}
+
+static void fl_stmt(const Stmt *s, void *ctx) {
+    FloatLoop *x = ctx;
+    if (!x->ok) return;
+    x->a->line = s->line;
+    switch (s->kind) {
+    case STMT_FOR_GEN:
+    case STMT_GOTO:
+    case STMT_LABEL: x->ok = 0; return;
+    case STMT_LOCAL:
+        if (s->as.local.attribs) x->ok = 0;
+        break;
+    case STMT_ASSIGN: {
+        int n = s->as.assign.n_targets;
+        int single = s->as.assign.n_values == n;
+        for (int i = 0; i < n && x->ok; i++)
+            if (s->as.assign.targets[i].kind == TGT_INDEX)
+                fl_store(x, &s->as.assign.targets[i], single ? s->as.assign.values[i] : NULL);
+        break;
+    }
+    default: break;
+    }
+    if (x->ok) for_each_own_expr(s, fl_expr, ctx);
+}
+
+int layout_float_loop(CG *c, const Stmt *loop, int *nums, int max_nums, const Expr **stores, int max_stores,
+                      int *n_stores) {
+    Layouts *L = c->lay;
+    if (!L || !L->analyzed) return -1;
+    A *a = &L->a;
+    int saved = a->cur_fn;
+    a->cur_fn = c->cur_func_idx;
+    FloatLoop x = {.a = a, .ok = 1, .nums = nums, .max_nums = max_nums, .stores = stores, .max_stores = max_stores};
+    fl_stmt(loop, &x);
+    if (x.ok) {
+        const Block *body = loop->kind == STMT_FOR_NUM ? &loop->as.for_num.body
+                            : loop->kind == STMT_WHILE ? &loop->as.while_stmt.body
+                                                       : &loop->as.repeat.body;
+        walk_stmts(body, fl_stmt, &x);
+        if (loop->kind == STMT_REPEAT && x.ok) fl_expr(loop->as.repeat.cond, &x);
+    }
+    arena_reset(a);
+    a->cur_fn = saved;
+    *n_stores = x.n_stores;
+    return x.ok ? x.n_nums : -1;
+}
+
 void layout_analyze(CG *c, int closed, const TreeShakeEscape *esc) {
     const ParseResult *pr = c->pr;
     Layouts *L = xcalloc(1, sizeof(Layouts));
@@ -2374,6 +2525,18 @@ static void emit_slot_switch(CG *c, int n, void (*body)(CG *, int, int, void *),
     }
 }
 
+/* Every int-or-float (LK_NUM) field has a counter, $lnum<l>_<s>: how many
+ * tables of the layout hold an integer in it (constructors and stores keep
+ * it; a table that dies holding one keeps it raised). A float version of a
+ * loop (expr.c, emit_float_version) runs while its fields' counters are 0.
+ * Emit the update for a store of kind `new_kind` (an i32 expression, 1 for
+ * a float) into slot s of the struct `r`, before the store. */
+static void emit_num_count(CG *c, int l, int s, const char *r, const char *new_kind) {
+    wat_appendf(c->w, "(global.set $lnum%d_%d (i32.add (global.get $lnum%d_%d) (i32.sub (i32.eqz %s)"
+                      " (i32.eqz (struct.get $Lay%d $k%d %s)))))\n      ",
+                l, s, l, s, new_kind, l, s, r);
+}
+
 static void getter_case(CG *c, int l, int s, void *ctx) {
     (void)ctx;
     wat_append(c->w, "(return ");
@@ -2384,6 +2547,7 @@ static void setter_case(CG *c, int l, int s, void *ctx) {
     (void)ctx;
     const LayoutDesc *d = layout_desc(c, l);
     if (d->kind[s] == LK_NUM) {
+        emit_num_count(c, l, s, "(local.get $l)", "(call $layout_num_kind (local.get $v))");
         wat_appendf(c->w, "(struct.set $Lay%d $f%d (local.get $l) (call $layout_num_bits (local.get $v)))", l, s);
         wat_appendf(c->w, " (struct.set $Lay%d $k%d (local.get $l) (call $layout_num_kind (local.get $v)))", l, s);
     } else {
@@ -2457,17 +2621,30 @@ void emit_layout_read_typed(CG *c, const Expr *e, int depth) {
     emit_linef(c, depth + 1, "(i32.const %d))\n", e->line);
 }
 
+/* An int-or-float field is read as a float only in a float version of a
+ * loop, whose field counters say no table holds an integer there; under
+ * --check-proofs the read checks it. */
 static void emit_typed_read_fn(CG *c, int k) {
     const LTyped *t = &ltyped[k];
     const LayoutDesc *d = layout_desc(c, t->layout);
-    const char *ty = d->kind[t->slot] == LK_INT ? "i64" : "f64";
-    char eb[160];
+    LayoutKind kind = d->kind[t->slot];
+    char eb[160], r[64], field[160];
+    snprintf(r, sizeof r, "(ref.cast (ref $Lay%d) (local.get $tv))", t->layout);
+    if (kind == LK_NUM) snprintf(field, sizeof field, "(f64.reinterpret_i64 (struct.get $Lay%d $f%d %s))", t->layout, t->slot, r);
+    else snprintf(field, sizeof field, "(struct.get $Lay%d $f%d %s)", t->layout, t->slot, r);
     wat_appendf(c->w, "  (func $lrdt%d (param $tv anyref) (param $line i32) (result %s)\n"
-                      "    (if (ref.test (ref $Lay%d) (local.get $tv))\n"
-                      "      (then (return (struct.get $Lay%d $f%d (ref.cast (ref $Lay%d) (local.get $tv))))))\n"
+                      "    (if (ref.test (ref $Lay%d) (local.get $tv))\n      (then\n",
+                k, kind == LK_INT ? "i64" : "f64", t->layout);
+    if (kind == LK_NUM && c->check) {
+        char mb[200];
+        wat_appendf(c->w, "        (if (i32.eqz (struct.get $Lay%d $k%d %s)) (then (call $proof_failed %s)))\n", t->layout,
+                    t->slot, r,
+                    pc_static_msg(c, "lua2wasm --check-proofs: a float version of a loop read an integer field\n", mb, sizeof mb));
+    }
+    wat_appendf(c->w, "        (return %s)))\n"
                       "    (drop (call $lua_index_sk (local.get $tv) %s (local.get $line)))\n"
                       "    unreachable)\n",
-                k, ty, t->layout, t->layout, t->slot, t->layout, kstr_expr(c, t->key, t->len, eb, sizeof eb));
+                field, kstr_expr(c, t->key, t->len, eb, sizeof eb));
 }
 
 enum { LACC_MAX = 4 };
@@ -2562,6 +2739,7 @@ static void emit_access_fn(CG *c, int k) {
             break;
         case LACC_WRITE:
             if (d->kind[s] == LK_NUM) {
+                emit_num_count(c, l, s, r, "(call $layout_num_kind (local.get $v))");
                 wat_appendf(c->w, "(struct.set $Lay%d $f%d %s (call $layout_num_bits (local.get $v)))\n      ", l, s, r);
                 wat_appendf(c->w, "(struct.set $Lay%d $k%d %s (call $layout_num_kind (local.get $v)))", l, s, r);
             } else {
@@ -2575,6 +2753,7 @@ static void emit_access_fn(CG *c, int k) {
             switch (d->kind[s]) {
             case LK_FLOAT: wat_appendf(c->w, "(struct.set $Lay%d $f%d %s (local.get $f))", l, s, r); break;
             case LK_NUM:
+                emit_num_count(c, l, s, r, "(i32.const 1)");
                 wat_appendf(c->w, "(struct.set $Lay%d $f%d %s (i64.reinterpret_f64 (local.get $f)))\n      ", l, s, r);
                 wat_appendf(c->w, "(struct.set $Lay%d $k%d %s (i32.const 1))", l, s, r);
                 break;
@@ -2617,6 +2796,8 @@ void layout_emit_module(CG *c) {
                     l, l, l);
         emit_slot_switch(c, d->n, setter_case, l, NULL);
         wat_append(c->w, "    unreachable)\n");
+        for (int s = 0; s < d->n; s++)
+            if (d->kind[s] == LK_NUM) wat_appendf(c->w, "  (global $lnum%d_%d (mut i32) (i32.const 0))\n", l, s);
         wat_appendf(c->w, "  (elem declare func $lget%d $lset%d)\n", l, l);
         wat_appendf(c->w, "  (global $ldesc%d (ref $LDesc) (struct.new $LDesc (ref.func $lget%d) (ref.func $lset%d)))\n", l,
                     l, l);
@@ -2660,6 +2841,11 @@ void layout_emit_module(CG *c) {
             emit_unbox(c, d, s, src);
         }
         wat_append(c->w, "))\n");
+        for (int s = 0; s < d->n; s++)
+            if (d->kind[s] == LK_NUM)
+                wat_appendf(c->w, "    (global.set $lnum%d_%d (i32.add (global.get $lnum%d_%d)"
+                                  " (i32.eqz (struct.get $Lay%d $k%d (ref.as_non_null (local.get $t))))))\n",
+                            lc->layout, s, lc->layout, s, lc->layout, s);
         /* The other entries, in order, as the constructor would store them:
          * a key that may be nil into the hash part (nil stores nothing),
          * positional values into the array part. */

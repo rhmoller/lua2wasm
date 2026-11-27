@@ -287,6 +287,11 @@ typedef struct {
     Counts *cnt;
     /* Table layouts (layout.c), NULL before layout_analyze. */
     struct Layouts *lay;
+    /* While a float version of a loop is emitted (stmt.c,
+     * emit_float_version): by slot, the maybe-typed locals it treats as
+     * floats; NULL otherwise. fv_abort: something in it couldn't be. */
+    const unsigned char *fview;
+    int fv_abort;
     SlotWhy *why_target;
     const SlotWhy *cur_why_int, *cur_why_float, *cur_why_maybe;
     /* A forced tree-shake of a program that can reach builtins by name:
@@ -394,6 +399,12 @@ typedef enum { MB_NONE = 0,
 
 static inline int stmt_is_loop(const Stmt *s) {
     return s->kind == STMT_WHILE || s->kind == STMT_REPEAT || s->kind == STMT_FOR_NUM || s->kind == STMT_FOR_GEN;
+}
+
+/* The f64 local of a float-typed slot: its own ($L<n>), or in a float
+ * version of a loop (fview) a maybe-typed slot's float part ($Lf<n>). */
+static inline const char *float_slot_local(const CG *c, int slot) {
+    return c->fview && c->fview[slot] ? "$Lf" : "$L";
 }
 
 /* True iff the local at this slot index must be allocated as a $Box. */
@@ -517,7 +528,7 @@ MCell mcell_slot(int s);
 MCell mcell_tmp(int k);
 MCell mcell_imm_int(int64_t v);
 MCell mcell_imm_float(double v);
-MCell mcell_typed_local(int slot, int is_float);
+MCell mcell_typed_local(const CG *c, int slot, int is_float);
 int mt_alloc(CG *c, int n);
 void emit_set_tag(CG *c, const MCell *m, int tag, int depth);
 void emit_maybe_slot_box(CG *c, int slot, int depth);
@@ -620,6 +631,11 @@ const char *binop_event(BinOp op); /* "__add", ...; NULL for and / or */
 /* A call whose callee is always one builtin, read from a variable or a
  * library field (so the callee needs no evaluating): its index, else -1. */
 int layout_call_builtin(const CG *c, const Expr *call);
+/* Can a float version of `loop` run (layout.c, "float versions of loops")?
+ * -1 when not; else how many int-or-float fields it reads or stores, into
+ * nums (layout << 8 | slot), and the values it stores into them. */
+int layout_float_loop(CG *c, const Stmt *loop, int *nums, int max_nums, const Expr **stores, int max_stores,
+                      int *n_stores);
 /* Emit such a read of an int or float field as a raw i64 / f64. */
 void emit_layout_read_typed(CG *c, const Expr *e, int depth);
 void layout_free(CG *c);
@@ -674,6 +690,8 @@ const char *pc_msg(CG *c, int line, const char *what, char *buf, size_t cap);
 /* --check-proofs: the arguments closing a (call $pc_fid <closure>) that checks
  * a direct call's closure is K's. */
 void pc_fid_close(CG *c, int line, const LuaFunc *K, int depth);
+/* A fixed --check-proofs message, as a string constant expression. */
+const char *pc_static_msg(CG *c, const char *text, char *buf, size_t cap);
 const char *pc_helper(CG *c, const char *name, const char *ta, const char *tb, const char *rt, const char *native,
                       const char *generic);
 const char *pc_maybe_cmp(CG *c, BinOp op);

@@ -72,9 +72,9 @@ int expr_is_int(CG *c, const Expr *e) {
 
 /* Is this slot a local proven to hold only floats (declared as f64)? */
 int slot_is_float(const CG *c, int slot) {
-    if (!c->opt_int || !c->cur_is_float) return 0;
-    if (slot < 0 || slot >= c->cur_n_locals) return 0;
-    return c->cur_is_float[slot];
+    if (!c->opt_int || slot < 0 || slot >= c->cur_n_locals) return 0;
+    if (c->fview && c->fview[slot]) return 1; /* a maybe-typed slot in a float version */
+    return c->cur_is_float && c->cur_is_float[slot];
 }
 
 /* True iff `e` provably evaluates to a Lua float and can be emitted as a raw
@@ -112,7 +112,12 @@ int expr_is_float(CG *c, const Expr *e) {
         const FuncSig *sg = target_sig(c, K);
         return sg && sg->ret_ty == NT_FLOAT && direct_args_typed_ok(c, e, K);
     }
-    case EXPR_INDEX: return layout_read(c, e, NULL, NULL) == LK_FLOAT; /* a float field (note 26) */
+    case EXPR_INDEX: {
+        /* a float field (note 26); in a float version, an int-or-float one
+         * too (its counter says no table holds an integer there) */
+        int k = layout_read(c, e, NULL, NULL);
+        return k == LK_FLOAT || (k == LK_NUM && c->fview);
+    }
     default: return 0;
     }
 }
@@ -288,7 +293,7 @@ int maybe_arith_op(BinOp op) {
 int slot_is_maybe(const CG *c, int slot) {
     if (!c->opt_int || !c->cur_is_maybe) return 0;
     if (slot < 0 || slot >= c->cur_n_locals) return 0;
-    return c->cur_is_maybe[slot];
+    return c->cur_is_maybe[slot] && !(c->fview && c->fview[slot]);
 }
 
 /* Could `e` evaluate to a number? Anything not statically of another type.
@@ -473,11 +478,11 @@ int operand_immediate(CG *c, const Expr *e, const Expr *other_after, MCell *out)
         if (e->as.var.kind != VAR_LOCAL) return 0;
         if (other_after && !expr_side_effect_free(other_after)) return 0;
         if (slot_is_int(c, e->as.var.idx)) {
-            if (out) *out = mcell_typed_local(e->as.var.idx, 0);
+            if (out) *out = mcell_typed_local(c, e->as.var.idx, 0);
             return 1;
         }
         if (slot_is_float(c, e->as.var.idx)) {
-            if (out) *out = mcell_typed_local(e->as.var.idx, 1);
+            if (out) *out = mcell_typed_local(c, e->as.var.idx, 1);
             return 1;
         }
         if (slot_is_maybe(c, e->as.var.idx)) {

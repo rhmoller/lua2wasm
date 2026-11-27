@@ -183,3 +183,8 @@ void pc_fid_close(CG *c, int line, const LuaFunc *K, int depth) {
     pc_str(c, what, mb, sizeof mb);
     emit_linef(c, depth, "(i32.const %d) %s)\n", K->func_idx, mb);
 }
+
+const char *pc_static_msg(CG *c, const char *text, char *buf, size_t cap) {
+    pc_str(c, text, buf, cap);
+    return buf;
+}

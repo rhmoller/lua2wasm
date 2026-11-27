@@ -199,16 +199,18 @@ static const char *num_wat_ty(NumTy t) {
  * temporary bound taken with no typing information (larger), eight bytes a
  * local, plus a fixed allowance for the call machinery's own frames. */
 int fn_frame_weight(CG *c, const LuaFunc *fn) {
-    const unsigned char *pi = c->cur_is_int, *pf = c->cur_is_float, *pm = c->cur_is_maybe;
+    const unsigned char *pi = c->cur_is_int, *pf = c->cur_is_float, *pm = c->cur_is_maybe, *pv = c->fview;
     int pn = c->cur_n_locals;
     c->cur_is_int = NULL;
     c->cur_is_float = NULL;
     c->cur_is_maybe = NULL;
+    c->fview = NULL; /* fn's slots aren't the current body's */
     c->cur_n_locals = fn->n_locals;
     int temps = c->opt_int ? block_temp_need(c, &fn->body) : 0;
     c->cur_is_int = pi;
     c->cur_is_float = pf;
     c->cur_is_maybe = pm;
+    c->fview = pv;
     c->cur_n_locals = pn;
     int locals = fn->n_locals * 4 + temps * 4 + 16;
     return 8 * locals + 300;

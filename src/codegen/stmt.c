@@ -287,9 +287,16 @@ static int emit_typed_slot_store(CG *c, int slot, const Expr *e, int depth) {
         emit_int_expr(c, e, depth + 1);
         emit_line(c, depth, ")\n");
     } else if (slot_is_float(c, slot)) {
-        emit_linef(c, depth, "(local.set $L%d\n", slot);
+        if (!expr_is_float(c, e)) {
+            /* a float version's slot given something that isn't a float (an
+             * integer must stay one): give the version up (emit_float_version) */
+            c->fv_abort = 1;
+            return 1;
+        }
+        emit_linef(c, depth, "(local.set %s%d\n", float_slot_local(c, slot), slot);
         emit_float_expr(c, e, depth + 1);
         emit_line(c, depth, ")\n");
+        if (c->fview && c->fview[slot]) emit_linef(c, depth, "(local.set $Lt%d (i32.const 2))\n", slot);
     } else if (slot_is_maybe(c, slot)) {
         emit_maybe_store(c, slot, e, depth);
     } else {
@@ -905,12 +912,194 @@ static void emit_for_num_boxed(CG *c, const Stmt *s, int label, int depth) {
     emit_line(c, depth, ")\n");
 }
 
-static void emit_for_num(CG *c, const Stmt *s, int depth) {
+static void emit_for_num_plain(CG *c, const Stmt *s, int depth) {
     int label = c->next_label++;
     if (!push_break_label(c, label)) return;
     if (slot_is_int(c, s->as.for_num.local_idx)) emit_for_num_int(c, s, label, depth);
     else emit_for_num_boxed(c, s, label, depth);
     c->break_depth--;
+}
+
+/* ----- float versions of loops (design note 26, "int-or-float fields") -----
+ * A loop whose int-or-float values are floats at run time — the sun's
+ * `x = 0` overwritten by the first step, an accumulator past its first
+ * iteration — still runs tag-checked code, since the compiler can't know.
+ * Such a loop gets a float version: the same loop with its maybe-typed
+ * locals held as f64 (the "view", c->fview) and its int-or-float fields
+ * read as floats. It runs when, at the loop's start, the counters of the
+ * fields it touches say no table holds an integer there and its live-in
+ * maybe-typed locals hold floats; else the loop runs as it always did.
+ * Nothing in it can break that while it runs: the layout analysis checks no
+ * user code runs in it (layout_float_loop), and it stores only floats into
+ * those locals and fields (a store it can't type as a float gives the
+ * version up, c->fv_abort). */
+typedef struct {
+    CG *c;
+    unsigned char *ref;  /* maybe-typed slots the loop reads or writes */
+    unsigned char *decl; /* slots declared inside it */
+} FvScan;
+
+static void fv_expr(const Expr *e, void *ctx) {
+    FvScan *v = ctx;
+    if (e->kind == EXPR_VAR && e->as.var.kind == VAR_LOCAL && slot_is_maybe(v->c, e->as.var.idx))
+        v->ref[e->as.var.idx] = 1;
+    for_each_subexpr(e, fv_expr, ctx);
+}
+
+static void fv_slot(FvScan *v, int slot, int declared) {
+    if (slot < 0 || slot >= v->c->cur_n_locals) return;
+    if (declared) v->decl[slot] = 1;
+    if (slot_is_maybe(v->c, slot)) v->ref[slot] = 1;
+}
+
+static void fv_stmt(const Stmt *s, void *ctx) {
+    FvScan *v = ctx;
+    for_each_own_expr(s, fv_expr, ctx);
+    switch (s->kind) {
+    case STMT_LOCAL:
+        for (int i = 0; i < s->as.local.n_names; i++) fv_slot(v, s->as.local.local_idxs[i], 1);
+        break;
+    case STMT_ASSIGN:
+        for (int i = 0; i < s->as.assign.n_targets; i++) {
+            const AssignTarget *t = &s->as.assign.targets[i];
+            if (t->kind == TGT_VAR && t->as.var.kind == VAR_LOCAL) fv_slot(v, t->as.var.idx, 0);
+        }
+        break;
+    case STMT_LOCAL_FUNC: fv_slot(v, s->as.local_func.local_idx, 1); break;
+    case STMT_FOR_NUM: fv_slot(v, s->as.for_num.local_idx, 1); break;
+    case STMT_FOR_GEN:
+        for (int i = 0; i < s->as.for_gen.n_names; i++) fv_slot(v, s->as.for_gen.local_idxs[i], 1);
+        break;
+    default: break;
+    }
+}
+
+/* Drop from the view a slot that some store in the loop gives a value that
+ * isn't a float in the view (an integer stays an integer, nil stays nil). */
+typedef struct {
+    CG *c;
+    unsigned char *view;
+    int dropped;
+} FvKill;
+
+static void fv_kill(FvKill *k, int slot, const Expr *value) {
+    if (slot < 0 || slot >= k->c->cur_n_locals || !k->view[slot]) return;
+    if (value && expr_is_float(k->c, value)) return;
+    k->view[slot] = 0;
+    k->dropped = 1;
+}
+
+static void fv_kill_stmt(const Stmt *s, void *ctx) {
+    FvKill *k = ctx;
+    switch (s->kind) {
+    case STMT_LOCAL: {
+        int n = s->as.local.n_names, nv = s->as.local.n_values;
+        for (int i = 0; i < n; i++) fv_kill(k, s->as.local.local_idxs[i], nv == n ? s->as.local.values[i] : NULL);
+        break;
+    }
+    case STMT_ASSIGN: {
+        int n = s->as.assign.n_targets, nv = s->as.assign.n_values;
+        for (int i = 0; i < n; i++) {
+            const AssignTarget *t = &s->as.assign.targets[i];
+            if (t->kind == TGT_VAR && t->as.var.kind == VAR_LOCAL)
+                fv_kill(k, t->as.var.idx, nv == n ? s->as.assign.values[i] : NULL);
+        }
+        break;
+    }
+    case STMT_LOCAL_FUNC: fv_kill(k, s->as.local_func.local_idx, NULL); break;
+    case STMT_FOR_NUM: fv_kill(k, s->as.for_num.local_idx, NULL); break;
+    case STMT_FOR_GEN:
+        for (int i = 0; i < s->as.for_gen.n_names; i++) fv_kill(k, s->as.for_gen.local_idxs[i], NULL);
+        break;
+    default: break;
+    }
+}
+
+enum { FV_MAX = 64 };
+
+/* Emit loop `s` with a float version in front of it, through `plain` (the
+ * loop's ordinary emitter); 0, emitting nothing, when it doesn't get one. */
+static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG *, const Stmt *, int)) {
+    if (!c->opt_int || c->fview || c->ol_active || !c->cur_is_maybe) return 0;
+    int nums[FV_MAX], n_stores = 0;
+    const Expr *stores[FV_MAX];
+    int n = layout_float_loop(c, s, nums, FV_MAX, stores, FV_MAX, &n_stores);
+    if (n < 0) return 0;
+    int nl = c->cur_n_locals;
+    unsigned char *ref = xcalloc((size_t)nl + 1, 1), *decl = xcalloc((size_t)nl + 1, 1);
+    FvScan sc = {c, ref, decl};
+    fv_stmt(s, &sc);
+    walk_stmts(&s->as.for_num.body, fv_stmt, &sc);
+    /* the view: every maybe-typed slot the loop uses, less those a store
+     * in it gives something else than a float (to a fixpoint) */
+    unsigned char *view = ref;
+    c->fview = view;
+    FvKill k = {c, view, 1};
+    while (k.dropped) {
+        k.dropped = 0;
+        fv_kill_stmt(s, &k);
+        walk_stmts(&s->as.for_num.body, fv_kill_stmt, &k);
+    }
+    int any = 0, ok = 1;
+    for (int i = 0; i < nl; i++) any |= view[i];
+    for (int i = 0; i < n_stores && ok; i++) ok = expr_is_float(c, stores[i]);
+    c->fview = NULL;
+    if (!ok || (!any && n == 0)) {
+        free(ref);
+        free(decl);
+        return 0;
+    }
+    /* The version, into a scratch buffer: anything it can't type as a
+     * float gives it up. */
+    WatBuilder scratch, *w = c->w;
+    wat_init(&scratch);
+    c->w = &scratch;
+    c->fview = view;
+    c->fv_abort = 0;
+    plain(c, s, depth + 2);
+    c->fview = NULL;
+    c->w = w;
+    if (c->fv_abort || !c->ok) {
+        c->fv_abort = 0;
+        wat_free(&scratch);
+        free(ref);
+        free(decl);
+        return 0;
+    }
+    emit_line(c, depth, "(if (i32.and\n");
+    emit_indent(c, depth + 1);
+    /* no field holds an integer: (i32.or c1 (i32.or c2 ... 0)) is 0 */
+    wat_append(c->w, "(i32.eqz");
+    for (int i = 0; i < n; i++) wat_appendf(c->w, " (i32.or (global.get $lnum%d_%d)", nums[i] >> 8, nums[i] & 255);
+    wat_append(c->w, " (i32.const 0)");
+    for (int i = 0; i < n; i++) wat_append(c->w, ")");
+    wat_append(c->w, ")\n");
+    /* and every live-in maybe-typed local of the view holds a float */
+    emit_indent(c, depth + 1);
+    int n_tags = 0;
+    for (int i = 0; i < nl; i++)
+        if (view[i] && !decl[i]) {
+            wat_appendf(c->w, "(i32.and (i32.eq (local.get $Lt%d) (i32.const 2)) ", i);
+            n_tags++;
+        }
+    wat_append(c->w, "(i32.const 1)");
+    for (int i = 0; i < n_tags; i++) wat_append(c->w, ")");
+    wat_append(c->w, ")\n");
+    emit_line(c, depth + 1, "(then\n");
+    wat_append(c->w, wat_cstr(&scratch));
+    emit_line(c, depth + 1, ")\n");
+    emit_line(c, depth + 1, "(else\n");
+    plain(c, s, depth + 2);
+    emit_line(c, depth + 1, "))\n");
+    wat_free(&scratch);
+    free(ref);
+    free(decl);
+    return 1;
+}
+
+static void emit_for_num(CG *c, const Stmt *s, int depth) {
+    if (emit_float_version(c, s, depth, emit_for_num_plain)) return;
+    emit_for_num_plain(c, s, depth);
 }
 
 static void emit_for_gen(CG *c, const Stmt *s, int depth) {
