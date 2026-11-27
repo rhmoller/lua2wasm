@@ -1,7 +1,7 @@
 # 26 — Table layouts: typed WasmGC structs for tables the program builds
 
-Status: proposed (2026-11-27). Nothing implemented. For review before work
-starts.
+Status: accepted (2026-11-27), with the decisions at the end. Nothing
+implemented yet. Phase 0 (the analysis) comes first.
 
 ## Problem
 
@@ -303,21 +303,25 @@ previous commit, and with `scripts/count.sh` to confirm the hot sites moved.
 - **Both levels:** `-O0` keeps today's representation (no layouts), so the
   `test_e2e_o0_*` loop keeps guarding the fallback.
 
-## Open questions
+## Decisions (2026-11-27)
 
-1. **Points-to precision.** A context-insensitive analysis merges every
-   caller of a helper like `Vec.new`. That is fine when all callers build the
-   same layout, and it loses types when one passes integers and another
-   floats (the field becomes `num`, which is still unboxed). Start
-   insensitive, and use `--count` to show whether it matters.
-2. **Field-type widening at run time instead of eligibility.** Bun moves a
-   property whose store doesn't match to a side object, and keeps the rest of
-   the layout. Here a site with one dynamic string-key store loses its
-   layout entirely. If `--explain` shows that this happens in real programs,
-   a per-table "spilled" bitmask with a guard on typed reads is the next
-   step. It is deliberately not part of phase 1.
-3. **Where the extra hash state goes.** A layout table carries today's base
-   fields (shape, values, array part). If the memory per table matters
-   (vectors allocates millions of short-lived `Vec`s), the base could shrink
-   to one nullable "overflow" reference that is allocated on the first extra
-   key.
+The three open questions of the draft were settled in review. Each one
+starts with the simpler option, and a measurement decides whether to go
+further.
+
+1. **Points-to precision: context-insensitive first.** Every call of a
+   helper like `Vec.new` shares one summary, so callers passing integers and
+   floats merge a field to `num`, which is unboxed but tag-checked. Add
+   context sensitivity (per call site or per argument types) only where
+   `--count`/`--explain` show merged `num` fields costing time.
+2. **A store that doesn't fit: all-or-nothing first.** A site that a dynamic
+   string-key store can reach gets no layout, so typed reads need no guard.
+   `--explain` names the disqualifying store. Bun-style spilling (a per-table
+   spilled bitmask and a guard on typed reads of spillable fields) comes later,
+   and only if real programs lose layouts this way.
+3. **Memory per layout table: full `$LuaTable` base first.** Layout tables
+   carry all of today's base fields, so every generic runtime path works on
+   them unchanged. Measure allocation and GC on vectors and entities
+   (`--trace-gc`, the wall-clock A/B). Slim the base to metatable, id,
+   descriptor and a lazily allocated overflow table only if that shows it
+   matters.

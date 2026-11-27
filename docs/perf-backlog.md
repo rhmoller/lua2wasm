@@ -81,8 +81,8 @@ and parallel GC threads; `wall` is the same run timed by the wall clock
 
 ## Backlog
 
-**Table layouts** ([note 26](design/26-table-layouts.md), proposed
-2026-11-27). `scripts/count.sh` shows that under 3% of the arithmetic that runs
+**Table layouts** ([note 26](design/26-table-layouts.md), accepted
+2026-11-27; phase 0 next). `scripts/count.sh` shows that under 3% of the arithmetic that runs
 is typed on spectralnorm, vectors, oo, nbody, nbody_arr and entities, because
 the operands come out of tables: 37–53M constant-key reads per run on the
 OO-style benchmarks, and 40–128M integer-key reads on the array ones. Every
