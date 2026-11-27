@@ -5,6 +5,7 @@ build-em/
 Testing/
 *.wasm
 *.wat
+!bench/micro/*.wat
 # The embedded runtime prelude is checked-in source, not a build artifact.
 !runtime/prelude/*.wat
 .botface/

@@ -1,0 +1,323 @@
+# 26 — Table layouts: typed WasmGC structs for tables the program builds
+
+Status: proposed (2026-11-27). Nothing implemented. For review before work
+starts.
+
+## Problem
+
+`--count` (`scripts/count.sh`) measures what actually runs. On the
+benchmarks where lua2wasm is furthest from its potential, almost no
+arithmetic that runs is typed, and the values come out of tables:
+
+| bench | ops run typed | calls run direct | constant-key reads | integer-key reads |
+|---|---:|---:|---:|---:|
+| spectralnorm | 0.0% | 0.0% | 0 | 40.0M |
+| vectors | 0.2% | 2.8% | 46.8M | 1.2M |
+| oo | 0.9% | 0.0% | 36.6M | 2.0M |
+| nbody | 1.8% | 100% | 52.5M | 7.5M |
+| nbody_arr | 1.8% | 100% | 0 | 60.0M |
+| entities | 2.3% | 0.3% | 39.1M | 1.4M |
+| particles | 14.8% | 0.1% | 0 | 69.1M |
+| hashtab (for contrast) | 96.5% | 100% | 0 | 0.7M |
+
+What a field access costs today (nbody's `bj.vx = bj.vx + dx * bm`):
+
+- **The read** is a call to `$lua_index_ic_cell`. It checks the shape against
+  the site's inline cache, loads `$vals[pos]`, tests for `$FMark`, and returns
+  a four-value cell (tag, i64, f64, anyref).
+- **The use** is maybe-typed arithmetic that branches on the tag.
+- **The store** boxes the result into a new `$LuaFloat` (`$box_num`; 163
+  call sites in `advance` alone), so every store allocates.
+- **Unboxed float storage doesn't help.** `$fvals` exists, but only typed
+  writers use it, and nbody's fields hold both integers (the sun's `x = 0`)
+  and floats, so every store takes the boxed path.
+
+The compiler cannot do better today because it knows nothing about tables. A
+table value is `anyref`, and so is every field, element, parameter that
+receives a table, and function stored in a table. The numeric analyses
+(note 22, signature inference) stop at the first table read.
+
+## What it is worth
+
+`bench/micro/field-access.wat` (driver `field-access.mjs`) times four field
+reads and two writes on one of eight objects, four ways, on Node 26 / V8:
+
+| representation | ns / iteration |
+|---|---:|
+| typed: locals of type `(ref $L)`, `$L` a struct with `f64` fields | 0.56 |
+| cast: values are `anyref`, one `ref.cast (ref $L)` per object use | 0.56 |
+| farr: shape guard per access, values in an `f64` array | 0.98 |
+| boxed: shape guard, `anyref` slots, a `$LuaFloat` per store (today) | 7.6 |
+
+Three conclusions:
+
+1. **Unboxing is most of the gain** (7.6 → 1.0). Most of that is the
+   allocation per store.
+2. **A real struct layout gains another 1.75×** over guarded unboxed arrays.
+   That saves one indirection and a bounds check per access.
+3. **A cast to a `final` struct type costs nothing measurable.** V8 compiles
+   it to a map compare. So a layout reached through `anyref` (an element of
+   a generic array, a parameter) is as fast as a statically typed one. The
+   design never needs to make every container typed before a field access
+   can be fast.
+
+A rough bound for nbody: about 80M field accesses at roughly 1.2 ns saved
+each is about 0.1 s of its 0.33 s, before counting the arithmetic that
+becomes typed once the reads are.
+
+## Linear memory doesn't help here
+
+The constraints now allow linear memory (CLAUDE.md, "Constraints"), and it
+was the natural place to look for unboxed storage: NaN-boxing, raw `f64`
+slabs. The measurement says WasmGC already gives it.
+- **Struct fields already store `f64`/`i64` raw**, and the "typed" row is as
+  fast as the hardware allows for this loop.
+- **NaN-boxing can't hold GC references.** A Lua value that may be a
+  table can't live in linear memory without a handle table, which costs
+  more than the cast it would replace.
+
+This design stays in WasmGC. Linear memory remains open for other items,
+such as large numeric arrays handed to the host or SIMD over `v128`
+elements, if a measurement ever favours it.
+
+## Design
+
+The approach is closest to Bun's AOT compiler ([how it
+works](https://bun.com/bun-aot-how)). Each object literal gets a fixed
+layout with raw numeric fields. A field's type is the join of every store to
+it, and a whole-program fixpoint over all functions decides those types.
+Anything that reaches code the compiler can't see goes to "anything". One
+difference from Bun: there is no runtime type feedback in either system, and
+here even the speculation is avoided where a proof exists. A layout field is
+typed only when every store to it is visible.
+
+### 1. The analysis: allocation sites, points-to and field types
+
+A new whole-program pass, `layout.c`, runs before codegen alongside
+`infer_signatures`. Its abstract values are:
+
+- **numbers**: `int`, `float`, `num` (both), as today
+- **other primitives**: `nil`, `bool`, `string`
+- **`tables(S)`**: a set of *allocation sites*. A site is a table constructor
+  expression, or a builtin that returns a fresh table (`table.pack`,
+  `setmetatable`'s argument passes through).
+- **`funcs(F)`**: a set of function literals. This replaces the syntactic
+  binding of `compute_func_bindings` with one that sees through tables,
+  parameters and upvalues.
+- **top**: anything.
+
+The pass is Andersen-style and context-insensitive, a monotone fixpoint over
+these nodes:
+
+- each local slot, upvalue origin, parameter, return, and (in globally
+  closed programs) each global
+- per allocation site: each constant string key `site.k`, one integer-element
+  pseudo-field `site[]`, and the metatable pseudo-field `site.meta`
+
+Call edges come from the `funcs(F)` sets as they grow, the same discovery
+loop as Bun's "Link" step. Multiple results and varargs map to per-position
+nodes where the arity is static and to top where it isn't.
+
+Builtins get transfer functions:
+- `setmetatable` stores into `.meta` and returns its argument.
+- `rawget`/`rawset` with a constant key behave like `t.k`.
+- `ipairs`, `pairs` and `next` read `[]` and every field.
+- `table.insert`/`remove` write and read `[]`.
+- `pcall` adds a call edge.
+- Library functions return their documented primitive types.
+
+Any builtin without a model makes its table arguments **escape**.
+
+**Escape** puts a site's fields at top and makes the site *ineligible*. It
+happens on:
+- a store with a dynamic key that may be a string (`t[k] = v` where `k` is
+  not proven to be a number) into a set containing the site
+- `rawset` with such a key
+- flowing into a builtin with no model
+- `debug.*` setters
+- any program that is not globally closed (`_G`, `_ENV`, a dynamic `load`,
+  `require` of an unknown module) or uses `--embed-api`: every site escapes,
+  and the program compiles exactly as today
+
+### 2. Layouts
+
+An eligible site gets a layout when its constructor assigns constant string
+keys (`{x = ..., y = ...}`). The layout's fields are those keys, minus any
+key that some store may set to nil. A layout field is therefore always
+present, and that is what keeps it out of metatable semantics:
+- `__index` and `__newindex` only fire for absent keys, and a layout field is
+  never absent.
+- Keys the constructor doesn't set, and keys that may become nil, stay in the
+  ordinary hash part, exactly as today.
+
+Sites with the same key set share one layout, like V8 hidden classes. That
+lets nbody's five body constructors, or every `Vec.new` call, be one type.
+A layout's field types are the join over its sites. Each type maps to a
+struct field:
+
+| field type | storage |
+|---|---|
+| `int` | `i64` |
+| `float` | `f64` |
+| `num` | `i64` payload (the int, or the float's bits) + `i8` kind |
+| `bool` | `i32` |
+| `string` | `(ref $LuaString)` |
+| `tables(S)`, one layout | `(ref $L)` |
+| anything else | `anyref` |
+
+The types are WasmGC subtypes of `$LuaTable`:
+
+```wat
+(type $LuaLayout (sub $LuaTable (struct ...base fields... (field $desc (ref $LDesc)))))
+(type $L3 (sub final $LuaLayout (struct ...base fields... (field $desc (ref $LDesc))
+                                         (field $x (mut i64)) (field $x_k (mut i8))
+                                         (field $vx (mut i64)) (field $vx_k (mut i8)) ...)))
+```
+
+Every runtime function that takes a table still works on a layout table. It
+has the base fields: the hash part, array part, metatable and id. The typed
+fields are invisible to generic code except through `$desc`.
+
+`$LDesc` holds the layout's key list, and a getter and setter (`funcref`s
+generated per layout) that read or write a field by slot number as `anyref`.
+Generic code gains one step: `$tab_get`, `$tab_set`, `next` and `rawget`
+first do `br_on_cast $LuaLayout`, and look the key up in `$desc` before the
+hash part.
+- **Iteration:** `next` walks the layout fields, then the array part, then
+  the hash part. Lua leaves `pairs` order unspecified, so no golden may
+  depend on it. A golden that does is a test bug.
+- **Generic writes into a field:** these can only come from code the
+  analysis saw, and eligibility excludes the string-keyed ones. The setter
+  therefore only ever receives in-type values. Under `--check-proofs` it
+  checks this and traps otherwise.
+
+### 3. Codegen
+
+- **Constructors.** An eligible constructor becomes one `struct.new $L`. The
+  base fields take the shared empty hash state, so a table that never gains
+  an extra key allocates nothing more. Today the same constructor allocates
+  the struct, a `$vals` array and boxes.
+- **Typed locals.** A local, parameter or upvalue whose abstract value is
+  `tables(S)`, all with layout `L` (plus possibly `nil`), is held as
+  `(ref null $L)`.
+  - Where the value arrives as `anyref` (an element read, a call result
+    through an indirect call), one `ref.cast` converts it. The microbenchmark
+    shows this costs nothing.
+  - A nil reaching a cast takes today's error path ("attempt to index a nil
+    value").
+  - Typed direct-call entries gain `(ref $L)` parameters and results,
+    alongside today's `i64`/`f64`.
+- **Field access.** `t.x` on a typed local becomes `struct.get $L $x`. With
+  `num` it is the payload plus the kind, which is exactly the maybe-typed
+  cell that note 22's machinery already consumes. `t.x = v` becomes
+  `struct.set` with no allocation.
+- **More than one layout.** Where the value may be one of several layouts,
+  the access tests each with `br_on_cast`, with the generic path as the
+  fallback arm. This is Bun's "diamond" shape. With one layout the guard
+  disappears.
+- **Explain and count.** New `--explain` causes say why a site has no
+  layout. For example: "a dynamic-key store at line M can reach tables built
+  at line N", or "field `x` may be set to nil at line M". `--count` ranks
+  them like every other cause.
+
+### 4. Typed array parts (phase 2)
+
+The same analysis types the `site[]` pseudo-field. An eligible site whose
+elements are all `float`, all `int` or all `num`, and never nil, keeps its
+array part in an `(array (mut f64))` or `(array (mut i64))` (`num`: payload
+plus a kind array). Out-of-range reads still return nil through the bounds
+check. Writes past the end grow the part as today.
+
+This is what spectralnorm, nbody_arr, fannkuch and particles need (40–128M
+integer-key reads each). It replaces the `$FMark`/`$farr` scheme for those
+sites. Today an unboxed element is re-boxed on every generic read: the
+`struct.new $LuaFloat` in the inlined integer-key read path.
+
+spectralnorm also needs something this note doesn't cover. Its accumulator
+starts as `local a = 0` and becomes a float on the first iteration, so it
+stays `num` (checked) even with a typed array. Splitting the first iteration
+out (loop peeling, or Bun's typed and generic loop versions) is a separate
+item.
+
+### 5. Direct method calls (phase 3)
+
+`obj:m(...)` can become a direct call when all of these hold:
+- `obj` is `tables(S)` with layout `L`
+- `m` is not a field of `L` and cannot be a hash key of `S` (no static store
+  names `m`, and the sites are eligible)
+- `S.meta` is `tables({C})` with `C.__index = C`
+- `C.m` is `funcs({f})`
+
+The call then goes straight to `f`'s typed entry. The metatable chain is
+resolved at compile time, and any proof gap falls back to today's
+`$lua_index_ic_cell` path. This targets the 99.7% indirect calls of `oo` and
+`entities`, and it lets the callee's `self` parameter be `(ref $L)`, so the
+method body's field accesses are typed too.
+
+### 6. Scalar replacement (phase 4, maybe)
+
+A layout table that never escapes its function (vectors' `Vec.new(...)`
+temporaries once phase 3 inlines the methods) needs no allocation. Before
+building this, check whether V8's optimizing tier already does escape
+analysis on WasmGC allocations. If it does, phases 1 and 3 give it what it
+needs, and this phase is unnecessary.
+
+## Phases and how each is judged
+
+Each phase lands behind fixtures first, as the phase rule requires. Each one
+is A/B'd with `RUNS=5 scripts/bench.sh` on the wall clock against the
+previous commit, and with `scripts/count.sh` to confirm the hot sites moved.
+
+| phase | adds | expected to move |
+|---|---|---|
+| 0 | the analysis, `--explain` causes, no codegen change | nothing (a dump of sites, layouts and field types, checked by goldens) |
+| 1 | layouts, typed locals, typed direct-call params | nbody, oo, entities, vectors, tilemap |
+| 2 | typed array parts | spectralnorm, nbody_arr, fannkuch, particles |
+| 3 | direct method calls through known metatables | oo, entities, vectors |
+| 4 | scalar replacement (only if V8 doesn't already) | vectors |
+
+## Testing
+
+- **Fixtures per semantic edge:**
+  - `pairs` and `next` over a layout table see every field, array element
+    and hash key exactly once.
+  - `rawget`/`rawset` and `t[k]` with a dynamic key that names a layout field.
+  - `__index`/`__newindex` on keys outside the layout.
+  - `math.type` of a `num` field after integer and float stores.
+  - A layout table as a table key, in `table.sort`/`concat`/`unpack`, passed
+    through `pcall`, captured as an upvalue, and returned through multiple
+    results.
+  - A site that becomes ineligible because of one late dynamic-key store,
+    which must still be correct.
+- **Differential:** `diff-fuzz.mjs` gains a table phase: random constructors,
+  field stores, `pairs` folded into an order-independent sum, and metatables,
+  diffed against `lua5.5`.
+- **Proofs:** `--check-proofs` checks each layout assumption as the program
+  runs:
+  - a generic setter receiving an out-of-type value
+  - a `ref.cast` that would fail where the analysis claimed a single layout
+  - a field claimed non-nil being set to nil
+
+  `test_e2e_proofs_*` runs every fixture that way, as for the existing
+  specializations.
+- **Both levels:** `-O0` keeps today's representation (no layouts), so the
+  `test_e2e_o0_*` loop keeps guarding the fallback.
+
+## Open questions
+
+1. **Points-to precision.** A context-insensitive analysis merges every
+   caller of a helper like `Vec.new`. That is fine when all callers build the
+   same layout, and it loses types when one passes integers and another
+   floats (the field becomes `num`, which is still unboxed). Start
+   insensitive, and use `--count` to show whether it matters.
+2. **Field-type widening at run time instead of eligibility.** Bun moves a
+   property whose store doesn't match to a side object, and keeps the rest of
+   the layout. Here a site with one dynamic string-key store loses its
+   layout entirely. If `--explain` shows that this happens in real programs,
+   a per-table "spilled" bitmask with a guard on typed reads is the next
+   step. It is deliberately not part of phase 1.
+3. **Where the extra hash state goes.** A layout table carries today's base
+   fields (shape, values, array part). If the memory per table matters
+   (vectors allocates millions of short-lived `Vec`s), the base could shrink
+   to one nullable "overflow" reference that is allocated on the first extra
+   key.

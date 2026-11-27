@@ -81,7 +81,17 @@ and parallel GC threads; `wall` is the same run timed by the wall clock
 
 ## Backlog
 
-Nothing open. Every item of the 2026-10-08 list has landed (under Done) or
+**Table layouts** ([note 26](design/26-table-layouts.md), proposed
+2026-11-27). `scripts/count.sh` shows that under 3% of the arithmetic that runs
+is typed on spectralnorm, vectors, oo, nbody, nbody_arr and entities, because
+the operands come out of tables: 37–53M constant-key reads per run on the
+OO-style benchmarks, and 40–128M integer-key reads on the array ones. Every
+store boxes. `bench/micro/field-access.wat` puts a typed struct field at
+0.56 ns per iteration against today's 7.6. The plan is a whole-program
+allocation-site analysis, then layout structs, typed array parts and direct
+method calls, in phases.
+
+Before note 26, every item of the 2026-10-08 list has landed (under Done) or
 was measured and set aside (below), and so has the 2026-10-09 list, which
 took on strings, the last benchmark slower than lua5.5 by the wall clock:
 bench/strings.lua now runs in 0.061 s against lua5.5's 0.068 (0.087 before;
