@@ -284,7 +284,7 @@ the model shines.
 
 The honest ceiling: genuinely *dynamic* float or big-integer code **must** box
 (WasmGC has no way to put a raw `f64`/64-bit int in an `anyref`, and NaN-boxing
-needs linear memory — which this project forbids), and an AOT compiler with no
+needs linear memory, which the output doesn't use yet), and an AOT compiler with no
 deoptimization can't speculate the way a tracing JIT does. Conservative static
 specialization plus a boxed generic fallback is the model's ceiling — and for
 ordinary numeric and call-heavy code, that ceiling is at or below reference Lua.

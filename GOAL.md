@@ -1,5 +1,19 @@
 # Project Goal
 
+> **Direction (2026-11).** The project has split. `main` is now the
+> performance compiler: runtime speed of the emitted code first, with compile
+> time and readability second. The memory-management constraints below (no
+> linear memory, no bundled GC) are loosened on `main` to "the host GC unless
+> a measurement says otherwise"; "no bytecode interpreter" still holds. The
+> original exploratory, didactic mission below continues on the `teaching`
+> branch. See `CLAUDE.md` for the rules in force on each branch.
+>
+> Measured since: running Binaryen's `wasm-opt --closed-world -O3 --gufa` over
+> the output made benchmarks no faster and some slower (fannkuch 0.34→0.55 s,
+> nbody 0.33→0.46 s, oo 0.23→0.27 s). The non-goal below that leaves
+> optimization to `wasm-opt` doesn't hold: V8 is the optimizer, and the shape
+> of the code handed to it is what matters.
+
 ## Mission
 
 Build a clean-room, ahead-of-time **Lua 5.5 → WebAssembly** compiler that

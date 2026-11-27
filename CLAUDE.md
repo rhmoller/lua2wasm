@@ -4,17 +4,31 @@ Ahead-of-time compiler: **Lua 5.5 source → standalone WebAssembly**, written i
 C23. No interpreter, no bytecode VM, no bundled GC. Long-form mission in
 [`GOAL.md`](GOAL.md); full feature matrix in [`README.md`](README.md).
 
-## Hard constraints (never violate)
+## Direction
 
-- **No linear memory.** Every Lua value is a host-GC object: `$LuaString` wraps
-  `(array i8)`, `$LuaTable` is a WasmGC struct, `$LuaClosure` is a struct of
-  `(funcref, upvalues)`. Don't propose a hand-rolled allocator or `memory`.
-- **No bundled garbage collector** — the host's GC owns every value's lifetime.
-- **No bytecode interpreter** — everything is statically lowered to WASM. Code
-  not lowerable at compile time is a compile-time *error*, not a runtime path.
-- Output leans on WasmGC + typed function refs + exception-handling proposals.
-  Lean into the WASM type system (`i31ref`, `rec` groups, `call_ref`,
-  `try_table`), don't work around it.
+`main` is the **performance** compiler. The goal is runtime speed of the emitted
+program, and it uses whatever tricks it takes. Compile time and the compiler's
+readability come second. The clean, didactic version (simplest code, modern wasm
+features showcased, no perf work) lives on the `teaching` branch, which never
+merges back. Fixes to the shared frontend (lexer, parser, `wat2wasm`) can be
+cherry-picked across.
+
+## Constraints
+
+- **No bytecode interpreter** (hard). Everything is statically lowered to WASM.
+  Code not lowerable at compile time is a compile-time *error*, not a runtime path.
+- **Memory management is open** (loosened 2026-11). Today every Lua value is a
+  host-GC object: `$LuaString` wraps `(array i8)`, `$LuaTable` is a WasmGC
+  struct, `$LuaClosure` is a struct of `(funcref, upvalues)`. Linear memory, a
+  hand-rolled allocator, NaN-boxing, or a bundled GC for some or all values are
+  all allowed **when a measurement shows they win** (A/B with `scripts/bench.sh`,
+  wall clock, see `docs/perf-backlog.md`). Keep the WasmGC path where it is
+  as fast.
+- Output leans on WasmGC + typed function refs + exception-handling proposals
+  (`i31ref`, `rec` groups, `call_ref`, `try_table`) as long as they are the fast
+  option. The emitted module must run on shipped engines (Node ≥ 22, current
+  browsers), with no experimental flags beyond what `runtime/host.mjs` already
+  passes.
 
 ## Build & test
 
@@ -54,8 +68,8 @@ Compatibility scorecard over the official Lua suite: `scripts/smoke-official-tes
 
 `scripts/build-wasm.sh` cross-compiles the compiler itself to a freestanding
 `wasm32-unknown-unknown` module with **plain clang + wasm-ld — no Emscripten,
-no wasi-sdk**. It's an ordinary linear-memory wasm (separate concern from the
-"no linear memory" rule, which governs the *Lua programs it emits*). The libc
+no wasi-sdk**. It's an ordinary linear-memory wasm, a separate concern from how
+the *Lua programs it emits* manage memory. The libc
 it needs is hand-rolled in `src/freestanding/` (mem/str/ctype, an explicit
 free-list allocator, a `vsnprintf` whose `%g` matches glibc, the vendored David
 Gay `dtoa.c` for `strtod`/`%.17g`, and the Wasm-EH `setjmp/longjmp` support
