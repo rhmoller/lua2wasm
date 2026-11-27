@@ -2672,6 +2672,59 @@ int layout_call_target(const CG *c, const Expr *call, int *maybe_nil) {
     return L->a.calls_to[i].func;
 }
 
+/* The tables `t` can be, as allocation sites, in the current function (an
+ * AV with only site bits and maybe nil); 0 when it may be anything else. */
+static int tables_only(const CG *c, const Expr *t, AV *out) {
+    Layouts *L = c->lay;
+    if (!L || !L->analyzed) return 0;
+    A *a = &L->a;
+    int saved = a->cur_fn;
+    a->cur_fn = c->cur_func_idx;
+    AV v = copy(a, eval(a, t));
+    a->cur_fn = saved;
+    if (v.prim & ~P_NIL) return 0;
+    for (int i = a->ns; i < a->ns + a->nf + a->nb; i++)
+        if (bit(&v, i)) return 0;
+    *out = v;
+    return 1;
+}
+
+int layout_elems_numeric(const CG *c, const Expr *t) {
+    AV v;
+    if (!tables_only(c, t, &v)) return 0;
+    A *a = &c->lay->a;
+    int any_float = 0, any = 0;
+    for (int s = 0; s < a->ns; s++) {
+        if (!bit(&v, s)) continue;
+        if (a->sites[s].escaped) return 0;
+        AV el = node(a, a->sites[s].elems);
+        if ((el.prim & ~(P_NUM | P_NIL)) || has_tables(a, el)) return 0;
+        for (int i = a->ns; i < a->ns + a->nf + a->nb; i++)
+            if (bit(&el, i)) return 0;
+        any_float |= (el.prim & P_FLOAT) != 0;
+        any = 1;
+    }
+    arena_reset(a);
+    return any && any_float;
+}
+
+int layout_may_alias(const CG *c, const Expr *t1, const Expr *t2) {
+    AV v1, v2;
+    if (!tables_only(c, t1, &v1)) return 1;
+    AV keep = v1; /* tables_only's next eval may reuse the arena: copy the bits first */
+    int n = c->lay->a.ns;
+    unsigned char *bits = xcalloc((size_t)n + 1, 1);
+    for (int s = 0; s < n; s++) bits[s] = (unsigned char)bit(&keep, s);
+    int alias = 1;
+    if (tables_only(c, t2, &v2)) {
+        alias = 0;
+        for (int s = 0; s < n && !alias; s++) alias = bits[s] && bit(&v2, s);
+    }
+    free(bits);
+    arena_reset(&c->lay->a);
+    return alias;
+}
+
 int layout_call_raw(const CG *c, const Expr *call) {
     const Layouts *L = c->lay;
     if (!L || !L->analyzed) return 0;

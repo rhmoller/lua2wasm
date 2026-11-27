@@ -207,6 +207,22 @@ void pc_clo_close(CG *c, int line, const LuaFunc *K, int depth) {
     emit_linef(c, depth, "(global.get $clo%d) %s)\n", K->func_idx, mb);
 }
 
+/* `(call $pc_spec_get <table> <key>` ... the rest: a speculated read past
+ * its loop's boundary was checked there; it must still be a float in the
+ * table's array part. */
+void pc_spec_close(CG *c, int line, int depth) {
+    if (!pc_once(c, "$pc_spec_get"))
+        wat_append(&c->pc_defs, "  (func $pc_spec_get (param $t anyref) (param $k i64) (param $msg anyref) (result f64)\n"
+                                "    (if (i32.eqz (call $spec_valid (local.get $t) (local.get $k)))\n"
+                                "      (then (call $proof_failed (local.get $msg))))\n"
+                                "    (call $spec_f_get (local.get $t) (local.get $k)))\n");
+    char what[160], mb[160];
+    snprintf(what, sizeof what, "lua2wasm --check-proofs: %s:%d: an element checked as a float is no longer one\n",
+             c->src_name, line);
+    pc_str(c, what, mb, sizeof mb);
+    emit_linef(c, depth, "%s)\n", mb);
+}
+
 /* `(call $pc_len_raw <operand>` ... the rest: the message if the operand of
  * a `#` proved raw (layout.c, prove_len) is neither a string nor a table
  * without a metatable. */

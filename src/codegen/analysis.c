@@ -117,7 +117,7 @@ int expr_is_float(CG *c, const Expr *e) {
         /* a float field (note 26); in a float version, an int-or-float one
          * too (its counter says no table holds an integer there) */
         int k = layout_read(c, e, NULL, NULL);
-        return k == LK_FLOAT || (k == LK_NUM && c->fview);
+        return k == LK_FLOAT || (k == LK_NUM && c->fview) || (c->fview && spec_read(c, e));
     }
     default: return 0;
     }

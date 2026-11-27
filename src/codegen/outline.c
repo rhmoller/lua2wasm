@@ -29,6 +29,7 @@
  * engine's switch to optimized code takes effect within a fraction of a
  * millisecond. Tests set it to 1, so every iteration suspends and resumes. */
 int codegen_loop_chunk = 1 << 16;
+int codegen_spec_fail = 0;
 
 /* The most wasm values a loop's state may take; beyond it, the loop stays
  * inline (engines cap a function's parameters and results at 1000). */

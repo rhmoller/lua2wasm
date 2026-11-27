@@ -760,6 +760,11 @@ static void emit_for_num_int(CG *c, const Stmt *s, int label, int depth) {
     snprintf(var, sizeof var, "(local.get $L%d)", slot);
     snprintf(stop, sizeof stop, "(local.get $ifor_stop_%d)", fd);
     snprintf(next, sizeof next, "(local.get $ifor_next_%d)", fd);
+    /* resuming (a restartable version's generic loop): the counter, limit
+     * and step are set already */
+    int resume = c->for_resume;
+    c->for_resume = 0;
+    if (resume) goto loop;
     ol_init_open(c, s, depth);
     emit_linef(c, depth, "(local.set $L%d\n", slot);
     emit_int_expr(c, s->as.for_num.start, depth + 1);
@@ -787,10 +792,11 @@ static void emit_for_num_int(CG *c, const Stmt *s, int label, int depth) {
         emit_linef(c, depth, "(local.set $ifor_stop_%d)\n", fd);
     }
     ol_init_close(c, s, depth);
+loop:;
     /* Directly inside an outlined loop, a loop with more iterations to go
      * than the outlined function's budget continues in a function of its
      * own, resumed past this setup (outline.c, ol_nested_candidate). */
-    int nested = codegen_loop_chunk > 0 && ol_nested_candidate(c, s);
+    int nested = !resume && codegen_loop_chunk > 0 && ol_nested_candidate(c, s);
     if (nested) {
         /* |stop - start| > the budget, unsigned: d + B > 2B */
         char skip[48] = "(i32.const 1)";
@@ -1015,6 +1021,212 @@ static void fv_kill_stmt(const Stmt *s, void *ctx) {
     }
 }
 
+/* ----- restartable float versions: speculated element reads -----
+ * A float version can also read array elements as floats: `bj[1]` where the
+ * analysis says bj's elements are numbers (layout_elems_numeric), checked
+ * at run time ($spec_f: a table, the index in its array part, a float
+ * there). A failed check runs the iteration again in the generic version,
+ * which then finishes the loop. That is sound only while nothing the
+ * iteration did is visible: so every check comes before the body's first
+ * statement with an effect (a store, an assignment to a local from outside
+ * the loop, a call statement), the boundary. A read past it is checked at
+ * the boundary instead (hoisted), when its table and index are variables
+ * the rest of the iteration doesn't assign and it isn't in a nested loop:
+ * past the boundary the version stores only floats into tables such reads
+ * can be (spec_stores_ok) and runs no user code, so a checked element
+ * stays a float until the iteration ends. */
+static int spec_qualifies(CG *c, const Expr *e) {
+    if (e->kind != EXPR_INDEX) return 0;
+    const Expr *k = e->as.index.key;
+    if (k->kind == EXPR_STRING || !expr_is_int(c, k)) return 0;
+    if (layout_read(c, e, NULL, NULL) >= 0) return 0; /* a layout field */
+    return layout_elems_numeric(c, e->as.index.table);
+}
+
+typedef struct {
+    const unsigned char *decl; /* slots declared inside the loop */
+    int nl, effect;
+} SpecEffect;
+static void spec_effect_block(const Block *b, void *ctx);
+static void spec_effect_stmt(const Stmt *s, SpecEffect *x) {
+    switch (s->kind) {
+    case STMT_ASSIGN:
+        for (int i = 0; i < s->as.assign.n_targets; i++) {
+            const AssignTarget *t = &s->as.assign.targets[i];
+            int idx = t->as.var.idx;
+            if (t->kind != TGT_VAR || t->as.var.kind != VAR_LOCAL || idx < 0 || idx >= x->nl || !x->decl[idx])
+                x->effect = 1;
+        }
+        break;
+    case STMT_EXPR:
+    case STMT_GLOBAL:
+    case STMT_GOTO:
+    case STMT_LABEL: x->effect = 1; break;
+    default: break;
+    }
+    for_each_nested_block(s, spec_effect_block, x);
+}
+static void spec_effect_block(const Block *b, void *ctx) {
+    for (size_t i = 0; i < b->count; i++) spec_effect_stmt(b->items[i], ctx);
+}
+
+typedef struct {
+    CG *c;
+    SpecLoop *sp;
+    int cap;
+    unsigned char *late;    /* locals declared or assigned at or past the boundary */
+    unsigned char *late_up; /* upvalues assigned there */
+    int nl, n_up, after, loops;
+} SpecScan;
+static void spec_late_stmt(const Stmt *s, void *ctx) {
+    SpecScan *x = ctx;
+    if (s->kind == STMT_ASSIGN)
+        for (int i = 0; i < s->as.assign.n_targets; i++) {
+            const AssignTarget *t = &s->as.assign.targets[i];
+            if (t->kind != TGT_VAR) continue;
+            if (t->as.var.kind == VAR_LOCAL && t->as.var.idx >= 0 && t->as.var.idx < x->nl) x->late[t->as.var.idx] = 1;
+            if (t->as.var.kind == VAR_UPVAL && t->as.var.idx >= 0 && t->as.var.idx < x->n_up)
+                x->late_up[t->as.var.idx] = 1;
+        }
+    if (s->kind == STMT_LOCAL)
+        for (int i = 0; i < s->as.local.n_names; i++)
+            if (s->as.local.local_idxs[i] >= 0 && s->as.local.local_idxs[i] < x->nl) x->late[s->as.local.local_idxs[i]] = 1;
+}
+/* A variable whose value at the boundary is still its value at the read. */
+static int spec_steady(const SpecScan *x, const Expr *v) {
+    if (v->kind == EXPR_INT) return 1;
+    if (v->kind != EXPR_VAR) return 0;
+    if (v->as.var.kind == VAR_LOCAL) return v->as.var.idx >= 0 && v->as.var.idx < x->nl && !x->late[v->as.var.idx];
+    if (v->as.var.kind == VAR_UPVAL) return v->as.var.idx >= 0 && v->as.var.idx < x->n_up && !x->late_up[v->as.var.idx];
+    return 0;
+}
+static void spec_expr(const Expr *e, void *ctx) {
+    SpecScan *x = ctx;
+    if (spec_qualifies(x->c, e)) {
+        int hoist = x->after;
+        if (!hoist || (x->loops == 0 && spec_steady(x, e->as.index.table) && spec_steady(x, e->as.index.key))) {
+            SpecLoop *sp = x->sp;
+            if (sp->n_reads == x->cap) {
+                x->cap = x->cap ? x->cap * 2 : 16;
+                sp->reads = xrealloc(sp->reads, sizeof(Expr *) * (size_t)x->cap);
+                sp->hoist = xrealloc(sp->hoist, (size_t)x->cap);
+            }
+            sp->reads[sp->n_reads] = e;
+            sp->hoist[sp->n_reads++] = (unsigned char)hoist;
+            return; /* its table and key are variables or constants */
+        }
+    }
+    for_each_subexpr(e, spec_expr, ctx);
+}
+static void spec_scan_block(const Block *b, void *ctx);
+static void spec_scan_stmt(const Stmt *s, SpecScan *x) {
+    int loop = s->kind == STMT_WHILE || s->kind == STMT_REPEAT || s->kind == STMT_FOR_NUM || s->kind == STMT_FOR_GEN;
+    x->loops += loop;
+    for_each_own_expr(s, spec_expr, x);
+    for_each_nested_block(s, spec_scan_block, x);
+    x->loops -= loop;
+}
+static void spec_scan_block(const Block *b, void *ctx) {
+    for (size_t i = 0; i < b->count; i++) spec_scan_stmt(b->items[i], ctx);
+}
+
+/* The speculated reads of loop `s` (a numeric for), into *sp; 0 when none. */
+static int spec_build(CG *c, const Stmt *s, const unsigned char *decl, SpecLoop *sp) {
+    const Block *body = &s->as.for_num.body;
+    int nl = c->cur_n_locals;
+    SpecEffect fx = {decl, nl, 0};
+    size_t b = 0;
+    for (; b < body->count; b++) {
+        spec_effect_stmt(body->items[b], &fx);
+        if (fx.effect) break;
+    }
+    *sp = (SpecLoop){.body = body, .boundary = b < body->count ? body->items[b] : NULL};
+    SpecScan x = {.c = c, .sp = sp, .late = xcalloc((size_t)nl + 1, 1), .nl = nl};
+    x.n_up = c->cur_func_idx >= 0 ? c->pr->funcs.items[c->cur_func_idx]->n_upvalues : 0;
+    x.late_up = xcalloc((size_t)x.n_up + 1, 1);
+    for (size_t i = b; i < body->count; i++) /* the statement and those nested in it */
+        walk_stmts(&(Block){.items = (Stmt **)&body->items[i], .count = 1}, spec_late_stmt, &x);
+    for (size_t i = 0; i < body->count; i++) {
+        x.after = i >= b;
+        spec_scan_stmt(body->items[i], &x);
+    }
+    free(x.late);
+    free(x.late_up);
+    if (!sp->n_reads) {
+        free(sp->reads);
+        free(sp->hoist);
+        return 0;
+    }
+    return 1;
+}
+
+/* Every integer-key store in the loop keeps a speculated read's element a
+ * float: it stores a float (in the view), or into a table no such read can
+ * be. */
+typedef struct {
+    CG *c;
+    const SpecLoop *sp;
+    int ok;
+} SpecStores;
+static void spec_store_stmt(const Stmt *s, void *ctx) {
+    SpecStores *x = ctx;
+    if (s->kind != STMT_ASSIGN || !x->ok) return;
+    int n = s->as.assign.n_targets, single = s->as.assign.n_values == n;
+    for (int i = 0; i < n; i++) {
+        const AssignTarget *t = &s->as.assign.targets[i];
+        if (t->kind != TGT_INDEX || t->as.index.key->kind == EXPR_STRING) continue;
+        if (single && expr_is_float(x->c, s->as.assign.values[i])) continue;
+        for (int r = 0; r < x->sp->n_reads && x->ok; r++)
+            if (layout_may_alias(x->c, t->as.index.table, x->sp->reads[r]->as.index.table)) x->ok = 0;
+    }
+}
+static int spec_stores_ok(CG *c, const Stmt *s, const SpecLoop *sp) {
+    SpecStores x = {c, sp, 1};
+    walk_stmts(&s->as.for_num.body, spec_store_stmt, &x);
+    return x.ok;
+}
+
+int spec_read(const CG *c, const Expr *e) {
+    if (!c->spec || e->kind != EXPR_INDEX) return 0;
+    for (int i = 0; i < c->spec->n_reads; i++)
+        if (c->spec->reads[i] == e) return 1;
+    return 0;
+}
+
+void emit_spec_read(CG *c, const Expr *e, int depth) {
+    SpecLoop *sp = c->spec;
+    int i = 0;
+    while (sp->reads[i] != e) i++;
+    if (sp->hoist[i] && sp->hoisted) { /* checked at the boundary */
+        emit_line(c, depth, c->check ? "(call $pc_spec_get\n" : "(call $spec_f_get\n");
+        emit_expr(c, e->as.index.table, depth + 1);
+        emit_int_expr(c, e->as.index.key, depth + 1);
+        if (c->check) pc_spec_close(c, e->line, depth + 1);
+        else emit_line(c, depth, ")\n");
+        return;
+    }
+    emit_line(c, depth, "(block (result f64)\n");
+    emit_line(c, depth + 1, "(call $spec_f\n");
+    emit_expr(c, e->as.index.table, depth + 2);
+    emit_int_expr(c, e->as.index.key, depth + 2);
+    emit_line(c, depth + 1, ")\n");
+    emit_linef(c, depth + 1, "i32.eqz\n");
+    emit_linef(c, depth + 1, "br_if $sr_%d)\n", sp->label); /* run the iteration again, generically */
+}
+
+/* At the boundary: check every read past it. */
+static void emit_spec_boundary(CG *c, int depth) {
+    SpecLoop *sp = c->spec;
+    for (int i = 0; i < sp->n_reads; i++) {
+        if (!sp->hoist[i]) continue;
+        emit_linef(c, depth, "(br_if $sr_%d (i32.eqz (call $spec_f_ok\n", sp->label);
+        emit_expr(c, sp->reads[i]->as.index.table, depth + 1);
+        emit_int_expr(c, sp->reads[i]->as.index.key, depth + 1);
+        emit_line(c, depth, ")))\n");
+    }
+    sp->hoisted = 1;
+}
+
 enum { FV_MAX = 64 };
 
 /* Emit loop `s` with a float version in front of it, through `plain` (the
@@ -1030,21 +1242,41 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
     FvScan sc = {c, ref, decl};
     fv_stmt(s, &sc);
     walk_stmts(&s->as.for_num.body, fv_stmt, &sc);
+    unsigned char *refs = xcalloc((size_t)nl + 1, 1);
+    memcpy(refs, ref, (size_t)nl);
+    /* speculated element reads: a numeric for with an integer counter,
+     * whose generic version can resume at any iteration */
+    SpecLoop sp = {0};
+    int spec = s->kind == STMT_FOR_NUM && slot_is_int(c, s->as.for_num.local_idx) &&
+               !(codegen_loop_chunk > 0 && ol_nested_candidate(c, s)) && spec_build(c, s, decl, &sp);
     /* the view: every maybe-typed slot the loop uses, less those a store
-     * in it gives something else than a float (to a fixpoint) */
+     * in it gives something else than a float (to a fixpoint); without the
+     * speculated reads if some store could break them */
     unsigned char *view = ref;
-    c->fview = view;
-    FvKill k = {c, view, 1};
-    while (k.dropped) {
-        k.dropped = 0;
-        fv_kill_stmt(s, &k);
-        walk_stmts(&s->as.for_num.body, fv_kill_stmt, &k);
+    for (int pass = 0; pass < 2; pass++) {
+        memcpy(view, refs, (size_t)nl);
+        c->fview = view;
+        c->spec = spec ? &sp : NULL;
+        FvKill k = {c, view, 1};
+        while (k.dropped) {
+            k.dropped = 0;
+            fv_kill_stmt(s, &k);
+            walk_stmts(&s->as.for_num.body, fv_kill_stmt, &k);
+        }
+        if (!spec || spec_stores_ok(c, s, &sp)) break;
+        spec = 0;
     }
+    free(refs);
     int any = 0, ok = 1;
     for (int i = 0; i < nl; i++) any |= view[i];
     for (int i = 0; i < n_stores && ok; i++) ok = expr_is_float(c, stores[i]);
     c->fview = NULL;
-    if (!ok || (!any && n == 0)) {
+    c->spec = NULL;
+    if (!ok || (!any && n == 0 && !spec)) {
+        if (spec) {
+            free(sp.reads);
+            free(sp.hoist);
+        }
         free(ref);
         free(decl);
         return 0;
@@ -1056,15 +1288,30 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
     c->w = &scratch;
     c->fview = view;
     c->fv_abort = 0;
-    plain(c, s, depth + 2);
+    if (spec) {
+        sp.label = c->next_label++;
+        sp.hoisted = 0;
+        c->spec = &sp;
+    }
+    plain(c, s, depth + (spec ? 4 : 2));
     c->fview = NULL;
+    c->spec = NULL;
     c->w = w;
     if (c->fv_abort || !c->ok) {
         c->fv_abort = 0;
         wat_free(&scratch);
+        if (spec) {
+            free(sp.reads);
+            free(sp.hoist);
+        }
         free(ref);
         free(decl);
         return 0;
+    }
+    if (spec) { /* $sv: done; $sr: an iteration to run again (generically) */
+        emit_linef(c, depth, "(block $sv_%d\n", sp.label);
+        emit_linef(c, depth + 1, "(block $sr_%d\n", sp.label);
+        depth += 2;
     }
     emit_line(c, depth, "(if (i32.and\n");
     emit_indent(c, depth + 1);
@@ -1087,10 +1334,21 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
     wat_append(c->w, ")\n");
     emit_line(c, depth + 1, "(then\n");
     wat_append(c->w, wat_cstr(&scratch));
+    if (spec) emit_linef(c, depth + 2, "(br $sv_%d)\n", sp.label);
     emit_line(c, depth + 1, ")\n");
     emit_line(c, depth + 1, "(else\n");
     plain(c, s, depth + 2);
     emit_line(c, depth + 1, "))\n");
+    if (spec) {
+        emit_linef(c, depth, "(br $sv_%d)\n", sp.label);
+        emit_line(c, depth - 1, ")\n"); /* $sr: the generic loop, from the current iteration */
+        c->for_resume = 1;
+        plain(c, s, depth - 1);
+        c->for_resume = 0;
+        emit_line(c, depth - 2, ")\n");
+        free(sp.reads);
+        free(sp.hoist);
+    }
     wat_free(&scratch);
     free(ref);
     free(decl);
@@ -1663,7 +1921,10 @@ static void emit_block_stmts(CG *c, const Block *b, int depth) {
         }
     }
     if (!has_labels) {
-        for (size_t i = 0; i < b->count; i++) emit_stmt(c, b->items[i], depth);
+        for (size_t i = 0; i < b->count; i++) {
+            if (c->spec && b == c->spec->body && b->items[i] == c->spec->boundary) emit_spec_boundary(c, depth);
+            emit_stmt(c, b->items[i], depth);
+        }
         return;
     }
 

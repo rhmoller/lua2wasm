@@ -30,6 +30,9 @@
  * src/codegen/outline.c); 0 keeps such loops inline. A tuning and testing
  * knob: the CLI's --loop-chunk=N sets it. */
 extern int codegen_loop_chunk;
+/* Testing: every Nth speculated element read fails, so the loop restarts
+ * its iteration in the generic version (0: never). */
+extern int codegen_spec_fail;
 
 /* --explain: when `mode` is set, codegen_module appends to `out` a report of
  * the operations, calls and global reads that took a slow path, grouped by

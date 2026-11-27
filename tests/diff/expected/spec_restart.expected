@@ -1,0 +1,22 @@
+floats	true	22.75	22.999999999999996	8.0
+int first	true	24.0	22.999999999999996	8.0
+int mid	true	46.75	22.999999999999996	8.0
+int last	true	22.75	22.999999999999996	8.0
+int late	true	22.75	17.5	8.0
+short row	false	err		7.5
+hole	false	err		7.5
+past end	false	err		nil
+floats	true	22.75	22.999999999999996	8.0
+int first	true	24.0	22.999999999999996	8.0
+int mid	true	46.75	22.999999999999996	8.0
+int last	true	22.75	22.999999999999996	8.0
+int late	true	22.75	17.5	8.0
+short row	false	err		7.5
+hole	false	err		7.5
+past end	false	err		nil
+string	true	5.75
+not table	false
+8	0	8	0.0
+7.5	5
+8.0	5
+33.0	33.0

@@ -282,6 +282,11 @@ typedef struct {
     WatBuilder ol_pending;
     unsigned char *run_once; /* by func_idx: the function provably runs at most once */
     unsigned char *clo_once; /* by func_idx: at most one closure of it is ever made (compute_closure_once) */
+    /* A restartable float version being emitted (stmt.c, SpecLoop): its
+     * speculated element reads; NULL otherwise. for_resume: the next numeric
+     * for continues from its counter's current value, its setup done. */
+    struct SpecLoop *spec;
+    int for_resume;
     /* Int boxes (analysis.c, compute_ibox): captured locals held in an $IBox,
      * by slot — ibox_fn[func_idx] for a function, ibox_main for the main
      * chunk. NULL until computed (signature inference runs without them). */
@@ -641,6 +646,24 @@ int layout_metamethod(const CG *c, const Expr *e, int *table_rhs, int *nilable);
  * lookup runs no code: present keys and __index tables only, the receiver
  * never anything but those tables or nil (which raises). */
 int layout_call_raw(const CG *c, const Expr *call);
+/* Speculated element reads (stmt.c, restartable float versions): `t` is
+ * always a table (or nil) whose array elements, per the analysis, are only
+ * numbers (or nil), floats among them. */
+int layout_elems_numeric(const CG *c, const Expr *t);
+/* May `t1` and `t2` be the same table? (1 when the analysis can't tell.) */
+int layout_may_alias(const CG *c, const Expr *t1, const Expr *t2);
+/* A restartable float version's speculated element reads (stmt.c). */
+typedef struct SpecLoop {
+    const Expr **reads;   /* t[k] read as floats: in the view, expr_is_float */
+    unsigned char *hoist; /* [n_reads]: past the boundary, checked at it */
+    int n_reads;
+    const Block *body;    /* the loop's body */
+    const Stmt *boundary; /* its first statement with an effect (NULL: none) */
+    int hoisted;          /* emitting past the boundary */
+    int label;            /* $sr_<label>: a failed check's target */
+} SpecLoop;
+int spec_read(const CG *c, const Expr *e);
+void emit_spec_read(CG *c, const Expr *e, int depth);
 const char *binop_event(BinOp op); /* "__add", ...; NULL for and / or */
 /* `#x` that can't call __len (x always a string, or a table that never has
  * a metatable): its result is the raw length, an integer. */
@@ -712,6 +735,7 @@ const char *pc_msg(CG *c, int line, const char *what, char *buf, size_t cap);
 void pc_fid_close(CG *c, int line, const LuaFunc *K, int depth);
 void pc_len_raw_close(CG *c, int line, int depth);
 void pc_clo_close(CG *c, int line, const LuaFunc *K, int depth);
+void pc_spec_close(CG *c, int line, int depth);
 /* A fixed --check-proofs message, as a string constant expression. */
 const char *pc_static_msg(CG *c, const char *text, char *buf, size_t cap);
 const char *pc_helper(CG *c, const char *name, const char *ta, const char *tb, const char *rt, const char *native,

@@ -192,3 +192,4 @@ pass	index_chain_cache	the __index chain cache sees every change to the chain at
 pass	cell_params	int-or-float parameters passed as maybe cells, and unboxed constructor fields
 pass	phase_reads_chains	C.__add = C.add continues the init phase; a:f():g() calls each method directly
 pass	closure_once	callees taken from the global of a closure made at most once; loops, goto, repeated builders, __index functions
+pass	spec_restart	restartable float versions: speculated element reads, every way a check fails

@@ -1269,6 +1269,8 @@ int codegen_module(const ParseResult *pr, const char *src_name,
 
     wat_append(out, "(module\n");
     wat_append(out, PRELUDE);
+    /* --spec-fail=N: every Nth speculated read fails (index.wat, $spec_f) */
+    wat_appendf(out, "  (global $g_spec_every i32 (i32.const %d))\n", codegen_spec_fail);
     if (c.check) { /* the trap for a value the layout analysis missed (tables.wat) */
         const char *msg = slab_ref("lua2wasm --check-proofs: an unpredicted value reached a layout field\n");
         wat_appendf(out, "  (func $layout_mismatch\n    (call $proof_failed (call $lit %s)))\n", msg);

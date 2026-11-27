@@ -621,6 +621,67 @@
   ;; codegen probes the array part inline and calls $lua_index_ik_slow). A
   ;; value present in the array part returns directly, with no key boxing;
   ;; everything else takes $lua_index_ik_slow.
+  ;; Speculated element reads (src/codegen/stmt.c, restartable versions of
+  ;; loops): t[k] as a float when t is a table whose array part holds one at
+  ;; k; else the loop runs the iteration again in its generic version. A
+  ;; check leaves the element unboxed (the $g_fmark marker and the f64 in
+  ;; $farr, as the unboxed writers store it), so a read the check covers is
+  ;; one $farr load ($spec_f_get). $g_spec_every (codegen's --spec-fail=N,
+  ;; for testing) makes every Nth check fail anyway.
+  (global $g_spec_n (mut i32) (i32.const 0))
+  (func $spec_inject (result i32)
+    (global.set $g_spec_n (i32.add (global.get $g_spec_n) (i32.const 1)))
+    (if (i32.ge_u (global.get $g_spec_n) (global.get $g_spec_every))
+      (then (global.set $g_spec_n (i32.const 0)) (return (i32.const 1))))
+    (i32.const 0))
+  ;; Is t[k] a float in t's array part? Unboxes a boxed one in place.
+  (func $spec_norm (param $tv anyref) (param $k i64) (result i32)
+    (local $t (ref $LuaTable)) (local $i i32) (local $v anyref)
+    (if (i32.eqz (ref.test (ref $LuaTable) (local.get $tv))) (then (return (i32.const 0))))
+    (local.set $t (ref.cast (ref $LuaTable) (local.get $tv)))
+    ;; 1 <= k <= alen
+    (if (i64.ge_u (i64.sub (local.get $k) (i64.const 1)) (i64.extend_i32_u (struct.get $LuaTable $alen (local.get $t))))
+      (then (return (i32.const 0))))
+    (local.set $i (i32.wrap_i64 (i64.sub (local.get $k) (i64.const 1))))
+    (local.set $v (array.get $TArr (ref.as_non_null (struct.get $LuaTable $arr (local.get $t))) (local.get $i)))
+    (if (ref.test (ref $FMark) (local.get $v)) (then (return (i32.const 1))))
+    (if (i32.eqz (ref.test (ref $LuaFloat) (local.get $v))) (then (return (i32.const 0))))
+    (array.set $FArr (call $farr_ensure (local.get $t)) (local.get $i)
+      (struct.get $LuaFloat $v (ref.cast (ref $LuaFloat) (local.get $v))))
+    (array.set $TArr (ref.as_non_null (struct.get $LuaTable $arr (local.get $t))) (local.get $i) (global.get $g_fmark))
+    (i32.const 1))
+  (func $spec_f_ok (param $tv anyref) (param $k i64) (result i32)
+    (if (global.get $g_spec_every) (then (if (call $spec_inject) (then (return (i32.const 0))))))
+    (call $spec_norm (local.get $tv) (local.get $k)))
+  (func $spec_f (param $tv anyref) (param $k i64) (result f64 i32)
+    (local $t (ref $LuaTable)) (local $i i32)
+    (if (global.get $g_spec_every) (then (if (call $spec_inject) (then (return (f64.const 0) (i32.const 0))))))
+    (block $slow
+      (br_if $slow (i32.eqz (ref.test (ref $LuaTable) (local.get $tv))))
+      (local.set $t (ref.cast (ref $LuaTable) (local.get $tv)))
+      (br_if $slow (i64.ge_u (i64.sub (local.get $k) (i64.const 1))
+                             (i64.extend_i32_u (struct.get $LuaTable $alen (local.get $t)))))
+      (local.set $i (i32.wrap_i64 (i64.sub (local.get $k) (i64.const 1))))
+      (br_if $slow (i32.eqz (ref.test (ref $FMark)
+        (array.get $TArr (ref.as_non_null (struct.get $LuaTable $arr (local.get $t))) (local.get $i)))))
+      (return (array.get $FArr (ref.as_non_null (struct.get $LuaTable $farr (local.get $t))) (local.get $i))
+              (i32.const 1)))
+    (if (call $spec_norm (local.get $tv) (local.get $k))
+      (then (return (call $spec_f_get (local.get $tv) (local.get $k)) (i32.const 1))))
+    (f64.const 0) (i32.const 0))
+  ;; A read a check covers: an unboxed float in t's array part.
+  (func $spec_f_get (param $tv anyref) (param $k i64) (result f64)
+    (array.get $FArr (ref.as_non_null (struct.get $LuaTable $farr (ref.cast (ref $LuaTable) (local.get $tv))))
+                     (i32.wrap_i64 (i64.sub (local.get $k) (i64.const 1)))))
+  ;; --check-proofs: is that so?
+  (func $spec_valid (param $tv anyref) (param $k i64) (result i32)
+    (local $t (ref $LuaTable))
+    (if (i32.eqz (ref.test (ref $LuaTable) (local.get $tv))) (then (return (i32.const 0))))
+    (local.set $t (ref.cast (ref $LuaTable) (local.get $tv)))
+    (if (i64.ge_u (i64.sub (local.get $k) (i64.const 1)) (i64.extend_i32_u (struct.get $LuaTable $alen (local.get $t))))
+      (then (return (i32.const 0))))
+    (ref.test (ref $FMark) (array.get $TArr (ref.as_non_null (struct.get $LuaTable $arr (local.get $t)))
+                                            (i32.wrap_i64 (i64.sub (local.get $k) (i64.const 1))))))
   (func $lua_index_ik (param $tv anyref) (param $k i64) (param $line i32) (result anyref)
     (local $t (ref $LuaTable)) (local $v anyref)
     (if (ref.test (ref $LuaTable) (local.get $tv))

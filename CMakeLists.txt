@@ -439,6 +439,16 @@ add_test(
             ${CMAKE_SOURCE_DIR}
             ${CMAKE_BINARY_DIR}
 )
+# Restartable versions of loops (stmt.c, SpecLoop): every other speculated
+# check fails, so each such loop restarts iterations in its generic version.
+add_test(
+    NAME test_diff_reference_specfail
+    COMMAND ${CMAKE_COMMAND} -E env L2W_FLAGS=--spec-fail=2 DIFF_WORK_DIR=${CMAKE_BINARY_DIR}/diff_specfail
+            bash ${CMAKE_SOURCE_DIR}/scripts/diff-test.sh
+            $<TARGET_FILE:lua2wasm>
+            ${CMAKE_SOURCE_DIR}
+            ${CMAKE_BINARY_DIR}
+)
 add_test(
     NAME test_check_proofs
     COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_check_proofs.sh

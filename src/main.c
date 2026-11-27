@@ -182,6 +182,9 @@ int main(int argc, char **argv) {
             codegen_check_proofs = 2;
         } else if (strcmp(argv[i], "--no-dce") == 0) {
             no_dce = 1;
+        } else if (strncmp(argv[i], "--spec-fail=", 12) == 0) {
+            /* Testing: every Nth speculated element read fails (restarts). */
+            codegen_spec_fail = atoi(argv[i] + 12);
         } else if (strncmp(argv[i], "--loop-chunk=", 13) == 0) {
             /* Testing/tuning: iterations per call of an outlined loop. */
             codegen_loop_chunk = atoi(argv[i] + 13);
