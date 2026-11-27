@@ -382,12 +382,20 @@ static MunitResult test_direct_method_calls(const MunitParameter params[], void 
 }
 
 /* type() returns preallocated name strings, and a literal type name in the
- * program is that same object, so `type(x) == "number"` needs no allocation
- * and compares by identity. */
+ * program is that same object, so comparing a kept name needs no allocation
+ * and compares by identity; `type(x) == "number"` itself never makes one. */
 static MunitResult test_type_names_shared(const MunitParameter params[], void *fixture) {
     (void)params; (void)fixture;
+    /* `type(x) == "name"` itself is a direct test of x, with no name at all */
     char *m = main_func_wat("local x = 1\n"
                             "print(type(x) == \"number\", type(x) == \"table\")\n");
+    munit_assert_not_null(strstr(m, "$type_is"));
+    munit_assert_null(strstr(m, "$builtin_type"));
+    free(m);
+    /* a name kept and compared later is the shared constant */
+    m = main_func_wat("local x = 1\n"
+                      "local n = type(x)\n"
+                      "print(n == \"number\", n == \"table\")\n");
     munit_assert_not_null(strstr(m, "$g_tname_number"));
     munit_assert_not_null(strstr(m, "$g_tname_table"));
     free(m);

@@ -1,0 +1,9 @@
+lua2wasm --dump-layouts: tests/layout/narrow.lua
+site 5: no layout, an empty constructor
+site 7: layout L1
+  metatable: table(5)
+layout L1, from site 7
+  x: integer|float [num]
+  y: integer [int]
+function 7(x: integer|float, y: integer) -> table(7)
+function 8(a: table(7), k: integer|table(7)) -> table(7)

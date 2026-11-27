@@ -102,6 +102,19 @@
     (if (ref.test (ref $LuaTable) (local.get $v)) (then (return (global.get $g_tname_table))))
     (global.get $g_tname_function))
 
+  ;; `type(v) == name` without the name (src/codegen/expr.c, emit_type_test):
+  ;; $kind 0 nil, 1 boolean, 2 number, 3 string, 4 table, 5 function — the
+  ;; tests $basic_type_name makes.
+  (func $type_is (param $v anyref) (param $kind i32) (result i32)
+    (block $b5 (block $b4 (block $b3 (block $b2 (block $b1 (block $b0
+      (br_table $b0 $b1 $b2 $b3 $b4 $b5 (local.get $kind)))
+      (return (ref.is_null (local.get $v))))
+      (return (ref.test (ref $LuaBool) (local.get $v))))
+      (return (i32.or (call $is_int (local.get $v)) (call $is_float (local.get $v)))))
+      (return (ref.test (ref $LuaString) (local.get $v))))
+      (return (ref.test (ref $LuaTable) (local.get $v))))
+    (ref.test (ref $LuaClosure) (local.get $v)))
+
   ;; Like $basic_type_bytes, but a table whose metatable carries a string
   ;; __name field uses that name instead — matching reference Lua's
   ;; luaT_objtypename (used by tostring and type-aware error messages).

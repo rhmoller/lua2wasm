@@ -405,7 +405,54 @@ static void emit_cmp_i32_in(CG *c, const Expr *e, int depth, CmpKind kind) {
 
 /* Emit `e` as an i32 truthiness (0/1). A numeric comparison becomes a direct
  * iXX/fXX compare, skipping the boxed boolean and $lua_truthy. */
+/* `type(x) == "name"` (or ~=, either way round) with `type` the builtin
+ * nothing replaces and one argument: the kind of name ($type_is), -2 for a
+ * name no value has here (no threads or userdata), -1 when e isn't one.
+ * *x is the argument. */
+static int type_test_kind(CG *c, const Expr *e, const Expr **x) {
+    if (e->kind != EXPR_BINOP || (e->as.binop.op != BIN_EQ && e->as.binop.op != BIN_NEQ)) return -1;
+    const Expr *call = e->as.binop.lhs, *name = e->as.binop.rhs;
+    if (call->kind == EXPR_STRING) {
+        const Expr *t = call;
+        call = name;
+        name = t;
+    }
+    if (call->kind != EXPR_CALL || name->kind != EXPR_STRING || call->as.call.nargs != 1 ||
+        is_multival_tail(call->as.call.args[0]))
+        return -1;
+    int b = frozen_builtin_of(c, call->as.call.callee);
+    if (b < 0 || builtin_class(b) != BLT_TOPLEVEL || strcmp(builtin_name(b), "type") != 0) return -1;
+    static const char *const NAMES[] = {"nil", "boolean", "number", "string", "table", "function"};
+    *x = call->as.call.args[0];
+    for (int k = 0; k < 6; k++)
+        if (strlen(NAMES[k]) == name->as.s.len && memcmp(NAMES[k], name->as.s.bytes, name->as.s.len) == 0) return k;
+    return -2;
+}
+
+/* Such a test as an i32 (1: true). */
+static int emit_type_test(CG *c, const Expr *e, int depth) {
+    const Expr *x;
+    int k = type_test_kind(c, e, &x);
+    if (k == -1) return 0;
+    int neq = e->as.binop.op == BIN_NEQ;
+    if (k == -2) { /* the argument is still evaluated */
+        emit_line(c, depth, "(block (result i32)\n");
+        emit_line(c, depth + 1, "(drop\n");
+        emit_expr(c, x, depth + 2);
+        emit_line(c, depth + 1, ")\n");
+        emit_linef(c, depth + 1, "(i32.const %d))\n", neq);
+        return 1;
+    }
+    if (neq) emit_line(c, depth, "(i32.eqz\n");
+    emit_line(c, depth + neq, "(call $type_is\n");
+    emit_expr(c, x, depth + neq + 1);
+    emit_linef(c, depth + neq + 1, "(i32.const %d))\n", k);
+    if (neq) emit_line(c, depth, ")\n");
+    return 1;
+}
+
 void emit_truthy(CG *c, const Expr *e, int depth) {
+    if (emit_type_test(c, e, depth)) return;
     if (e->kind == EXPR_BINOP && is_cmp_op(e->as.binop.op) && expr_involves_maybe(c, e)) {
         emit_maybe_cmp_block(c, e, depth);
         return;
@@ -529,6 +576,14 @@ static void emit_binop(CG *c, const Expr *e, int depth) {
         } else {
             emit_maybe_boxed(c, e, depth);
         }
+        return;
+    }
+    if (type_test_kind(c, e, &(const Expr *){NULL}) != -1) {
+        emit_line(c, depth, "(select (result anyref)\n");
+        emit_line(c, depth + 1, "(global.get $g_true)\n");
+        emit_line(c, depth + 1, "(global.get $g_false)\n");
+        emit_type_test(c, e, depth + 1);
+        emit_line(c, depth, ")\n");
         return;
     }
     CmpKind ck = cmp_numeric_kind(c, e);

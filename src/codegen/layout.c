@@ -109,6 +109,14 @@ typedef struct {
     int n_keys, cap_keys;
     int changed, line, cur_fn, collect, debug_meta;
     int *int_line, *float_line; /* by node: the first statement that stored one there */
+    /* Type tests narrow (narrow_test): the narrowings in force while the
+     * fixpoint walks a statement, each read's narrowing once recorded
+     * (var_mask: expression -> mask + 1), and the nodes of locals that are
+     * assigned after their declaration (never narrowed). */
+    struct Narrow *narrows;
+    int n_narrows, cap_narrows, walking;
+    PtrMap var_mask;
+    unsigned char *reassigned;
     Chunk *arena;
     /* compute_layouts: each site's layout (-1: none) and why not */
     int *site_layout;
@@ -1155,6 +1163,88 @@ static AV eval_ctor(A *a, const Expr *e) {
     return site_value(a, s);
 }
 
+/* ----- type tests narrow -----
+ * `if type(x) == "number" then ... end`: inside the arm x is a number; in
+ * the later arms and the else, and after the if when the arm always
+ * returns, it isn't. That holds for a local never assigned after its
+ * declaration (a parameter, typically): its value can't change between
+ * the test and a read. Reads are narrowed as the fixpoint walks them, and
+ * each read's narrowing is recorded, so a later evaluation of the same
+ * expression (proofs, codegen's queries) sees it too. */
+typedef struct Narrow {
+    int node;
+    unsigned mask; /* NARROW_* bits: what the value may still be */
+} Narrow;
+enum {
+    NARROW_PRIM = 0xffu, /* primitive kinds kept (P_*) */
+    NARROW_TABLES = 0x100u,
+    NARROW_FUNCS = 0x200u,
+    NARROW_ALL = 0x3ffu,
+};
+
+static AV narrowed(A *a, AV v, unsigned mask) {
+    v.prim &= (mask & NARROW_PRIM) | P_UNK;
+    for (int i = 0; i < a->ns + a->nf + a->nb; i++) {
+        int keep = i < a->ns ? (mask & NARROW_TABLES) != 0 : (mask & NARROW_FUNCS) != 0;
+        if (!keep && bit(&v, i)) v.b[i >> 6] &= ~((uint64_t)1 << (i & 63));
+    }
+    return v;
+}
+
+static AV eval_var(A *a, const Expr *e, int n) {
+    AV v = copy(a, node(a, n));
+    unsigned mask = NARROW_ALL;
+    if (a->walking) {
+        for (int i = 0; i < a->n_narrows; i++)
+            if (a->narrows[i].node == n) mask &= a->narrows[i].mask;
+        if (mask != NARROW_ALL) pm_put(&a->var_mask, e, (int)mask + 1);
+    } else {
+        int m = pm_get(&a->var_mask, e);
+        if (m > 0) mask = (unsigned)m - 1;
+    }
+    return mask == NARROW_ALL ? v : narrowed(a, v, mask);
+}
+
+/* `type(x) == "name"` (or ~=, either way round) on a narrowable local: its
+ * node, and what x may be when the test is true (*yes) and false (*no). */
+static int narrow_test(A *a, const Expr *cond, int *node_out, unsigned *yes, unsigned *no) {
+    if (cond->kind != EXPR_BINOP || (cond->as.binop.op != BIN_EQ && cond->as.binop.op != BIN_NEQ)) return 0;
+    const Expr *call = cond->as.binop.lhs, *name = cond->as.binop.rhs;
+    if (call->kind == EXPR_STRING) {
+        const Expr *t = call;
+        call = name;
+        name = t;
+    }
+    if (call->kind != EXPR_CALL || name->kind != EXPR_STRING || call->as.call.nargs != 1) return 0;
+    int b = frozen_builtin_of(a->c, call->as.call.callee);
+    const Expr *x = call->as.call.args[0];
+    if (b < 0 || !name_is(b, "type") || x->kind != EXPR_VAR ||
+        (x->as.var.kind != VAR_LOCAL && x->as.var.kind != VAR_UPVAL))
+        return 0;
+    static const struct {
+        const char *name;
+        unsigned mask;
+    } T[] = {{"number", P_INT | P_FLOAT}, {"string", P_STR}, {"boolean", P_BOOL}, {"nil", P_NIL}, {"table", NARROW_TABLES}, {"function", NARROW_FUNCS}};
+    unsigned m = 0;
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++)
+        if (strlen(T[i].name) == name->as.s.len && memcmp(T[i].name, name->as.s.bytes, name->as.s.len) == 0) m = T[i].mask;
+    if (!m) return 0;
+    int n = var_node(a, x->as.var.kind, x->as.var.idx);
+    if (n == a->sink || a->reassigned[n]) return 0;
+    *node_out = n;
+    *yes = cond->as.binop.op == BIN_EQ ? m : NARROW_ALL & ~m;
+    *no = cond->as.binop.op == BIN_EQ ? NARROW_ALL & ~m : m;
+    return 1;
+}
+
+static void push_narrow(A *a, int n, unsigned mask) {
+    if (a->n_narrows == a->cap_narrows) {
+        a->cap_narrows = a->cap_narrows ? a->cap_narrows * 2 : 16;
+        a->narrows = xrealloc(a->narrows, sizeof(Narrow) * (size_t)a->cap_narrows);
+    }
+    a->narrows[a->n_narrows++] = (Narrow){n, mask};
+}
+
 static AV eval(A *a, const Expr *e) {
     switch (e->kind) {
     case EXPR_NIL: return tmp(a, P_NIL);
@@ -1165,7 +1255,7 @@ static AV eval(A *a, const Expr *e) {
     case EXPR_STRING: return tmp(a, P_STR);
     case EXPR_VAR:
         if (lib_class(a, e) >= 0) return tmp(a, P_UNK); /* a library table as a value */
-        return copy(a, node(a, var_node(a, e->as.var.kind, e->as.var.idx)));
+        return eval_var(a, e, var_node(a, e->as.var.kind, e->as.var.idx));
     case EXPR_CALL:
     case EXPR_METHOD_CALL: {
         int base = call_nodes(a, e);
@@ -1350,13 +1440,22 @@ static void walk_stmt(A *a, const Stmt *s) {
         break;
     }
     case STMT_EXPR: eval_multi(a, s->as.expr_stmt.expr); break;
-    case STMT_IF:
+    case STMT_IF: {
+        /* each arm sees its own type test true and the earlier ones false */
+        int base = a->n_narrows;
         for (size_t i = 0; i < s->as.if_stmt.narms; i++) {
             eval(a, s->as.if_stmt.arms[i].cond);
+            int n;
+            unsigned yes, no;
+            int t = narrow_test(a, s->as.if_stmt.arms[i].cond, &n, &yes, &no);
+            if (t) push_narrow(a, n, yes);
             walk_block(a, &s->as.if_stmt.arms[i].body);
+            if (t) a->narrows[a->n_narrows - 1].mask = no;
         }
         if (s->as.if_stmt.has_else) walk_block(a, &s->as.if_stmt.else_body);
+        a->n_narrows = base;
         break;
+    }
     case STMT_WHILE:
         eval(a, s->as.while_stmt.cond);
         walk_block(a, &s->as.while_stmt.body);
@@ -1423,16 +1522,30 @@ static void walk_stmt(A *a, const Stmt *s) {
     }
 }
 
-static void walk_block(A *a, const Block *b) {
-    for (size_t i = 0; i < b->count; i++) walk_stmt(a, b->items[i]);
+/* A block's statements in order. After `if <type test> then ... end` whose
+ * one arm always returns, the rest of the block sees the test false. */
+static void walk_seq(A *a, const Block *b, int reset) {
+    int base = a->n_narrows;
+    for (size_t i = 0; i < b->count; i++) {
+        const Stmt *s = b->items[i];
+        walk_stmt(a, s);
+        if (reset) arena_reset(a);
+        int n;
+        unsigned yes, no;
+        if (s->kind == STMT_IF && s->as.if_stmt.narms == 1 && !s->as.if_stmt.has_else &&
+            block_always_returns(&s->as.if_stmt.arms[0].body) && narrow_test(a, s->as.if_stmt.arms[0].cond, &n, &yes, &no))
+            push_narrow(a, n, no);
+    }
+    a->n_narrows = base;
 }
+
+static void walk_block(A *a, const Block *b) { walk_seq(a, b, 0); }
 
 static void walk_body(A *a, int fn, const Block *b) {
     a->cur_fn = fn;
-    for (size_t i = 0; i < b->count; i++) {
-        walk_stmt(a, b->items[i]);
-        arena_reset(a);
-    }
+    a->walking = 1;
+    walk_seq(a, b, 1);
+    a->walking = 0;
     if (fn >= 0 && !block_always_returns(b))
         for (int p = 0; p <= R; p++) join_prim(a, a->ret_base[fn] + p, P_NIL);
 }
@@ -1885,6 +1998,37 @@ static void find_init_phases(A *a) {
     for (int f = 0; f < a->nf; f++) init_phases_block(&a->pr->funcs.items[f]->body, a);
 }
 
+/* The locals assigned after their declaration (by node), which type tests
+ * don't narrow: an assignment in their function, or through an upvalue in a
+ * nested one. */
+typedef struct {
+    A *a;
+    int fn;
+} Reassign;
+
+static void reassign_stmt(const Stmt *s, void *ctx) {
+    Reassign *r = ctx;
+    if (s->kind != STMT_ASSIGN) return;
+    for (int i = 0; i < s->as.assign.n_targets; i++) {
+        const AssignTarget *t = &s->as.assign.targets[i];
+        if (t->kind != TGT_VAR) continue;
+        int n = t->as.var.kind == VAR_LOCAL   ? r->a->local_base[r->fn + 1] + t->as.var.idx
+                : t->as.var.kind == VAR_UPVAL ? upval_node(r->a, r->fn, t->as.var.idx)
+                                              : -1;
+        if (n >= 0) r->a->reassigned[n] = 1;
+    }
+}
+
+static void find_reassigned(A *a) {
+    a->reassigned = xcalloc((size_t)a->n_nodes + 1, 1);
+    Reassign r = {a, -1};
+    walk_stmts(&a->pr->main_body, reassign_stmt, &r);
+    for (int f = 0; f < a->nf; f++) {
+        r.fn = f;
+        walk_stmts(&a->pr->funcs.items[f]->body, reassign_stmt, &r);
+    }
+}
+
 /* ----- proven reads (phase 1) ----- */
 
 /* `t.k` reads whose receiver can only be a table of one layout that has k,
@@ -2281,6 +2425,7 @@ void layout_analyze(CG *c, int closed, const TreeShakeEscape *esc) {
         ap->sites[s].ctor_keys = ap->sites[s].n_fields;
     }
     find_init_phases(ap);
+    find_reassigned(ap);
     for (int rounds = 0;; rounds++) {
         ap->changed = 0;
         walk_body(ap, -1, &pr->main_body);
@@ -2427,6 +2572,9 @@ void layout_free(CG *c) {
     free(a->site_why);
     free(a->read_map.slots);
     free(a->reads);
+    free(a->narrows);
+    free(a->var_mask.slots);
+    free(a->reassigned);
     free(a->call_map.slots);
     free(a->calls_to);
     free(a->mm_map.slots);
