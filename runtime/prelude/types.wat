@@ -166,10 +166,13 @@
   ;; shape's key positions never change (a compaction installs a new $Shape),
   ;; so "table.shape == cached shape" proves the key sits at $pos.
   (type $IC (struct (field $shape (mut (ref null $Shape))) (field $pos (mut i32))))
+  ;; A site's entries are a chain of up to $mic_max (a polymorphic site:
+  ;; instances of several classes sharing a shape, each with its metatable).
   (type $MIC (struct
     (field $s1 (mut (ref null $Shape)))      ;; a receiver shape lacking the key (shared)
     (field $ms (mut (ref null $Shape)))      ;; the metatable's shape ...
     (field $mp (mut i32))                    ;; ... and "__index"'s position in it
-    (field $c  (mut (ref null $LuaTable)))   ;; the __index table
+    (field $c  (mut (ref null $LuaTable)))   ;; the __index table (null: entry unused)
     (field $cs (mut (ref null $Shape)))      ;; its shape ...
-    (field $cp (mut i32))))                  ;; ... and the method's position in it
+    (field $cp (mut i32))                    ;; ... and the method's position in it
+    (field $next (mut (ref null $MIC)))))    ;; the site's next entry

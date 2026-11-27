@@ -12,9 +12,9 @@ tests/count/counted.lua:26: 2. spread-arguments: the last argument to `drive` is
     fix: wrap it in parentheses to pass one value: `f((g()))`
 
 operations: 75.0% typed (3 typed, 1 checked, 0 generic)
-calls: 42.9% direct (3 direct, 4 indirect)
+calls: 57.1% direct (4 direct, 3 indirect)
 table reads: 5 by constant key, 0 by integer key, 0 by computed key
 operations run: 100.0% typed (60000 typed, 3 checked, 0 generic)
-calls run: 66.7% direct (40001 direct, 20004 indirect)
+calls run: 100.0% direct (60002 direct, 3 indirect)
 table reads run: 80001 by constant key, 0 by integer key, 0 by computed key
 tree-shaking: on: the program names every builtin it can reach, so 76 of 96 are left out

@@ -582,6 +582,15 @@
   (func $builtin_setmetatable_f (type $LuaFn1) (param $self (ref $LuaClosure))
     (param $a0 anyref) (param $a1 anyref) (param $a2 anyref) (param $a3 anyref) (param $n i32) (result anyref)
     (call $set_metatable (local.get $a0) (local.get $a1)))
+  ;; setmetatable(<a table constructor>, mt) inline (src/codegen/expr.c,
+  ;; emit_call): the table is fresh, so it has no metatable to protect.
+  (func $setmeta_new (param $t anyref) (param $mt anyref) (result anyref)
+    (if (i32.and (i32.eqz (ref.is_null (local.get $mt)))
+                 (i32.eqz (ref.test (ref $LuaTable) (local.get $mt))))
+      (then (call $throw_lit (i32.const 610) (i32.const 14))))   ;; "table expected"
+    (struct.set $LuaTable $meta (ref.cast (ref $LuaTable) (local.get $t))
+      (ref.cast (ref null $LuaTable) (local.get $mt)))
+    (local.get $t))
   (func $set_metatable (param $arg0 anyref) (param $mt anyref) (result anyref)
     (local $t (ref $LuaTable)) (local $cur (ref null $LuaTable))
     ;; arg #1 must be a table (was an illegal-cast trap for strings/etc.).

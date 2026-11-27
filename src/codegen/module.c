@@ -1220,7 +1220,7 @@ static void emit_site_globals(CG *c) {
     for (int i = 0; i < c->n_mics; i++)
         wat_appendf(c->w,
                     "  (global $mic_%d (ref $MIC) (struct.new $MIC (ref.null $Shape) (ref.null $Shape) (i32.const 0)"
-                    " (ref.null $LuaTable) (ref.null $Shape) (i32.const 0)))\n",
+                    " (ref.null $LuaTable) (ref.null $Shape) (i32.const 0) (ref.null $MIC)))\n",
                     i);
 }
 

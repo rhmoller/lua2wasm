@@ -170,3 +170,4 @@ pass	layout_generic	tables with a layout (design note 26) through every generic 
 pass	direct_calls	calls pinned to one function go direct (note 26 phase 3): nil callees, error levels, stack overflow, tail calls, typed math aliases
 pass	float_versions	float versions of loops over int-or-float fields (note 26): counters, live-in locals, integer stores, break/return, nested loops
 pass	type_tests	type(x) == "name" as a direct test, and the analysis narrowing x under it
+pass	literal_compares	v == "literal" by identity then bytes, and setmetatable({...}, mt) inline

@@ -387,6 +387,12 @@
             (local.set $fa (call $as_float (local.get $a)))))
     (call $int_eq_float (local.get $ia) (local.get $fa)))
 
+  ;; `v == "literal"` (src/codegen/expr.c, emit_eq_lit): the same object, or a
+  ;; string with the same bytes; never a metamethod (__eq needs two tables).
+  (func $eq_lit_str (param $v anyref) (param $s (ref $LuaString)) (result i32)
+    (if (ref.eq (ref.cast (ref null eq) (local.get $v)) (local.get $s)) (then (return (i32.const 1))))
+    (if (ref.test (ref $LuaString) (local.get $v)) (then (return (call $str_eq (local.get $v) (local.get $s)))))
+    (i32.const 0))
   (func $str_eq (param $a anyref) (param $b anyref) (result i32)
     (local $sa (ref $LuaArr)) (local $sb (ref $LuaArr))
     (local $ra (ref null $LuaArr)) (local $rb (ref null $LuaArr))

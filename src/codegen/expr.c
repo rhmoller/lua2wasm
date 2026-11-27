@@ -429,6 +429,30 @@ static int type_test_kind(CG *c, const Expr *e, const Expr **x) {
     return -2;
 }
 
+/* `v == "literal"` / `~=` (either way round): the other operand, else NULL. */
+static const Expr *eq_lit_operand(const Expr *e) {
+    if (e->kind != EXPR_BINOP || (e->as.binop.op != BIN_EQ && e->as.binop.op != BIN_NEQ)) return NULL;
+    const Expr *l = e->as.binop.lhs, *r = e->as.binop.rhs;
+    if (r->kind == EXPR_STRING && r->as.s.len <= KSTR_MAX) return l;
+    if (l->kind == EXPR_STRING && l->as.s.len <= KSTR_MAX) return r;
+    return NULL;
+}
+
+/* Such a comparison as an i32: identity, else the bytes ($eq_lit_str). */
+static int emit_eq_lit(CG *c, const Expr *e, int depth) {
+    const Expr *v = eq_lit_operand(e);
+    if (!v || !c->opt_int) return 0;
+    const Expr *lit = v == e->as.binop.lhs ? e->as.binop.rhs : e->as.binop.lhs;
+    int neq = e->as.binop.op == BIN_NEQ;
+    char kb[160];
+    if (neq) emit_line(c, depth, "(i32.eqz\n");
+    emit_line(c, depth + neq, "(call $eq_lit_str\n");
+    emit_expr(c, v, depth + neq + 1);
+    emit_linef(c, depth + neq + 1, "%s)\n", kstr_expr(c, lit->as.s.bytes, lit->as.s.len, kb, sizeof kb));
+    if (neq) emit_line(c, depth, ")\n");
+    return 1;
+}
+
 /* Such a test as an i32 (1: true). */
 static int emit_type_test(CG *c, const Expr *e, int depth) {
     const Expr *x;
@@ -453,6 +477,7 @@ static int emit_type_test(CG *c, const Expr *e, int depth) {
 
 void emit_truthy(CG *c, const Expr *e, int depth) {
     if (emit_type_test(c, e, depth)) return;
+    if (emit_eq_lit(c, e, depth)) return;
     if (e->kind == EXPR_BINOP && is_cmp_op(e->as.binop.op) && expr_involves_maybe(c, e)) {
         emit_maybe_cmp_block(c, e, depth);
         return;
@@ -578,11 +603,11 @@ static void emit_binop(CG *c, const Expr *e, int depth) {
         }
         return;
     }
-    if (type_test_kind(c, e, &(const Expr *){NULL}) != -1) {
+    if (type_test_kind(c, e, &(const Expr *){NULL}) != -1 || (c->opt_int && eq_lit_operand(e))) {
         emit_line(c, depth, "(select (result anyref)\n");
         emit_line(c, depth + 1, "(global.get $g_true)\n");
         emit_line(c, depth + 1, "(global.get $g_false)\n");
-        emit_type_test(c, e, depth + 1);
+        if (!emit_type_test(c, e, depth + 1)) emit_eq_lit(c, e, depth + 1);
         emit_line(c, depth, ")\n");
         return;
     }
@@ -986,8 +1011,17 @@ static void emit_call_args_array(CG *c, const Expr *e, int depth) {
     else emit_args_array(c, e->as.call.args, e->as.call.nargs, depth);
 }
 
+static int is_setmeta_new(CG *c, const Expr *e);
+static void emit_setmeta_new(CG *c, const Expr *e, int depth);
+
 /* A call returning (ref $ArgArr) — the full multi-value result. */
 void emit_call_array(CG *c, const Expr *e, int depth) {
+    if (is_setmeta_new(c, e)) {
+        emit_line(c, depth, "(array.new_fixed $ArgArr 1\n");
+        emit_setmeta_new(c, e, depth + 1);
+        emit_line(c, depth, ")\n");
+        return;
+    }
     const LuaFunc *dt = direct_call_target(c, e);
     if (dt && direct_args_typed_ok(c, e, dt)) {
         /* Direct-args call: pass the closure + (typed) args to $user_N_da,
@@ -1026,9 +1060,30 @@ void emit_fast_call(CG *c, const Expr *e, int depth) {
     emit_line(c, depth, ")\n");
 }
 
+/* setmetatable(<a table constructor>, mt) with the builtin nothing replaces:
+ * built and given its metatable inline ($setmeta_new), with no call. */
+static int is_setmeta_new(CG *c, const Expr *e) {
+    if (!c->opt_int || e->kind != EXPR_CALL || e->as.call.nargs != 2 || e->as.call.args[0]->kind != EXPR_TABLE ||
+        is_multival_tail(e->as.call.args[1]))
+        return 0;
+    int b = frozen_builtin_of(c, e->as.call.callee);
+    return b >= 0 && builtin_class(b) == BLT_TOPLEVEL && strcmp(builtin_name(b), "setmetatable") == 0;
+}
+static void emit_setmeta_new(CG *c, const Expr *e, int depth) {
+    ex_call(c, e, CALL_DIRECT);
+    emit_line(c, depth, "(call $setmeta_new\n");
+    emit_expr(c, e->as.call.args[0], depth + 1);
+    emit_expr(c, e->as.call.args[1], depth + 1);
+    emit_line(c, depth, ")\n");
+}
+
 /* A call in single-value context: the direct single-result entry, the fast
  * entry, or the full call with its first result taken. */
 static void emit_call(CG *c, const Expr *e, int depth) {
+    if (is_setmeta_new(c, e)) {
+        emit_setmeta_new(c, e, depth);
+        return;
+    }
     const LuaFunc *dt = direct_call_target(c, e);
     if (dt && direct_args_typed_ok(c, e, dt)) {
         /* Single-value direct call: invoke the $user_N_da1 entry, which returns
@@ -1081,6 +1136,12 @@ static void emit_tail_dispatch(CG *c, int line, const char *entry_call, const ch
 
 /* A tail call through the callee's $code: the arguments as an array. */
 void emit_tail_call(CG *c, const Expr *e, int depth) {
+    if (is_setmeta_new(c, e)) { /* a builtin's call: no stack to keep flat */
+        emit_line(c, depth, "(return (array.new_fixed $ArgArr 1\n");
+        emit_setmeta_new(c, e, depth + 1);
+        emit_line(c, depth, "))\n");
+        return;
+    }
     ex_call(c, e, CALL_INDIRECT);
     emit_tail_callee(c, e, depth);
     emit_line(c, depth, "(local.set $tmp_args\n");
