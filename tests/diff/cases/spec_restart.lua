@@ -106,3 +106,17 @@ local function flip(rs, n)
   return s
 end
 print(flip(rows(4), 4), flip(rows(4), 4))
+
+-- a read past the boundary after a store to the same element: it reads
+-- the stored value (a read fetched at the boundary would be stale)
+local function twice(rs, n)
+  local s = 0.0
+  for j = 1, n do
+    local r = rs[j]
+    s = s + r[1]
+    r[1] = r[1] * 2
+    s = s + r[1] + r[2]
+  end
+  return s
+end
+print(twice(rows(5), 5), twice(rows(5), 5))

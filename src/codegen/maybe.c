@@ -43,7 +43,8 @@ MCell mcell_imm_float(double v) {
 /* A provably int or float local, read in place. */
 MCell mcell_typed_local(const CG *c, int slot, int is_float) {
     MCell m = mcell_imm(is_float ? TAG_FLOAT : TAG_INT);
-    snprintf(is_float ? m.f : m.i, sizeof m.i, "(local.get %s%d)", is_float ? float_slot_local(c, slot) : "$L", slot);
+    snprintf(is_float ? m.f : m.i, sizeof m.i, "(local.get %s%d)",
+             is_float ? float_slot_local(c, slot) : int_slot_local(c, slot), slot);
     return m;
 }
 

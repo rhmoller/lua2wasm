@@ -1,0 +1,12 @@
+1	20.0625
+mixed	0.25:float 2.875:float 3.75:float 5.9375:float 7.25:float
+pairs	-1.5:float -0.5:float -1.25:float -0.75:float
+ints	7:integer -4:integer 6:integer
+-8.0546879335521321e+18
+big	15762598695796734.0:float 8.0704505322479288e+18:float -1.6140901064495858e+19:float 1.125:float
+2	20.0625
+mixed	0.25:float 2.875:float 3.75:float 5.9375:float 7.25:float
+pairs	-1.5:float -0.5:float -1.25:float -0.75:float
+ints	7:integer -4:integer 6:integer
+-8.0546879335521321e+18
+big	15762598695796734.0:float 8.0704505322479288e+18:float -1.6140901064495858e+19:float 1.125:float

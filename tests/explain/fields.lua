@@ -1,7 +1,8 @@
 -- Fields of layout tables (design note 26): a float field is read typed;
 -- one given both an integer and floats is checked, and --explain names the
--- store to change: the integer 0 below, and the integer that reaches `v`
--- through mk's parameter.
+-- store to change: the integer that reaches `v` through mk's parameter.
+-- (`x` holds the integer 0 too, but the loop over bodies gets a float
+-- version, which reads it as a float once no table holds an integer there.)
 local bodies = {
   {x = 0, m = 1.5},
   {x = 2.5, m = 0.5},

@@ -291,6 +291,7 @@ typedef struct {
      * step); for_again: its back edge goes to $again_<for_again> instead
      * (one iteration, then the version's entry checks again). */
     int for_setup, for_again;
+    int n_spec_locals;         /* $svf<k> / $svi<k> declared in the current function (spec_caches) */
     unsigned char *float_pure; /* by func_idx: fn_float_pure's answers (1 yes, 2 no, 3 in progress) */
     /* Int boxes (analysis.c, compute_ibox): captured locals held in an $IBox,
      * by slot — ibox_fn[func_idx] for a function, ibox_main for the main
@@ -420,10 +421,20 @@ static inline int stmt_is_loop(const Stmt *s) {
     return s->kind == STMT_WHILE || s->kind == STMT_REPEAT || s->kind == STMT_FOR_NUM || s->kind == STMT_FOR_GEN;
 }
 
+/* A float version's view of a maybe-typed slot (c->fview): held as an f64
+ * ($Lf<n>, tag 2) or an i64 ($Li<n>, tag 1) while the version runs. */
+enum { FV_NONE = 0,
+       FV_FLOAT = 1,
+       FV_INT = 2 };
 /* The f64 local of a float-typed slot: its own ($L<n>), or in a float
  * version of a loop (fview) a maybe-typed slot's float part ($Lf<n>). */
 static inline const char *float_slot_local(const CG *c, int slot) {
-    return c->fview && c->fview[slot] ? "$Lf" : "$L";
+    return c->fview && c->fview[slot] == FV_FLOAT ? "$Lf" : "$L";
+}
+/* The local holding an int slot's i64: in a float version's view, a
+ * maybe-typed slot's int part ($Li<n>). */
+static inline const char *int_slot_local(const CG *c, int slot) {
+    return c->fview && c->fview[slot] == FV_INT ? "$Li" : "$L";
 }
 
 /* True iff the local at this slot index must be allocated as a $Box. */
@@ -653,21 +664,29 @@ int layout_metamethod(const CG *c, const Expr *e, int *table_rhs, int *nilable);
 int layout_call_raw(const CG *c, const Expr *call);
 /* Speculated element reads (stmt.c, restartable float versions): `t` is
  * always a table (or nil) whose array elements, per the analysis, are only
- * numbers (or nil), floats among them. */
+ * numbers (or nil): 1 floats among them, 2 integers only; else 0. */
 int layout_elems_numeric(const CG *c, const Expr *t);
+/* The numbers local `slot` of the current function may hold: 1 floats
+ * among them, 2 integers only, 0 neither (a float version's view kind). */
+int layout_local_num(const CG *c, int slot);
 /* May `t1` and `t2` be the same table? (1 when the analysis can't tell.) */
 int layout_may_alias(const CG *c, const Expr *t1, const Expr *t2);
 /* A restartable float version's speculated element reads (stmt.c). */
 typedef struct SpecLoop {
-    const Expr **reads;   /* t[k] read as floats: in the view, expr_is_float */
-    unsigned char *hoist; /* [n_reads]: past the boundary, checked at it */
+    const Expr **reads;     /* t[k] read as floats or integers (in the view) */
+    unsigned char *hoist;   /* [n_reads]: past the boundary, checked at it */
+    unsigned char *kind;    /* [n_reads]: FV_FLOAT or FV_INT */
+    unsigned char *lenient; /* [n_reads]: a float read taking an integer too (spec_expr) */
+    int *cache;             /* [n_reads]: past the boundary, the $svf/$svi local its check
+                             * fetched it into (spec_caches), or -1 */
+    int *seq;               /* [n_reads]: the statement it is in (preorder) */
     int n_reads;
     const Block *body;    /* the loop's body */
     const Stmt *boundary; /* its first statement with an effect (NULL: none) */
     int hoisted;          /* emitting past the boundary */
     int label;            /* $sr_<label>: a failed check's target */
 } SpecLoop;
-int spec_read(const CG *c, const Expr *e);
+int spec_read(const CG *c, const Expr *e); /* its kind (FV_FLOAT / FV_INT), else 0 */
 /* A function a float version of a loop may call (analysis.c). */
 int fn_float_pure(CG *c, const LuaFunc *fn);
 void emit_spec_read(CG *c, const Expr *e, int depth);
@@ -742,7 +761,8 @@ const char *pc_msg(CG *c, int line, const char *what, char *buf, size_t cap);
 void pc_fid_close(CG *c, int line, const LuaFunc *K, int depth);
 void pc_len_raw_close(CG *c, int line, int depth);
 void pc_clo_close(CG *c, int line, const LuaFunc *K, int depth);
-void pc_spec_close(CG *c, int line, int depth);
+void pc_spec_close(CG *c, int line, const char *fam, int ints, int depth);
+void pc_spec_cached_close(CG *c, int line, const char *fam, int ints, int depth);
 /* A fixed --check-proofs message, as a string constant expression. */
 const char *pc_static_msg(CG *c, const char *text, char *buf, size_t cap);
 const char *pc_helper(CG *c, const char *name, const char *ta, const char *tb, const char *rt, const char *native,

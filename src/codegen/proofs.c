@@ -210,15 +210,19 @@ void pc_clo_close(CG *c, int line, const LuaFunc *K, int depth) {
 /* `(call $pc_spec_get <table> <key>` ... the rest: a speculated read past
  * its loop's boundary was checked there; it must still be a float in the
  * table's array part. */
-void pc_spec_close(CG *c, int line, int depth) {
-    if (!pc_once(c, "$pc_spec_get"))
-        wat_append(&c->pc_defs, "  (func $pc_spec_get (param $t anyref) (param $k i64) (param $msg anyref) (result f64)\n"
-                                "    (if (i32.eqz (call $spec_valid (local.get $t) (local.get $k)))\n"
-                                "      (then (call $proof_failed (local.get $msg))))\n"
-                                "    (call $spec_f_get (local.get $t) (local.get $k)))\n");
+void pc_spec_close(CG *c, int line, const char *fam, int ints, int depth) {
+    char name[32];
+    snprintf(name, sizeof name, "$pc_spec_%s_get", fam);
+    if (!pc_once(c, name))
+        wat_appendf(&c->pc_defs,
+                    "  (func %s (param $t anyref) (param $k i64) (param $msg anyref) (result %s)\n"
+                    "    (if (i32.eqz (call $spec_%s_valid (local.get $t) (local.get $k)))\n"
+                    "      (then (call $proof_failed (local.get $msg))))\n"
+                    "    (call $spec_%s_get (local.get $t) (local.get $k)))\n",
+                    name, ints ? "i64" : "f64", fam, fam);
     char what[160], mb[160];
-    snprintf(what, sizeof what, "lua2wasm --check-proofs: %s:%d: an element checked as a float is no longer one\n",
-             c->src_name, line);
+    snprintf(what, sizeof what, "lua2wasm --check-proofs: %s:%d: an element checked as %s is no longer one\n",
+             c->src_name, line, ints ? "an integer" : "a float");
     pc_str(c, what, mb, sizeof mb);
     emit_linef(c, depth, "%s)\n", mb);
 }
@@ -240,6 +244,34 @@ void pc_len_raw_close(CG *c, int line, int depth) {
     snprintf(what, sizeof what,
              "lua2wasm --check-proofs: %s:%d: a `#` proved raw reached a value that may have __len\n", c->src_name,
              line);
+    pc_str(c, what, mb, sizeof mb);
+    emit_linef(c, depth, "%s)\n", mb);
+}
+
+/* `(call $pc_spec_<fam>_cached <table> <key> <cached>` ... the rest: a read
+ * past its loop's boundary, fetched there into a local, must still be that
+ * element, with that value. */
+void pc_spec_cached_close(CG *c, int line, const char *fam, int ints, int depth) {
+    char name[40];
+    snprintf(name, sizeof name, "$pc_spec_%s_cached", fam);
+    if (!pc_once(c, name)) {
+        /* compared as bits: a NaN is still the same value */
+        char now[96], want[64];
+        snprintf(now, sizeof now, ints ? "(call $spec_%s_get (local.get $t) (local.get $k))" : "(i64.reinterpret_f64 (call $spec_%s_get (local.get $t) (local.get $k)))",
+                 fam);
+        snprintf(want, sizeof want, ints ? "(local.get $v)" : "(i64.reinterpret_f64 (local.get $v))");
+        wat_appendf(&c->pc_defs,
+                    "  (func %s (param $t anyref) (param $k i64) (param $v %s) (param $msg anyref) (result %s)\n"
+                    "    (if (i32.eqz (call $spec_%s_valid (local.get $t) (local.get $k)))\n"
+                    "      (then (call $proof_failed (local.get $msg))))\n"
+                    "    (if (i64.ne %s %s)\n"
+                    "      (then (call $proof_failed (local.get $msg))))\n"
+                    "    (local.get $v))\n",
+                    name, ints ? "i64" : "f64", ints ? "i64" : "f64", fam, now, want);
+    }
+    char what[160], mb[160];
+    snprintf(what, sizeof what, "lua2wasm --check-proofs: %s:%d: an element fetched at its loop's boundary changed\n",
+             c->src_name, line);
     pc_str(c, what, mb, sizeof mb);
     emit_linef(c, depth, "%s)\n", mb);
 }

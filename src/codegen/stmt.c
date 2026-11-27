@@ -282,10 +282,17 @@ static void emit_index_store_from(CG *c, const AssignTarget *tgt, const char *tb
  * emitting nothing, for an untyped slot. */
 static int emit_typed_slot_store(CG *c, int slot, const Expr *e, int depth) {
     if (slot_is_int(c, slot)) {
-        /* i64 slot: the analysis guarantees a matching single int value. */
-        emit_linef(c, depth, "(local.set $L%d\n", slot);
+        /* i64 slot: the analysis guarantees a matching single int value
+         * (a float version's int view checks it: else it gives up) */
+        int view = c->fview && c->fview[slot] == FV_INT;
+        if (view && !expr_is_int(c, e)) {
+            c->fv_abort = 1;
+            return 1;
+        }
+        emit_linef(c, depth, "(local.set %s%d\n", int_slot_local(c, slot), slot);
         emit_int_expr(c, e, depth + 1);
         emit_line(c, depth, ")\n");
+        if (view) emit_linef(c, depth, "(local.set $Lt%d (i32.const 1))\n", slot);
     } else if (slot_is_float(c, slot)) {
         if (!expr_is_float(c, e)) {
             /* a float version's slot given something that isn't a float (an
@@ -296,7 +303,7 @@ static int emit_typed_slot_store(CG *c, int slot, const Expr *e, int depth) {
         emit_linef(c, depth, "(local.set %s%d\n", float_slot_local(c, slot), slot);
         emit_float_expr(c, e, depth + 1);
         emit_line(c, depth, ")\n");
-        if (c->fview && c->fview[slot]) emit_linef(c, depth, "(local.set $Lt%d (i32.const 2))\n", slot);
+        if (c->fview && c->fview[slot] == FV_FLOAT) emit_linef(c, depth, "(local.set $Lt%d (i32.const 2))\n", slot);
     } else if (slot_is_maybe(c, slot)) {
         emit_maybe_store(c, slot, e, depth);
     } else {
@@ -995,7 +1002,7 @@ static void fv_nested_loops(const Stmt *s, void *ctx) {
 }
 
 /* Drop from the view a slot that some store in the loop gives a value that
- * isn't a float in the view (an integer stays an integer, nil stays nil). */
+ * isn't of its view's kind (an integer stays an integer, nil stays nil). */
 typedef struct {
     CG *c;
     unsigned char *view;
@@ -1004,7 +1011,7 @@ typedef struct {
 
 static void fv_kill(FvKill *k, int slot, const Expr *value) {
     if (slot < 0 || slot >= k->c->cur_n_locals || !k->view[slot]) return;
-    if (value && expr_is_float(k->c, value)) return;
+    if (value && (k->view[slot] == FV_INT ? expr_is_int(k->c, value) : expr_is_float(k->c, value))) return;
     k->view[slot] = 0;
     k->dropped = 1;
 }
@@ -1049,12 +1056,16 @@ static void fv_kill_stmt(const Stmt *s, void *ctx) {
  * past the boundary the version stores only floats into tables such reads
  * can be (spec_stores_ok) and runs no user code, so a checked element
  * stays a float until the iteration ends. */
+/* A read to speculate on: its kind (FV_FLOAT when the elements may be
+ * floats, FV_INT when only integers), else 0. */
 static int spec_qualifies(CG *c, const Expr *e) {
     if (e->kind != EXPR_INDEX) return 0;
     const Expr *k = e->as.index.key;
     if (k->kind == EXPR_STRING || !expr_is_int(c, k)) return 0;
     if (layout_read(c, e, NULL, NULL) >= 0) return 0; /* a layout field */
-    return layout_elems_numeric(c, e->as.index.table);
+    int n = layout_elems_numeric(c, e->as.index.table);
+    return n == 1 ? FV_FLOAT : n == 2 ? FV_INT
+                                      : 0;
 }
 
 typedef struct {
@@ -1091,7 +1102,28 @@ typedef struct {
     unsigned char *late;    /* locals declared or assigned at or past the boundary */
     unsigned char *late_up; /* upvalues assigned there */
     int nl, n_up, after, loops;
+    int seq;              /* the statement being scanned, in preorder */
+    const Expr **lenient; /* float reads an integer element may also satisfy */
+    int n_len, cap_len;
 } SpecScan;
+
+/* Does `e` read an element a float version could speculate on? */
+static int spec_reads_in(CG *c, const Expr *e);
+typedef struct {
+    CG *c;
+    int found;
+} SpecFind;
+static void spec_find(const Expr *e, void *ctx) {
+    SpecFind *f = ctx;
+    if (f->found) return;
+    if (spec_qualifies(f->c, e)) f->found = 1;
+    else for_each_subexpr(e, spec_find, ctx);
+}
+static int spec_reads_in(CG *c, const Expr *e) {
+    SpecFind f = {c, 0};
+    spec_find(e, &f);
+    return f.found;
+}
 static void spec_late_stmt(const Stmt *s, void *ctx) {
     SpecScan *x = ctx;
     if (s->kind == STMT_ASSIGN)
@@ -1114,9 +1146,35 @@ static int spec_steady(const SpecScan *x, const Expr *v) {
     if (v->as.var.kind == VAR_UPVAL) return v->as.var.idx >= 0 && v->as.var.idx < x->n_up && !x->late_up[v->as.var.idx];
     return 0;
 }
+/* A float read is lenient when it is an operand of arithmetic that makes a
+ * float of it anyway: `/` or `^`, or `+ - * % //` with a float other
+ * operand that reads no such element itself (`a[1] - a[2]` on two
+ * integers is integer arithmetic). An integer there converts exactly as
+ * Lua would convert it ($spec_fl: |i| <= 2^53), so the check takes one. */
+static void spec_lenient(SpecScan *x, const Expr *e) {
+    if (e->kind != EXPR_BINOP) return;
+    BinOp op = e->as.binop.op;
+    if (op != BIN_ADD && op != BIN_SUB && op != BIN_MUL && op != BIN_DIV && op != BIN_MOD && op != BIN_FDIV &&
+        op != BIN_POW)
+        return;
+    const Expr *side[2] = {e->as.binop.lhs, e->as.binop.rhs};
+    for (int i = 0; i < 2; i++) {
+        const Expr *other = side[1 - i];
+        if (spec_qualifies(x->c, side[i]) != FV_FLOAT) continue;
+        if (!(op == BIN_DIV || op == BIN_POW || (expr_is_float(x->c, other) && !spec_reads_in(x->c, other)))) continue;
+        if (x->n_len == x->cap_len) {
+            x->cap_len = x->cap_len ? x->cap_len * 2 : 16;
+            x->lenient = xrealloc(x->lenient, sizeof(Expr *) * (size_t)x->cap_len);
+        }
+        x->lenient[x->n_len++] = side[i];
+    }
+}
+
 static void spec_expr(const Expr *e, void *ctx) {
     SpecScan *x = ctx;
-    if (spec_qualifies(x->c, e)) {
+    spec_lenient(x, e);
+    int kind = spec_qualifies(x->c, e);
+    if (kind) {
         int hoist = x->after;
         if (!hoist || (x->loops == 0 && spec_steady(x, e->as.index.table) && spec_steady(x, e->as.index.key))) {
             SpecLoop *sp = x->sp;
@@ -1124,10 +1182,18 @@ static void spec_expr(const Expr *e, void *ctx) {
                 x->cap = x->cap ? x->cap * 2 : 16;
                 sp->reads = xrealloc(sp->reads, sizeof(Expr *) * (size_t)x->cap);
                 sp->hoist = xrealloc(sp->hoist, (size_t)x->cap);
+                sp->kind = xrealloc(sp->kind, (size_t)x->cap);
+                sp->lenient = xrealloc(sp->lenient, (size_t)x->cap);
+                sp->seq = xrealloc(sp->seq, sizeof(int) * (size_t)x->cap);
             }
+            int len = 0;
+            for (int i = 0; i < x->n_len && !len; i++) len = x->lenient[i] == e;
+            sp->lenient[sp->n_reads] = (unsigned char)len;
             sp->reads[sp->n_reads] = e;
+            sp->kind[sp->n_reads] = (unsigned char)kind;
+            sp->seq[sp->n_reads] = x->seq;
             sp->hoist[sp->n_reads++] = (unsigned char)hoist;
-            return; /* its table and key are variables or constants */
+            if (hoist) return; /* its table and key are variables or constants */
         }
     }
     for_each_subexpr(e, spec_expr, ctx);
@@ -1135,6 +1201,7 @@ static void spec_expr(const Expr *e, void *ctx) {
 static void spec_scan_block(const Block *b, void *ctx);
 static void spec_scan_stmt(const Stmt *s, SpecScan *x) {
     int loop = s->kind == STMT_WHILE || s->kind == STMT_REPEAT || s->kind == STMT_FOR_NUM || s->kind == STMT_FOR_GEN;
+    x->seq++;
     x->loops += loop;
     for_each_own_expr(s, spec_expr, x);
     for_each_nested_block(s, spec_scan_block, x);
@@ -1142,6 +1209,15 @@ static void spec_scan_stmt(const Stmt *s, SpecScan *x) {
 }
 static void spec_scan_block(const Block *b, void *ctx) {
     for (size_t i = 0; i < b->count; i++) spec_scan_stmt(b->items[i], ctx);
+}
+
+static void spec_free(SpecLoop *sp) {
+    free(sp->reads);
+    free(sp->hoist);
+    free(sp->kind);
+    free(sp->lenient);
+    free(sp->seq);
+    free(sp->cache);
 }
 
 /* The speculated reads of loop `s` (a numeric for), into *sp; 0 when none. */
@@ -1166,44 +1242,112 @@ static int spec_build(CG *c, const Stmt *s, const unsigned char *decl, SpecLoop 
     }
     free(x.late);
     free(x.late_up);
+    free(x.lenient);
     if (!sp->n_reads) {
-        free(sp->reads);
-        free(sp->hoist);
+        spec_free(sp);
         return 0;
     }
     return 1;
 }
 
-/* Every integer-key store in the loop keeps a speculated read's element a
- * float: it stores a float (in the view), or into a table no such read can
- * be. */
+/* No integer-key store in the loop can make a speculated read's element
+ * anything but its kind before that read, in the same iteration (its
+ * check may have run before the store, at the boundary): the store gives
+ * a value of the read's kind (in the view), or goes into a table the read
+ * can't be, or comes after the read. (Statements run in order: no goto;
+ * a later iteration checks again.) */
 typedef struct {
     CG *c;
     const SpecLoop *sp;
-    int ok;
+    int ok, seq;
 } SpecStores;
 static void spec_store_stmt(const Stmt *s, void *ctx) {
     SpecStores *x = ctx;
+    x->seq++; /* the same preorder as spec_scan_stmt */
     if (s->kind != STMT_ASSIGN || !x->ok) return;
     int n = s->as.assign.n_targets, single = s->as.assign.n_values == n;
     for (int i = 0; i < n; i++) {
         const AssignTarget *t = &s->as.assign.targets[i];
         if (t->kind != TGT_INDEX || t->as.index.key->kind == EXPR_STRING) continue;
-        if (single && expr_is_float(x->c, s->as.assign.values[i])) continue;
+        const Expr *v = single ? s->as.assign.values[i] : NULL;
+        int vk = v && expr_is_float(x->c, v) ? FV_FLOAT : v && expr_is_int(x->c, v) ? FV_INT
+                                                                                    : FV_NONE;
         for (int r = 0; r < x->sp->n_reads && x->ok; r++)
-            if (layout_may_alias(x->c, t->as.index.table, x->sp->reads[r]->as.index.table)) x->ok = 0;
+            if (x->sp->seq[r] > x->seq && vk != x->sp->kind[r] &&
+                layout_may_alias(x->c, t->as.index.table, x->sp->reads[r]->as.index.table))
+                x->ok = 0;
     }
 }
 static int spec_stores_ok(CG *c, const Stmt *s, const SpecLoop *sp) {
-    SpecStores x = {c, sp, 1};
+    SpecStores x = {c, sp, 1, 0};
     walk_stmts(&s->as.for_num.body, spec_store_stmt, &x);
     return x.ok;
+}
+
+/* A read past the boundary can be fetched by its check there, into a local,
+ * when no store between them can write its element: none earlier in the
+ * iteration into a table it can be at a key that can be its key (two
+ * different integer constants can't). */
+typedef struct {
+    CG *c;
+    SpecLoop *sp;
+    int seq;
+} SpecCache;
+static int spec_same_key(const Expr *a, const Expr *b) {
+    if (a->kind == EXPR_INT && b->kind == EXPR_INT) return a->as.i_val == b->as.i_val;
+    return 1;
+}
+static void spec_cache_stmt(const Stmt *s, void *ctx) {
+    SpecCache *x = ctx;
+    x->seq++; /* the same preorder as spec_scan_stmt */
+    if (s->kind != STMT_ASSIGN) return;
+    for (int i = 0; i < s->as.assign.n_targets; i++) {
+        const AssignTarget *t = &s->as.assign.targets[i];
+        if (t->kind != TGT_INDEX) continue;
+        for (int r = 0; r < x->sp->n_reads; r++) {
+            const Expr *e = x->sp->reads[r];
+            if (x->sp->cache[r] < 0 || x->sp->seq[r] <= x->seq) continue;
+            if (t->as.index.key->kind != EXPR_STRING && spec_same_key(t->as.index.key, e->as.index.key) &&
+                layout_may_alias(x->c, t->as.index.table, e->as.index.table))
+                x->sp->cache[r] = -1;
+        }
+    }
+}
+static void spec_caches(CG *c, const Stmt *s, SpecLoop *sp) {
+    sp->cache = xrealloc(sp->cache, sizeof(int) * (size_t)(sp->n_reads + 1));
+    int k = 0;
+    for (int r = 0; r < sp->n_reads; r++) sp->cache[r] = sp->hoist[r] && k < c->n_spec_locals ? k++ : -1;
+    SpecCache x = {c, sp, 0};
+    walk_stmts(&s->as.for_num.body, spec_cache_stmt, &x);
+}
+
+/* The pool of cache locals a function declares: the most integer-key reads
+ * one numeric for's body holds (an over-estimate of its hoisted reads). */
+typedef struct {
+    int n;
+} SpecCount;
+static void spec_count_expr(const Expr *e, void *ctx) {
+    if (e->kind == EXPR_INDEX && e->as.index.key->kind != EXPR_STRING) ((SpecCount *)ctx)->n++;
+    if (e->kind != EXPR_FUNCTION) for_each_subexpr(e, spec_count_expr, ctx);
+}
+static void spec_count_stmt(const Stmt *s, void *ctx) { for_each_own_expr(s, spec_count_expr, ctx); }
+static void spec_pool_stmt(const Stmt *s, void *ctx) {
+    if (s->kind != STMT_FOR_NUM) return;
+    SpecCount n = {0};
+    walk_stmts(&s->as.for_num.body, spec_count_stmt, &n);
+    int *m = ctx;
+    if (n.n > *m) *m = n.n;
+}
+static int spec_pool(const Block *body) {
+    int m = 0;
+    walk_stmts(body, spec_pool_stmt, &m);
+    return m > 32 ? 32 : m;
 }
 
 int spec_read(const CG *c, const Expr *e) {
     if (!c->spec || e->kind != EXPR_INDEX) return 0;
     for (int i = 0; i < c->spec->n_reads; i++)
-        if (c->spec->reads[i] == e) return 1;
+        if (c->spec->reads[i] == e) return c->spec->kind[i];
     return 0;
 }
 
@@ -1211,16 +1355,32 @@ void emit_spec_read(CG *c, const Expr *e, int depth) {
     SpecLoop *sp = c->spec;
     int i = 0;
     while (sp->reads[i] != e) i++;
+    int ints = sp->kind[i] == FV_INT;
+    const char *fam = ints ? "i" : sp->lenient[i] ? "fl"
+                                                  : "f";    /* $spec_<fam>... */
+    if (sp->hoist[i] && sp->hoisted && sp->cache[i] >= 0) { /* fetched there */
+        if (c->check) {                                     /* still that element? */
+            emit_linef(c, depth, "(call $pc_spec_%s_cached\n", fam);
+            emit_expr(c, e->as.index.table, depth + 1);
+            emit_int_expr(c, e->as.index.key, depth + 1);
+            emit_linef(c, depth + 1, "(local.get $sv%s%d)\n", ints ? "i" : "f", sp->cache[i]);
+            pc_spec_cached_close(c, e->line, fam, ints, depth + 1);
+        } else {
+            emit_linef(c, depth, "(local.get $sv%s%d)\n", ints ? "i" : "f", sp->cache[i]);
+        }
+        return;
+    }
     if (sp->hoist[i] && sp->hoisted) { /* checked at the boundary */
-        emit_line(c, depth, c->check ? "(call $pc_spec_get\n" : "(call $spec_f_get\n");
+        if (c->check) emit_linef(c, depth, "(call $pc_spec_%s_get\n", fam);
+        else emit_linef(c, depth, "(call $spec_%s_get\n", fam);
         emit_expr(c, e->as.index.table, depth + 1);
         emit_int_expr(c, e->as.index.key, depth + 1);
-        if (c->check) pc_spec_close(c, e->line, depth + 1);
+        if (c->check) pc_spec_close(c, e->line, fam, ints, depth + 1);
         else emit_line(c, depth, ")\n");
         return;
     }
-    emit_line(c, depth, "(block (result f64)\n");
-    emit_line(c, depth + 1, "(call $spec_f\n");
+    emit_linef(c, depth, "(block (result %s)\n", ints ? "i64" : "f64");
+    emit_linef(c, depth + 1, "(call $spec_%s\n", fam);
     emit_expr(c, e->as.index.table, depth + 2);
     emit_int_expr(c, e->as.index.key, depth + 2);
     emit_line(c, depth + 1, ")\n");
@@ -1228,12 +1388,26 @@ void emit_spec_read(CG *c, const Expr *e, int depth) {
     emit_linef(c, depth + 1, "br_if $sr_%d)\n", sp->label); /* run the iteration again, generically */
 }
 
-/* At the boundary: check every read past it. */
+/* At the boundary: check every read past it (fetching it, when cached). */
 static void emit_spec_boundary(CG *c, int depth) {
     SpecLoop *sp = c->spec;
     for (int i = 0; i < sp->n_reads; i++) {
         if (!sp->hoist[i]) continue;
-        emit_linef(c, depth, "(br_if $sr_%d (i32.eqz (call $spec_f_ok\n", sp->label);
+        const char *fam = sp->kind[i] == FV_INT ? "i" : sp->lenient[i] ? "fl"
+                                                                       : "f";
+        if (sp->cache[i] >= 0) {
+            int ints = sp->kind[i] == FV_INT;
+            emit_linef(c, depth, "(local.set $sv%s%d (block (result %s)\n", ints ? "i" : "f", sp->cache[i],
+                       ints ? "i64" : "f64");
+            emit_linef(c, depth + 1, "(call $spec_%s\n", fam);
+            emit_expr(c, sp->reads[i]->as.index.table, depth + 2);
+            emit_int_expr(c, sp->reads[i]->as.index.key, depth + 2);
+            emit_line(c, depth + 1, ")\n");
+            emit_line(c, depth + 1, "i32.eqz\n");
+            emit_linef(c, depth + 1, "br_if $sr_%d))\n", sp->label);
+            continue;
+        }
+        emit_linef(c, depth, "(br_if $sr_%d (i32.eqz (call $spec_%s_ok\n", sp->label, fam);
         emit_expr(c, sp->reads[i]->as.index.table, depth + 1);
         emit_int_expr(c, sp->reads[i]->as.index.key, depth + 1);
         emit_line(c, depth, ")))\n");
@@ -1250,7 +1424,10 @@ enum { SPEC_RESTARTS = 8 };
 /* Emit loop `s` with a float version in front of it, through `plain` (the
  * loop's ordinary emitter); 0, emitting nothing, when it doesn't get one. */
 static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG *, const Stmt *, int)) {
-    if (!c->opt_int || c->fview || c->ol_active || !c->cur_is_maybe) return 0;
+    if (!c->opt_int || c->fview || !c->cur_is_maybe) return 0;
+    /* inside an outlined loop's function: a loop nested in it, which isn't
+     * outlined in turn (the outlined loop resumes; its copies can't) */
+    if (c->ol_active && (s == c->ol_loop || (codegen_loop_chunk > 0 && ol_nested_candidate(c, s)))) return 0;
     int nums[FV_MAX], n_stores = 0;
     const Expr *stores[FV_MAX];
     int n = layout_float_loop(c, s, nums, FV_MAX, stores, FV_MAX, &n_stores);
@@ -1262,18 +1439,24 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
     walk_stmts(&s->as.for_num.body, fv_stmt, &sc);
     unsigned char *refs = xcalloc((size_t)nl + 1, 1);
     memcpy(refs, ref, (size_t)nl);
-    /* speculated element reads: a numeric for with an integer counter,
-     * whose generic version can resume at any iteration */
+    /* The view: every maybe-typed slot the loop uses, as an int when the
+     * analysis says it only holds integers (a counter, an index), else as
+     * a float; less those a store in the loop gives something else (to a
+     * fixpoint). With speculated element reads (a numeric for with an
+     * integer counter, whose generic loop can resume at any iteration):
+     * found under the view (an index read from an integer array is an
+     * integer there), so found again while the view drops a key of one,
+     * and left out when some store could break them. */
     SpecLoop sp = {0};
-    int spec = s->kind == STMT_FOR_NUM && slot_is_int(c, s->as.for_num.local_idx) &&
-               !(codegen_loop_chunk > 0 && ol_nested_candidate(c, s)) && spec_build(c, s, decl, &sp);
-    /* the view: every maybe-typed slot the loop uses, less those a store
-     * in it gives something else than a float (to a fixpoint); without the
-     * speculated reads if some store could break them */
+    int can_spec = s->kind == STMT_FOR_NUM && slot_is_int(c, s->as.for_num.local_idx) &&
+                   !(codegen_loop_chunk > 0 && ol_nested_candidate(c, s));
+    int spec = 0;
     unsigned char *view = ref;
-    for (int pass = 0; pass < 2; pass++) {
-        memcpy(view, refs, (size_t)nl);
+    for (int i = 0; i < nl; i++) view[i] = refs[i] ? (layout_local_num(c, i) == 2 ? FV_INT : FV_FLOAT) : FV_NONE;
+    for (int pass = 0; pass < 8; pass++) {
         c->fview = view;
+        if (spec) spec_free(&sp);
+        spec = can_spec && spec_build(c, s, decl, &sp);
         c->spec = spec ? &sp : NULL;
         FvKill k = {c, view, 1};
         while (k.dropped) {
@@ -1281,8 +1464,36 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
             fv_kill_stmt(s, &k);
             walk_stmts(&s->as.for_num.body, fv_kill_stmt, &k);
         }
+        int keys = 1;
+        for (int r = 0; spec && r < sp.n_reads; r++) keys &= expr_is_int(c, sp.reads[r]->as.index.key);
+        if (!keys) continue; /* a key the view dropped: find them again */
         if (!spec || spec_stores_ok(c, s, &sp)) break;
-        spec = 0;
+        /* without them, from the start */
+        spec_free(&sp);
+        spec = can_spec = 0;
+        for (int i = 0; i < nl; i++) view[i] = refs[i] ? (layout_local_num(c, i) == 2 ? FV_INT : FV_FLOAT) : FV_NONE;
+        c->spec = NULL;
+        FvKill k2 = {c, view, 1};
+        while (k2.dropped) {
+            k2.dropped = 0;
+            fv_kill_stmt(s, &k2);
+            walk_stmts(&s->as.for_num.body, fv_kill_stmt, &k2);
+        }
+        break;
+    }
+    if (spec) { /* still unsettled after the passes: no speculation */
+        int keys = 1;
+        for (int r = 0; r < sp.n_reads; r++) keys &= expr_is_int(c, sp.reads[r]->as.index.key);
+        if (!keys) {
+            spec_free(&sp);
+            spec = 0;
+            c->fview = NULL;
+            c->spec = NULL;
+            free(refs);
+            free(ref);
+            free(decl);
+            return 0;
+        }
     }
     /* A local the view drops (`local a = 0`, an integer) that a nested loop
      * uses would run that loop tag-checked inside this version: leave the
@@ -1302,10 +1513,7 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
     c->fview = NULL;
     c->spec = NULL;
     if (!ok || (!any && n == 0 && !spec)) {
-        if (spec) {
-            free(sp.reads);
-            free(sp.hoist);
-        }
+        if (spec) spec_free(&sp);
         free(ref);
         free(decl);
         return 0;
@@ -1325,6 +1533,7 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
     if (spec) {
         sp.label = vl;
         sp.hoisted = 0;
+        spec_caches(c, s, &sp);
         c->spec = &sp;
     }
     c->for_resume = reentry;
@@ -1335,10 +1544,7 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
     if (c->fv_abort || !c->ok) {
         c->fv_abort = 0;
         wat_free(&scratch);
-        if (spec) {
-            free(sp.reads);
-            free(sp.hoist);
-        }
+        if (spec) spec_free(&sp);
         free(ref);
         free(decl);
         return 0;
@@ -1367,12 +1573,12 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
     wat_append(c->w, " (i32.const 0)");
     for (int i = 0; i < n; i++) wat_append(c->w, ")");
     wat_append(c->w, ")\n");
-    /* and every live-in maybe-typed local of the view holds a float */
+    /* and every live-in maybe-typed local of the view holds its kind */
     emit_indent(c, depth + 1);
     int n_tags = 0;
     for (int i = 0; i < nl; i++)
         if (view[i] && !decl[i]) {
-            wat_appendf(c->w, "(i32.and (i32.eq (local.get $Lt%d) (i32.const 2)) ", i);
+            wat_appendf(c->w, "(i32.and (i32.eq (local.get $Lt%d) (i32.const %d)) ", i, view[i] == FV_INT ? 1 : 2);
             n_tags++;
         }
     if (spec) {
@@ -1405,10 +1611,7 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
         plain(c, s, depth + 2);
         emit_line(c, depth + 1, "))\n");
     }
-    if (spec) {
-        free(sp.reads);
-        free(sp.hoist);
-    }
+    if (spec) spec_free(&sp);
     wat_free(&scratch);
     free(ref);
     free(decl);
@@ -2262,6 +2465,8 @@ void body_declare_locals_of(CG *c, const Body *b, const unsigned char *slots, in
     if (fast) wat_append(w, "    (local $ta0 anyref) (local $ta1 anyref) (local $ta2 anyref) (local $ta3 anyref)\n");
     emit_tbc_locals(w, b->n_close > 0);
     emit_for_scratch_locals(w, b->body);
+    c->n_spec_locals = c->opt_int ? spec_pool(b->body) : 0;
+    for (int k = 0; k < c->n_spec_locals; k++) wat_appendf(w, "    (local $svf%d f64) (local $svi%d i64)\n", k, k);
     if (c->opt_int) {
         int lv = max_for_nesting(b->body);
         for (int d = 0; d < lv; d++)

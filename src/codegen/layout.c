@@ -2709,7 +2709,7 @@ int layout_elems_numeric(const CG *c, const Expr *t) {
     AV v;
     if (!tables_only(c, t, &v)) return 0;
     A *a = &c->lay->a;
-    int any_float = 0, any = 0;
+    int any_float = 0, any_int = 0, any = 0;
     for (int s = 0; s < a->ns; s++) {
         if (!bit(&v, s)) continue;
         if (a->sites[s].escaped) return 0;
@@ -2718,10 +2718,25 @@ int layout_elems_numeric(const CG *c, const Expr *t) {
         for (int i = a->ns; i < a->ns + a->nf + a->nb; i++)
             if (bit(&el, i)) return 0;
         any_float |= (el.prim & P_FLOAT) != 0;
+        any_int |= (el.prim & P_INT) != 0;
         any = 1;
     }
     arena_reset(a);
-    return any && any_float;
+    return !any ? 0 : any_float ? 1
+                  : any_int     ? 2
+                                : 0;
+}
+
+int layout_local_num(const CG *c, int slot) {
+    const Layouts *L = c->lay;
+    int fn = c->cur_func_idx;
+    if (!L || !L->analyzed || fn < -1 || fn >= L->a.nf) return 0;
+    const A *a = &L->a;
+    int n = fn >= 0 ? a->pr->funcs.items[fn]->n_locals : a->pr->main_n_locals;
+    if (slot < 0 || slot >= n) return 0;
+    unsigned p = a->nodes[a->local_base[fn + 1] + slot].prim;
+    return (p & P_FLOAT) ? 1 : (p & P_INT) ? 2
+                                           : 0;
 }
 
 int layout_may_alias(const CG *c, const Expr *t1, const Expr *t2) {

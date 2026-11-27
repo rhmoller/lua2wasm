@@ -1570,8 +1570,9 @@ void emit_int_expr(CG *c, const Expr *e, int depth) {
     case EXPR_INT:
         emit_linef(c, depth, "(i64.const %lld)\n", (long long)e->as.i_val);
         return;
-    case EXPR_INDEX: /* an int field of a layout table (note 26) */
-        emit_layout_read_typed(c, e, depth);
+    case EXPR_INDEX: /* an int field of a layout table (note 26), or a speculated element */
+        if (spec_read(c, e)) emit_spec_read(c, e, depth);
+        else emit_layout_read_typed(c, e, depth);
         return;
     case EXPR_VAR:
         if (e->as.var.kind == VAR_UPVAL || slot_is_ibox(c, e->as.var.idx)) {
@@ -1579,7 +1580,7 @@ void emit_int_expr(CG *c, const Expr *e, int depth) {
             emit_ibox_ref(c, e->as.var.kind, e->as.var.idx);
             wat_append(c->w, ")\n");
         } else {
-            emit_linef(c, depth, "(local.get $L%d)\n", e->as.var.idx);
+            emit_linef(c, depth, "(local.get %s%d)\n", int_slot_local(c, e->as.var.idx), e->as.var.idx);
         }
         return;
     case EXPR_UNOP:

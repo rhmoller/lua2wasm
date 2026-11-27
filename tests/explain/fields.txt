@@ -1,14 +1,10 @@
 lua2wasm --explain: tests/explain/fields.lua
-tests/explain/fields.lua:17: 1. mixed-field: field `v` holds both integers (line 17) and floats (line 18), so its type is checked when it is used
+tests/explain/fields.lua:18: 1. mixed-field: field `v` holds both integers (line 18) and floats (line 19), so its type is checked when it is used
     4 checked operations, all in loops
-    at line 19, through `s`
-    fix: store a float at line 17 (`0.0`, not `0`), so the field holds only floats
-tests/explain/fields.lua:6: 2. mixed-field: field `x` holds both integers (line 6) and floats (line 7), so its type is checked when it is used
-    1 checked operation, it runs in loops
-    at line 14
-    fix: store a float at line 6 (`0.0`, not `0`), so the field holds only floats
+    at line 20, through `s`
+    fix: store a float at line 18 (`0.0`, not `0`), so the field holds only floats
 
-operations: 16.7% typed (1 typed, 5 checked, 0 generic)
+operations: 33.3% typed (2 typed, 4 checked, 0 generic)
 calls: 66.7% direct (2 direct, 1 indirect)
 table reads: 7 by constant key, 3 by integer key, 0 by computed key
 tree-shaking: on: the program names every builtin it can reach, so 78 of 96 are left out

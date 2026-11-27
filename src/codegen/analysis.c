@@ -26,7 +26,7 @@ static void walk_block_exprs(const Block *b, ExprVisit fn, void *ctx) {
 int slot_is_int(const CG *c, int slot) {
     if (!c->opt_int || !c->cur_is_int) return 0;
     if (slot < 0 || slot >= c->cur_n_locals) return 0;
-    return c->cur_is_int[slot];
+    return c->cur_is_int[slot] || (c->fview && c->fview[slot] == FV_INT);
 }
 
 /* True iff `e` provably evaluates to a Lua integer and can be emitted as a
@@ -66,7 +66,8 @@ int expr_is_int(CG *c, const Expr *e) {
         const FuncSig *sg = target_sig(c, K);
         return sg && sg->ret_ty == NT_INT && direct_args_typed_ok(c, e, K);
     }
-    case EXPR_INDEX: return layout_read(c, e, NULL, NULL) == LK_INT; /* an int field (note 26) */
+    case EXPR_INDEX: /* an int field (note 26), or a speculated integer element */
+        return layout_read(c, e, NULL, NULL) == LK_INT || (c->fview && spec_read(c, e) == FV_INT);
     default: return 0;
     }
 }
@@ -74,7 +75,7 @@ int expr_is_int(CG *c, const Expr *e) {
 /* Is this slot a local proven to hold only floats (declared as f64)? */
 int slot_is_float(const CG *c, int slot) {
     if (!c->opt_int || slot < 0 || slot >= c->cur_n_locals) return 0;
-    if (c->fview && c->fview[slot]) return 1; /* a maybe-typed slot in a float version */
+    if (c->fview && c->fview[slot] == FV_FLOAT) return 1; /* a maybe-typed slot in a float version */
     return c->cur_is_float && c->cur_is_float[slot];
 }
 
@@ -117,7 +118,7 @@ int expr_is_float(CG *c, const Expr *e) {
         /* a float field (note 26); in a float version, an int-or-float one
          * too (its counter says no table holds an integer there) */
         int k = layout_read(c, e, NULL, NULL);
-        return k == LK_FLOAT || (k == LK_NUM && c->fview) || (c->fview && spec_read(c, e));
+        return k == LK_FLOAT || (k == LK_NUM && c->fview) || (c->fview && spec_read(c, e) == FV_FLOAT);
     }
     default: return 0;
     }
