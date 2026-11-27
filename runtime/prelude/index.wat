@@ -69,6 +69,8 @@
             (local.set $pos (struct.get $IC $pos (local.get $ic)))
             (local.set $v (array.get $TArr (ref.as_non_null (struct.get $LuaTable $vals (local.get $t)))
                                            (local.get $pos)))
+            (if (ref.test (ref $LMark) (local.get $v))
+              (then (return (call $layout_get (local.get $t) (local.get $v)))))
             (if (ref.test (ref $FMark) (local.get $v))
               (then (return (call $make_float (array.get $FArr
                 (ref.as_non_null (struct.get $LuaTable $fvals (local.get $t))) (local.get $pos))))))
@@ -102,6 +104,8 @@
             (local.set $pos (struct.get $IC $pos (local.get $ic)))
             (local.set $v (array.get $TArr (ref.as_non_null (struct.get $LuaTable $vals (local.get $t)))
                                            (local.get $pos)))
+            (if (ref.test (ref $LMark) (local.get $v))
+              (then (local.set $v (call $layout_get (local.get $t) (local.get $v)))))
             (if (ref.test (ref $FMark) (local.get $v))
               (then
                 (i32.const 2) (i64.const 0)
@@ -127,9 +131,9 @@
             (local.set $pos (struct.get $IC $pos (local.get $ic)))
             (local.set $vals (ref.as_non_null (struct.get $LuaTable $vals (local.get $t))))
             (if (ref.is_null (struct.get $LuaTable $meta (local.get $t)))
-              (then (array.set $TArr (local.get $vals) (local.get $pos) (local.get $v)) (return)))
+              (then (call $hset (local.get $t) (local.get $pos) (local.get $v)) (return)))
             (if (i32.eqz (ref.is_null (array.get $TArr (local.get $vals) (local.get $pos))))
-              (then (array.set $TArr (local.get $vals) (local.get $pos) (local.get $v)) (return)))))))
+              (then (call $hset (local.get $t) (local.get $pos) (local.get $v)) (return)))))))
     (call $ic_fill (local.get $tv) (local.get $k) (local.get $ic))
     (call $lua_tabset_sk (local.get $tv) (local.get $k) (local.get $v)))
   (func $lua_tabset_ic_f (param $ic (ref $IC)) (param $tv anyref) (param $k (ref $LuaString)) (param $f f64)
@@ -144,8 +148,7 @@
             (if (i32.or (ref.is_null (struct.get $LuaTable $meta (local.get $t)))
                         (i32.eqz (ref.is_null (array.get $TArr (local.get $vals) (local.get $pos)))))
               (then
-                (array.set $TArr (local.get $vals) (local.get $pos) (global.get $g_fmark))
-                (array.set $FArr (call $fvals_ensure (local.get $t)) (local.get $pos) (local.get $f))
+                (call $hset_f (local.get $t) (local.get $pos) (local.get $f))
                 (return)))))))
     (call $ic_fill (local.get $tv) (local.get $k) (local.get $ic))
     (call $lua_tabset_sk_f (local.get $tv) (local.get $k) (local.get $f)))
@@ -173,13 +176,14 @@
       (br_if $miss (i32.eqz (ref.eq (struct.get $LuaTable $shape (ref.as_non_null (local.get $m)))
                                     (struct.get $MIC $ms (local.get $ic)))))
       (br_if $miss (i32.eqz (ref.eq
-        (ref.cast (ref null eq) (array.get $TArr (ref.as_non_null (struct.get $LuaTable $vals (ref.as_non_null (local.get $m))))
-                                                 (struct.get $MIC $mp (local.get $ic))))
+        (ref.cast (ref null eq) (call $hval (ref.as_non_null (local.get $m)) (struct.get $MIC $mp (local.get $ic))))
         (struct.get $MIC $c (local.get $ic)))))
       (local.set $c (ref.as_non_null (struct.get $MIC $c (local.get $ic))))
       (br_if $miss (i32.eqz (ref.eq (struct.get $LuaTable $shape (local.get $c)) (struct.get $MIC $cs (local.get $ic)))))
       (local.set $v (array.get $TArr (ref.as_non_null (struct.get $LuaTable $vals (local.get $c)))
                                      (struct.get $MIC $cp (local.get $ic))))
+      (if (ref.test (ref $LMark) (local.get $v))
+        (then (local.set $v (call $layout_get (local.get $c) (local.get $v)))))
       (br_if $miss (ref.is_null (local.get $v)))
       (br_if $miss (ref.test (ref $FMark) (local.get $v)))
       (return (local.get $v)))
@@ -204,8 +208,7 @@
       (local.set $mp (call $tab_find_str (ref.as_non_null (local.get $m)) (ref.as_non_null (global.get $g_mkey_index))
                                          (struct.get $LuaString $hash (ref.as_non_null (global.get $g_mkey_index)))))
       (br_if $nocache (i32.lt_s (local.get $mp) (i32.const 0)))
-      (local.set $iv (array.get $TArr (ref.as_non_null (struct.get $LuaTable $vals (ref.as_non_null (local.get $m))))
-                                      (local.get $mp)))
+      (local.set $iv (call $hval (ref.as_non_null (local.get $m)) (local.get $mp)))
       (br_if $nocache (i32.eqz (ref.test (ref $LuaTable) (local.get $iv))))
       (local.set $c (ref.cast (ref $LuaTable) (local.get $iv)))
       (local.set $cp (call $tab_find_str (local.get $c) (local.get $k) (local.get $full)))
@@ -264,8 +267,7 @@
       (then (if (i32.eqz (ref.is_null (array.get $TArr
                   (ref.as_non_null (struct.get $LuaTable $vals (local.get $t))) (local.get $i))))
         (then
-          (array.set $TArr (ref.as_non_null (struct.get $LuaTable $vals (local.get $t)))
-            (local.get $i) (local.get $v))
+          (call $hset (local.get $t) (local.get $i) (local.get $v))
           (return)))))
     ;; Absent: no __newindex means a raw insert; otherwise the generic setter
     ;; runs the function/table forms.
@@ -358,9 +360,7 @@
       (then (if (i32.eqz (ref.is_null (array.get $TArr
                   (ref.as_non_null (struct.get $LuaTable $vals (local.get $t))) (local.get $i))))
         (then
-          (array.set $TArr (ref.as_non_null (struct.get $LuaTable $vals (local.get $t))) (local.get $i)
-            (global.get $g_fmark))
-          (array.set $FArr (call $fvals_ensure (local.get $t)) (local.get $i) (local.get $f))
+          (call $hset_f (local.get $t) (local.get $i) (local.get $f))
           (return)))))
     (if (ref.is_null (call $tab_get_str (ref.as_non_null (local.get $mt))
                                         (ref.as_non_null (global.get $g_mkey_newindex))))
@@ -400,6 +400,8 @@
           (then
             (local.set $v (array.get $TArr (ref.as_non_null (struct.get $LuaTable $vals (local.get $t)))
                                            (local.get $i)))
+            (if (ref.test (ref $LMark) (local.get $v))
+              (then (local.set $v (call $layout_get (local.get $t) (local.get $v)))))
             (if (ref.test (ref $FMark) (local.get $v))
               (then
                 (i32.const 2) (i64.const 0)

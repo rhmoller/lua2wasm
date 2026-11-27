@@ -227,8 +227,8 @@ typedef enum { SK_STR,
  * `_f` setter when the key allows it, else the value is boxed; a plain value
  * (`vb`, a boxed expression) takes the boxed setter. Every setter still
  * dispatches __newindex. */
-static void emit_index_store_from(CG *c, const char *tb, StoreKey kkind, const char *kb, const MCell *kc,
-                                  const MCell *vc, const char *vb, int append, int depth) {
+static void emit_index_store_from(CG *c, const AssignTarget *tgt, const char *tb, StoreKey kkind, const char *kb,
+                                  const MCell *kc, const MCell *vc, const char *vb, int append, int depth) {
     char box[256], icb[48], store[640];
     if (vc) snprintf(box, sizeof box, "(call $box_num %s %s %s %s)", vc->t, vc->i, vc->f, vc->b);
     else snprintf(box, sizeof box, "%s", vb);
@@ -251,11 +251,19 @@ static void emit_index_store_from(CG *c, const char *tb, StoreKey kkind, const c
         if (vc) emit_line(c, depth + 1, "))\n");
         return;
     }
-    /* a constant-key store goes through one inline cache for both forms */
+    /* a constant-key store goes through one inline cache for both forms; a
+     * receiver that may be a layout table writes its field (layout.c) */
     const char *ic = kkind == SK_STR ? ic_new(c, icb, sizeof icb) : NULL;
+    char lwb[32], lfb[32];
+    const char *lw = NULL, *lf = NULL;
+    if (ic) {
+        const Expr *tab = tgt->as.index.table, *key = tgt->as.index.key;
+        lw = layout_access(c, LACC_WRITE, tab, key->as.s.bytes, key->as.s.len, lwb, sizeof lwb);
+        lf = layout_access(c, LACC_WRITE_F, tab, key->as.s.bytes, key->as.s.len, lfb, sizeof lfb);
+    }
     switch (kkind) {
     case SK_STR:
-        if (ic) snprintf(store, sizeof store, "(call $lua_tabset_ic %s %s %s %s)", ic, tb, kb, box);
+        if (ic) snprintf(store, sizeof store, "(call %s %s %s %s %s)", lw ? lw : "$lua_tabset_ic", ic, tb, kb, box);
         else snprintf(store, sizeof store, "(call $lua_tabset_sk %s %s %s)", tb, kb, box);
         break;
     default: snprintf(store, sizeof store, "(call $lua_tabset %s %s %s)", tb, kc->b, box); break;
@@ -265,7 +273,7 @@ static void emit_index_store_from(CG *c, const char *tb, StoreKey kkind, const c
         return;
     }
     emit_linef(c, depth, "(if (i32.eq %s (i32.const 2))\n", vc->t);
-    if (ic) emit_linef(c, depth + 1, "(then (call $lua_tabset_ic_f %s %s %s %s))\n", ic, tb, kb, vc->f);
+    if (ic) emit_linef(c, depth + 1, "(then (call %s %s %s %s %s))\n", lf ? lf : "$lua_tabset_ic_f", ic, tb, kb, vc->f);
     else emit_linef(c, depth + 1, "(then (call $lua_tabset_sk_f %s %s %s))\n", tb, kb, vc->f);
     emit_linef(c, depth + 1, "(else %s))\n", store);
 }
@@ -365,8 +373,8 @@ static int emit_unboxed_index_store(CG *c, const AssignTarget *t, const Expr *v,
     if (kstr) kstr_expr(c, key->as.s.bytes, key->as.s.len, kb, sizeof kb);
     MCell kc = kmaybe ? mcell_slot(key->as.var.idx) : klow ? kl
                                                            : tc;
-    emit_index_store_from(c, tc.b, kstr ? SK_STR : kint ? SK_INT
-                                                        : SK_MAYBE,
+    emit_index_store_from(c, t, tc.b, kstr ? SK_STR : kint ? SK_INT
+                                                           : SK_MAYBE,
                           kb, &kc, lowers ? &vc : NULL, vc.b, klow && key_is_append(key), depth);
     c->mt_depth = k;
     return 1;
@@ -446,7 +454,7 @@ static int emit_assign_multi_cells(CG *c, const Stmt *s, int depth) {
             emit_linef(c, depth + 1, "%s\n", g[i].v.b);
             emit_target_close(c, t, depth);
         } else {
-            emit_index_store_from(c, g[i].t.b, g[i].kkind, g[i].kb, &g[i].k, g[i].lowered ? &g[i].v : NULL,
+            emit_index_store_from(c, t, g[i].t.b, g[i].kkind, g[i].kb, &g[i].k, g[i].lowered ? &g[i].v : NULL,
                                   g[i].v.b, 0, depth);
         }
     }

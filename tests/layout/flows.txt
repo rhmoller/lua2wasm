@@ -1,23 +1,23 @@
 lua2wasm --dump-layouts: tests/layout/flows.lua
-site 2: no layout, no constant string fields
+site 2: no layout, an empty constructor
 site 4: layout L1
   metatable: nil|table(2)
 site 6: layout L1
   metatable: nil|table(2)
 site 11: layout L2
-site 14: no layout, no constant string fields
+site 14: no layout, an empty constructor
   [other keys]: boolean
 site 15: layout L3
-site 19 (table.pack/create): no layout, no constant string fields
+site 19 (table.pack/create): no layout, built by a library function
   [other keys]: nil|integer|float|string
-site 23 (vararg table): no layout, no constant string fields
+site 23 (vararg table): no layout, a vararg table
   [other keys]: nil|integer
 layout L1, from sites 4, 6
-  x: integer|float
+  x: integer|float [num]
 layout L2, from site 11
-  code: integer
+  code: integer [int]
 layout L3, from site 15
-  id: integer
+  id: integer [int]
 function 4(a: table(6), b: table(6)) -> table(4)
 function 5(self: table(4), k: integer) -> integer|float
 function 6(x: integer|float) -> table(6)

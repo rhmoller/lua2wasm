@@ -408,9 +408,13 @@ void emit_maybe_lower(CG *c, const Expr *e, const MCell *d, int depth) {
             return;
         }
         if (kstr) {
-            char icb[48];
+            char icb[48], lab[32];
             const char *ic = ic_new(c, icb, sizeof icb);
-            emit_line(c, depth, ic ? "(call $lua_index_ic_cell\n" : "(call $lua_index_sk_cell\n");
+            const char *la = ic ? layout_access(c, LACC_READ_CELL, e->as.index.table, key->as.s.bytes, key->as.s.len,
+                                                lab, sizeof lab)
+                                : NULL;
+            if (la) emit_linef(c, depth, "(call %s\n", la);
+            else emit_line(c, depth, ic ? "(call $lua_index_ic_cell\n" : "(call $lua_index_sk_cell\n");
             emit_expr(c, e->as.index.table, depth + 1);
             emit_string_literal(c, key->as.s.bytes, key->as.s.len, depth + 1);
             emit_linef(c, depth + 1, "(i32.const %d)%s%s\n", e->line, ic ? " " : "", ic ? ic : "");

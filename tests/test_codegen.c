@@ -309,10 +309,13 @@ static MunitResult test_dynamic_call_fast(const MunitParameter params[], void *f
 
 /* A constructor whose field names are distinct constants starts from its
  * site's cached shape and fills values by position; computed or duplicate
- * names keep the incremental path. */
+ * names keep the incremental path. (Here a computed-key store denies the
+ * site a layout, design note 26, which would build a struct instead.) */
 static MunitResult test_ctor_shape(const MunitParameter params[], void *fixture) {
     (void)params; (void)fixture;
     char *m = main_func_wat("local a = {x = 1, y = 2.5, 10}\n"
+                            "local k = 'x'\n"
+                            "a[k] = 3\n"
                             "print(a)\n");
     munit_assert_not_null(strstr(m, "$tab_new_shaped"));
     munit_assert_not_null(strstr(m, "$tab_put_pos_f"));
@@ -328,10 +331,15 @@ static MunitResult test_ctor_shape(const MunitParameter params[], void *fixture)
 }
 
 /* Constant-key reads/writes and method lookups go through per-site inline
- * caches ($ic_N / $mic_N) at the default optimization level. */
+ * caches ($ic_N / $mic_N) at the default optimization level. A table built
+ * incrementally has no layout (design note 26), so its accesses use them
+ * directly; a record constructor's table does, and its fields are read and
+ * written through the layout's access functions ($laccN), which fall back
+ * to the same caches. */
 static MunitResult test_inline_caches(const MunitParameter params[], void *fixture) {
     (void)params; (void)fixture;
-    char *m = main_func_wat("local o = {x = 1}\n"
+    char *m = main_func_wat("local o = {}\n"
+                            "o.x = 1\n"
                             "o.x = o.x + 1\n"
                             "o.y = 'a'\n"
                             "print(o:get())\n");
@@ -340,6 +348,14 @@ static MunitResult test_inline_caches(const MunitParameter params[], void *fixtu
     munit_assert_not_null(strstr(m, "$lua_method_ic"));
     munit_assert_null(strstr(m, "$lua_index_sk"));
     munit_assert_null(strstr(m, "$lua_tabset_sk"));
+    munit_assert_null(strstr(m, "$lacc"));
+    free(m);
+    m = main_func_wat("local o = {x = 1}\n"
+                      "o.x = o.x + 1\n"
+                      "print(o.x)\n");
+    munit_assert_not_null(strstr(m, "$lnew_"));
+    munit_assert_not_null(strstr(m, "$lacc"));
+    munit_assert_null(strstr(m, "$lua_index_sk"));
     free(m);
     return MUNIT_OK;
 }

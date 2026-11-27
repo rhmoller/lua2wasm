@@ -468,8 +468,7 @@
     (array.new_fixed $ArgArr 2
       (array.get $TArr (struct.get $Shape $keys (struct.get $LuaTable $shape (local.get $t)))
                        (local.get $idx))
-      (call $tval (array.get $TArr (ref.as_non_null (local.get $vals)) (local.get $idx))
-                  (struct.get $LuaTable $fvals (local.get $t)) (local.get $idx))))
+      (call $hval (local.get $t) (local.get $idx))))
 
 ;; The generic for over `ipairs` / `pairs` without calling the iterator
   ;; (src/codegen/stmt.c, emit_for_gen). $for_gen_mode picks the mode once
@@ -520,7 +519,7 @@
         (then (return
           (i64.sub (i64.const -2) (i64.extend_i32_u (local.get $i)))
           (array.get $TArr (struct.get $Shape $keys (struct.get $LuaTable $shape (local.get $t))) (local.get $i))
-          (call $tval (local.get $v) (struct.get $LuaTable $fvals (local.get $t)) (local.get $i)))))
+          (call $hval (local.get $t) (local.get $i)))))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $scan)))
     (i64.const 0) (ref.null any) (ref.null any))

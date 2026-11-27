@@ -166,3 +166,4 @@ pass	load_replaced_env	_G[computed] = f can replace load: calls keep the runtime
 pass	table_update_after_demote	writing a key after its array part moved to the hash updates it in place, once
 pass	table_edges	table storage edges: same-key spellings, every key kind in bulk, nil/NaN keys, traversals over demoted/absorbed/trimmed parts, queue, stack, churn, table.create
 pass	table_traversal_props	randomly built tables: a clearing/updating traversal visits each starting key once, `#` stays a border
+pass	layout_generic	tables with a layout (design note 26) through every generic path: pairs, extra keys, compaction, private shapes, shared caches, classes, keys

@@ -1,21 +1,21 @@
 lua2wasm --dump-layouts: tests/layout/methods.lua
-site 2: no layout, no constant string fields
+site 2: no layout, an empty constructor
 site 4: layout L1
   metatable: nil|table(2)
-site 8.1: no layout, no constant string fields
+site 8.1: no layout, an empty constructor
   metatable: nil|table(8.2)
 site 8.2: layout L2
 site 11: layout L3
   metatable: nil|table(8.1)
-site 16: no layout, no constant string fields
+site 16: no layout, its constructor ends in a multi-value call or `...`
   [other keys]: nil|table(4,11)
 layout L1, from site 4
-  x: integer
+  x: integer [int]
 layout L2, from site 8.2
-  __index: table(2)
+  __index: table(2) [any]
 layout L3, from site 11
-  x: integer
-  y: float
+  x: integer [int]
+  y: float [float]
 function 4(x: integer) -> table(4)
 function 5(self: nil|table(4,11)) -> integer
 function 6(self: nil|table(4,11)) -> string

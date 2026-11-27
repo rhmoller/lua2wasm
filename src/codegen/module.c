@@ -1299,7 +1299,8 @@ int codegen_module(const ParseResult *pr, const char *src_name,
      * only counts when nothing can reach it by name at run time. */
     if (c.opt_int) compute_run_once(&c, pr, !escaped && !embed_api);
     if (c.opt_int) compute_frozen(&c, !escaped && !embed_api);
-    if (codegen_layouts.out) layout_report(&c, !escaped && !embed_api, &esc);
+    if (c.opt_int) layout_analyze(&c, !escaped && !embed_api, &esc);
+    layout_dump(&c);
     int effective_tree_shake = tree_shake || !escaped;
     int ts_removed = 0, ts_total = 0; /* for --explain: what a tree-shake leaves out */
     for (int i = 0; i < nb; i++) {
@@ -1343,6 +1344,7 @@ int codegen_module(const ParseResult *pr, const char *src_name,
 
     if (c.ok && embed_api) emit_embed_api(&c);
     pc_finish(&c);
+    layout_emit_module(&c);
 
     emit_kstr_globals(&c);
     emit_site_globals(&c);
@@ -1353,6 +1355,7 @@ int codegen_module(const ParseResult *pr, const char *src_name,
 
     ex_finish(&c);
     count_finish(&c);
+    layout_free(&c);
     if (!c.ok) snprintf(err, errlen, "%s", c.err);
     strpool_free(&c.strs);
     strpool_free(&c.kstrs);

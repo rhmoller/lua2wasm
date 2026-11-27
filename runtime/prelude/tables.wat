@@ -17,6 +17,65 @@
     (if (ref.test (ref $FMark) (local.get $v))
       (then (return (call $make_float (array.get $FArr (ref.as_non_null (local.get $fa)) (local.get $i))))))
     (local.get $v))
+  ;; Hash slot $i of $t as a Lua value: a layout field (an $LMark) through
+  ;; the layout's getter, an unboxed float through $tval.
+  (func $hval (param $t (ref $LuaTable)) (param $i i32) (result anyref)
+    (local $v anyref)
+    (local.set $v (array.get $TArr (ref.as_non_null (struct.get $LuaTable $vals (local.get $t))) (local.get $i)))
+    (if (ref.test (ref $LMark) (local.get $v))
+      (then (return_call $layout_get (local.get $t) (local.get $v))))
+    (call $tval (local.get $v) (struct.get $LuaTable $fvals (local.get $t)) (local.get $i)))
+  (func $layout_get (param $t (ref $LuaTable)) (param $m anyref) (result anyref)
+    (local $l (ref $LuaLayout))
+    (local.set $l (ref.cast (ref $LuaLayout) (local.get $t)))
+    (call_ref $LGetFn (local.get $l) (struct.get $LMark $slot (ref.cast (ref $LMark) (local.get $m)))
+      (struct.get $LDesc $get (struct.get $LuaLayout $desc (local.get $l)))))
+  ;; Store into existing hash slot $i: a layout field through the layout's
+  ;; setter, anything else in place (nil deletes lazily, see $tab_set_hash).
+  (func $hset (param $t (ref $LuaTable)) (param $i i32) (param $v anyref)
+    (local $vals (ref $TArr)) (local $old anyref) (local $l (ref $LuaLayout))
+    (local.set $vals (ref.as_non_null (struct.get $LuaTable $vals (local.get $t))))
+    (local.set $old (array.get $TArr (local.get $vals) (local.get $i)))
+    (if (ref.test (ref $LMark) (local.get $old))
+      (then
+        (local.set $l (ref.cast (ref $LuaLayout) (local.get $t)))
+        (call_ref $LSetFn (local.get $l) (struct.get $LMark $slot (ref.cast (ref $LMark) (local.get $old)))
+          (local.get $v) (struct.get $LDesc $set (struct.get $LuaLayout $desc (local.get $l))))
+        (return)))
+    (array.set $TArr (local.get $vals) (local.get $i) (local.get $v)))
+  ;; $hset of an unboxed float: into the float storage, unless a layout field.
+  (func $hset_f (param $t (ref $LuaTable)) (param $i i32) (param $f f64)
+    (local $vals (ref $TArr))
+    (local.set $vals (ref.as_non_null (struct.get $LuaTable $vals (local.get $t))))
+    (if (ref.test (ref $LMark) (array.get $TArr (local.get $vals) (local.get $i)))
+      (then (return_call $hset (local.get $t) (local.get $i) (call $make_float (local.get $f)))))
+    (array.set $TArr (local.get $vals) (local.get $i) (global.get $g_fmark))
+    (array.set $FArr (call $fvals_ensure (local.get $t)) (local.get $i) (local.get $f)))
+  ;; A layout's setter given a value its field can't hold (or nil): the
+  ;; analysis that chose the field's type missed a store, a compiler bug.
+  (func $layout_mismatch unreachable)
+  ;; A layout field's storage from a Lua value, by the field's kind (int:
+  ;; i64; float: f64; num: an i64 payload, the float's bits for a float, and
+  ;; a kind, 1 for a float; any: the value, never nil).
+  (func $layout_int (param $v anyref) (result i64)
+    (if (i32.eqz (call $is_int (local.get $v))) (then (call $layout_mismatch)))
+    (call $as_int (local.get $v)))
+  (func $layout_float (param $v anyref) (result f64)
+    (if (i32.eqz (call $is_float (local.get $v))) (then (call $layout_mismatch)))
+    (call $as_float (local.get $v)))
+  (func $layout_num_bits (param $v anyref) (result i64)
+    (if (call $is_int (local.get $v)) (then (return (call $as_int (local.get $v)))))
+    (if (i32.eqz (call $is_float (local.get $v))) (then (call $layout_mismatch)))
+    (i64.reinterpret_f64 (call $as_float (local.get $v))))
+  (func $layout_num_kind (param $v anyref) (result i32)
+    (i32.eqz (call $is_int (local.get $v))))
+  (func $layout_any (param $v anyref) (result anyref)
+    (if (ref.is_null (local.get $v)) (then (call $layout_mismatch)))
+    (local.get $v))
+  (func $layout_num_box (param $bits i64) (param $kind i32) (result anyref)
+    (if (result anyref) (local.get $kind)
+      (then (call $make_float (f64.reinterpret_i64 (local.get $bits))))
+      (else (call $make_int (local.get $bits)))))
   (func $farr_grow (param $old (ref $FArr)) (param $new_cap i32) (param $n i32) (result (ref $FArr))
     (local $new (ref $FArr))
     (local.set $new (array.new $FArr (f64.const 0) (local.get $new_cap)))
@@ -605,9 +664,7 @@
     (local $i i32) (local $vals (ref null $TArr))
     (local.set $i (call $tab_find (local.get $t) (local.get $k)))
     (if (i32.lt_s (local.get $i) (i32.const 0)) (then (return (ref.null any))))
-    (local.set $vals (struct.get $LuaTable $vals (local.get $t)))
-    (call $tval (array.get $TArr (ref.as_non_null (local.get $vals)) (local.get $i))
-                (struct.get $LuaTable $fvals (local.get $t)) (local.get $i)))
+    (call $hval (local.get $t) (local.get $i)))
 
   ;; If $k is an integer or integral float in i64 range, returns (value, 1);
   ;; otherwise (0, 0). Mirrors the integer-valued-float normalization in
@@ -731,8 +788,7 @@
     (local $i i32)
     (local.set $i (call $tab_find_str (local.get $t) (local.get $k) (local.get $full)))
     (if (i32.lt_s (local.get $i) (i32.const 0)) (then (return (ref.null any))))
-    (call $tval (array.get $TArr (ref.as_non_null (struct.get $LuaTable $vals (local.get $t))) (local.get $i))
-                (struct.get $LuaTable $fvals (local.get $t)) (local.get $i)))
+    (call $hval (local.get $t) (local.get $i)))
 
   ;; $tab_get_str_h with the key's cached hash: the metamethod fetch path.
   (func $tab_get_str (param $t (ref $LuaTable)) (param $k (ref $LuaString)) (result anyref)
@@ -903,9 +959,7 @@
       (then
         (call $tab_insert_new (local.get $t) (local.get $k) (global.get $g_fmark) (local.get $full))
         (local.set $i (i32.sub (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))) (i32.const 1))))
-      (else
-        (array.set $TArr (ref.as_non_null (struct.get $LuaTable $vals (local.get $t))) (local.get $i)
-          (global.get $g_fmark))))
+      (else (return_call $hset_f (local.get $t) (local.get $i) (local.get $f))))
     (array.set $FArr (call $fvals_ensure (local.get $t)) (local.get $i) (local.get $f)))
   (func $tab_set_f_hash (param $t (ref $LuaTable)) (param $k anyref) (param $f f64)
     (local $i i32) (local $full i32)
@@ -917,9 +971,7 @@
       (then
         (call $tab_insert_new (local.get $t) (local.get $k) (global.get $g_fmark) (local.get $full))
         (local.set $i (i32.sub (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))) (i32.const 1))))
-      (else
-        (array.set $TArr (ref.as_non_null (struct.get $LuaTable $vals (local.get $t))) (local.get $i)
-          (global.get $g_fmark))))
+      (else (return_call $hset_f (local.get $t) (local.get $i) (local.get $f))))
     (array.set $FArr (call $fvals_ensure (local.get $t)) (local.get $i) (local.get $f)))
 
 
@@ -939,8 +991,7 @@
         ;; t[k] = nil end` idiom — instead of seeing it as an invalid key.
         ;; Dead entries are reclaimed by $tab_index_rebuild on the next
         ;; index growth, keeping churn bounded.
-        (array.set $TArr (ref.as_non_null (struct.get $LuaTable $vals (local.get $t)))
-          (local.get $i) (local.get $v))
+        (call $hset (local.get $t) (local.get $i) (local.get $v))
         (return)))
     ;; not found: nil value is a no-op; else append a new entry.
     (if (ref.is_null (local.get $v)) (then (return)))
@@ -952,8 +1003,7 @@
     (local.set $i (call $tab_find_str (local.get $t) (local.get $k) (local.get $full)))
     (if (i32.ge_s (local.get $i) (i32.const 0))
       (then
-        (array.set $TArr (ref.as_non_null (struct.get $LuaTable $vals (local.get $t)))
-          (local.get $i) (local.get $v))
+        (call $hset (local.get $t) (local.get $i) (local.get $v))
         (return)))
     (if (ref.is_null (local.get $v)) (then (return)))
     (call $tab_insert_new (local.get $t) (local.get $k) (local.get $v) (local.get $full)))

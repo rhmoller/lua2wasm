@@ -1,14 +1,14 @@
 lua2wasm --dump-layouts: tests/layout/shared.lua
-site 3: no layout, no constant string fields
+site 3: no layout, no constant field is always present
   [other keys]: table(4,5)
 site 4: layout L1
 site 5: layout L1
 site 15: layout L2
 layout L1, from sites 4, 5
-  mass: float
-  x: integer|float
-  y: integer|float
+  mass: float [float]
+  x: integer|float [num]
+  y: integer|float [num]
 layout L2, from site 15
-  x: integer
-  y: integer
+  x: integer [int]
+  y: integer [int]
 function 7(bs: table(3), dt: float) -> nil

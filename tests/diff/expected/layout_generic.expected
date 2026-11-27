@@ -1,0 +1,13 @@
+integer	float	float	r3	3
+integer	7
+float	7.5
+extra1=a extra2=b f=1.5 m=7.5 n=3 s=r3 t=T
+30	3	1.5	r3	2	nil	one	two	yes
+103	3.0	7.5	3
+a=11 b=5.0 c=x
+7	16	2	20
+hi obj	class	3	nil
+1	missing?	M
+first	second	false	3	0
+1	1.5	10	20	2	nil	nil	nil	1=20 2=40 id=2 tag=m w=3.0
+3	set	1=20 2=40 3=60 id=2 maybe=set tag=m w=3.0

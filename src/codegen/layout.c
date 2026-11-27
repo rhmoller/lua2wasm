@@ -106,6 +106,11 @@ typedef struct {
     int n_keys, cap_keys;
     int changed, line, cur_fn, collect, debug_meta;
     Chunk *arena;
+    /* compute_layouts: each site's layout (-1: none) and why not */
+    int *site_layout;
+    const char **site_why;
+    LayoutDesc *layouts;
+    int n_layouts;
 } A;
 
 /* ----- small infrastructure ----- */
@@ -1490,46 +1495,119 @@ static int layout_keys(A *a, int s, int *out) {
     return n;
 }
 
-static void report(A *a, WatBuilder *w) {
-    int *layout = xcalloc((size_t)a->ns + 1, sizeof(int));
-    int **lkeys = xcalloc((size_t)a->ns + 1, sizeof(int *));
-    int *lnk = xcalloc((size_t)a->ns + 1, sizeof(int));
-    int n_layouts = 0;
-    int *rep = xcalloc((size_t)a->ns + 1, sizeof(int)); /* layout -> first site */
-    int *ord0 = xcalloc((size_t)a->ns + 1, sizeof(int));
-    for (int i = 0; i < a->ns; i++) ord0[i] = i;
-    for (int i = 1; i < a->ns; i++)
-        for (int j = i; j > 0 && a->sites[ord0[j - 1]].line > a->sites[ord0[j]].line; j--) {
-            int t = ord0[j];
-            ord0[j] = ord0[j - 1];
-            ord0[j - 1] = t;
-        }
-    for (int s = 0; s < a->ns; s++) layout[s] = -1;
-    for (int oi = 0; oi < a->ns; oi++) {
-        int s = ord0[oi];
-        Site *st = &a->sites[s];
-        if (st->escaped || st->dynstr || st->expr->kind != EXPR_TABLE) continue;
-        int *ks = xcalloc((size_t)st->n_fields + 1, sizeof(int));
-        int nk = layout_keys(a, s, ks);
-        if (!nk) {
-            free(ks);
+/* Phase 1 builds a layout's tables in their constructor: the constructor's
+ * always-present constant string keys are the layout (at most
+ * LAYOUT_MAX_FIELDS, codegen's CTOR_SHAPE_MAX); its other entries (a key
+ * that may be nil, positional values) are stored the ordinary way right
+ * after. So a constructor qualifies when it has such a key and no computed
+ * key, repeated key or multi-value tail, and its keys are short enough to
+ * hoist (KSTR_MAX). Sites with the same layout keys share a layout, whose
+ * field kinds join theirs. */
+enum { LAYOUT_MAX_FIELDS = 32 };
+
+static LayoutKind kind_of(A *a, AV v) {
+    if (v.prim & P_UNK) return LK_ANY;
+    for (int i = 0; i < a->ns + a->nf + a->nb; i++)
+        if (bit(&v, i)) return LK_ANY;
+    unsigned p = v.prim & ~P_NIL;
+    if (p == P_INT) return LK_INT;
+    if (p == P_FLOAT) return LK_FLOAT;
+    if (p && (p & ~P_NUM) == 0) return LK_NUM;
+    return LK_ANY;
+}
+
+static const char *ctor_ineligible(A *a, int s) {
+    Site *st = &a->sites[s];
+    const Expr *e = st->expr;
+    if (e->kind == EXPR_VARARG) return "a vararg table";
+    if (e->kind != EXPR_TABLE) return "built by a library function";
+    int n = e->as.table_ctor.n_entries, n_present = 0;
+    if (n == 0) return "an empty constructor";
+    for (int i = 0; i < n; i++) {
+        const TableEntry *en = &e->as.table_ctor.entries[i];
+        if (en->kind == TENT_POSITIONAL) {
+            if (i + 1 == n && !en->value->paren &&
+                (en->value->kind == EXPR_CALL || en->value->kind == EXPR_METHOD_CALL || en->value->kind == EXPR_VARARG))
+                return "its constructor ends in a multi-value call or `...`";
             continue;
         }
+        if (en->key->kind != EXPR_STRING) return "its constructor has a computed key";
+        if (en->key->as.s.len > KSTR_MAX) return "a key is too long";
+        for (int j = 0; j < i; j++) {
+            const TableEntry *o = &e->as.table_ctor.entries[j];
+            if (o->kind != TENT_POSITIONAL && o->key->kind == EXPR_STRING && o->key->as.s.len == en->key->as.s.len &&
+                memcmp(o->key->as.s.bytes, en->key->as.s.bytes, en->key->as.s.len) == 0)
+                return "its constructor repeats a key";
+        }
+        n_present += present(a, s, key_id(a, en->key->as.s.bytes, en->key->as.s.len));
+    }
+    if (n_present == 0) return "no constant field is always present";
+    if (n_present > LAYOUT_MAX_FIELDS) return "more fields than a layout holds";
+    return NULL;
+}
+
+static void compute_layouts(A *a) {
+    a->site_layout = xcalloc((size_t)a->ns + 1, sizeof(int));
+    a->site_why = xcalloc((size_t)a->ns + 1, sizeof(char *));
+    a->layouts = xcalloc((size_t)a->ns + 1, sizeof(LayoutDesc));
+    int **lkeys = xcalloc((size_t)a->ns + 1, sizeof(int *));
+    int *ord = xcalloc((size_t)a->ns + 1, sizeof(int));
+    for (int i = 0; i < a->ns; i++) ord[i] = i;
+    for (int i = 1; i < a->ns; i++)
+        for (int j = i; j > 0 && a->sites[ord[j - 1]].line > a->sites[ord[j]].line; j--) {
+            int t = ord[j];
+            ord[j] = ord[j - 1];
+            ord[j - 1] = t;
+        }
+    for (int s = 0; s < a->ns; s++) a->site_layout[s] = -1;
+    for (int oi = 0; oi < a->ns; oi++) {
+        int s = ord[oi];
+        Site *st = &a->sites[s];
+        if (st->escaped || st->dynstr) continue;
+        const char *why = ctor_ineligible(a, s);
+        if (why) {
+            a->site_why[s] = why;
+            continue;
+        }
+        int *ks = xcalloc((size_t)st->n_fields + 1, sizeof(int));
+        int nk = layout_keys(a, s, ks);
         int l = 0;
-        for (; l < n_layouts; l++)
-            if (lnk[l] == nk && memcmp(lkeys[l], ks, sizeof(int) * (size_t)nk) == 0) break;
-        if (l == n_layouts) {
+        for (; l < a->n_layouts; l++)
+            if (a->layouts[l].n == nk && memcmp(lkeys[l], ks, sizeof(int) * (size_t)nk) == 0) break;
+        if (l == a->n_layouts) {
             lkeys[l] = ks;
-            lnk[l] = nk;
-            rep[l] = s;
-            n_layouts++;
+            LayoutDesc *d = &a->layouts[l];
+            d->n = nk;
+            d->key = xcalloc((size_t)nk + 1, sizeof(char *));
+            d->len = xcalloc((size_t)nk + 1, sizeof(size_t));
+            d->kind = xcalloc((size_t)nk + 1, sizeof(LayoutKind));
+            for (int i = 0; i < nk; i++) {
+                d->key[i] = a->keys[ks[i]].s;
+                d->len[i] = a->keys[ks[i]].n;
+            }
+            a->n_layouts++;
         } else {
             free(ks);
         }
-        layout[s] = l;
+        a->site_layout[s] = l;
     }
-    free(ord0);
+    /* Each field's kind: the join over the layout's sites. */
+    for (int l = 0; l < a->n_layouts; l++)
+        for (int i = 0; i < a->layouts[l].n; i++) {
+            AV v = tmp(a, 0);
+            for (int s = 0; s < a->ns; s++)
+                if (a->site_layout[s] == l) join(a, &v, node(a, site_field(a, s, lkeys[l][i])), 0);
+            a->layouts[l].kind[i] = kind_of(a, v);
+        }
+    arena_reset(a);
+    for (int l = 0; l < a->n_layouts; l++) free(lkeys[l]);
+    free(lkeys);
+    free(ord);
+}
 
+static void report(A *a, WatBuilder *w) {
+    int *layout = a->site_layout;
+    int n_layouts = a->n_layouts;
     /* Sites in source order: by line, then position on the line. */
     int *ord = xcalloc((size_t)a->ns + 1, sizeof(int));
     for (int i = 0; i < a->ns; i++) ord[i] = i;
@@ -1550,8 +1628,7 @@ static void report(A *a, WatBuilder *w) {
         else if (st->escaped)
             wat_appendf(w, ": no layout, escapes at line %d (%s)\n", st->esc_line, st->esc_why);
         else if (st->dynstr) wat_appendf(w, ": no layout, a computed string key is stored at line %d\n", st->dyn_line);
-        else if (st->ctor_keys) wat_append(w, ": no layout, every constant field may be nil\n");
-        else wat_append(w, ": no layout, no constant string fields\n");
+        else wat_appendf(w, ": no layout, %s\n", a->site_why[s] ? a->site_why[s] : "unknown");
         if (st->escaped) continue;
         if (layout[s] < 0)
             for (int i = 0; i < st->ctor_keys; i++) {
@@ -1591,23 +1668,18 @@ static void report(A *a, WatBuilder *w) {
                 f2 = 0;
             }
         wat_append(w, "\n");
-        for (int i = 0; i < lnk[l]; i++) {
-            int k = lkeys[l][i];
+        static const char *const KN[] = {"int", "float", "num", "any"};
+        for (int i = 0; i < a->layouts[l].n; i++) {
+            int k = key_id(a, a->layouts[l].key[i], a->layouts[l].len[i]);
             AV v = tmp(a, 0);
             for (int s = 0; s < a->ns; s++)
                 if (layout[s] == l) join(a, &v, node(a, site_field(a, s, k)), 0);
             wat_appendf(w, "  %.*s: ", (int)a->keys[k].n, a->keys[k].s);
             put_type(a, w, v, 1, layout);
-            wat_append(w, "\n");
+            wat_appendf(w, " [%s]\n", KN[a->layouts[l].kind[i]]);
         }
     }
-    (void)rep;
     free(ord);
-    for (int l = 0; l < n_layouts; l++) free(lkeys[l]);
-    free(lkeys);
-    free(lnk);
-    free(layout);
-    free(rep);
 }
 
 /* Method and field calls: which functions each may call. */
@@ -1646,128 +1718,541 @@ static void calls_stmt(const Stmt *s, void *ctx) { for_each_own_expr(s, calls_ex
 
 /* ----- entry ----- */
 
-void layout_report(CG *c, int closed, const TreeShakeEscape *esc) {
-    WatBuilder *w = codegen_layouts.out;
-    if (!w) return;
-    const ParseResult *pr = c->pr;
-    wat_appendf(w, "lua2wasm --dump-layouts: %s\n", codegen_layouts.path ? codegen_layouts.path : "input");
-    if (!closed || !c->frozen_lib) {
-        if (!c->frozen_lib) wat_append(w, "not analyzed: -O0 specializes nothing\n");
-        else if (esc && esc->name[0])
-            wat_appendf(w, "not analyzed: `%s` at line %d reaches values by name, so every table escapes\n", esc->name, esc->line);
-        else wat_append(w, "not analyzed: the program isn't globally closed, so every table escapes\n");
-        return;
-    }
-    A a = {.c = c, .pr = pr, .nf = (int)pr->funcs.count, .nb = builtin_count(), .cur_fn = -1};
-    walk_stmts(&pr->main_body, collect_stmt, &a);
-    for (int f = 0; f < a.nf; f++) walk_stmts(&pr->funcs.items[f]->body, collect_stmt, &a);
-    if (a.debug_meta) {
-        wat_append(w, "not analyzed: `debug` can change the metatables of strings and numbers\n");
-        for (int s = 0; s < a.ns; s++) free(a.sites[s].fields);
-        free(a.sites);
-        free(a.ctors.slots);
-        return;
-    }
-    a.words = (a.ns + a.nf + a.nb + 63) / 64 + 1;
+typedef struct Layouts Layouts;
+struct Layouts {
+    A a;
+    int analyzed;
+    char why_not[200];
+};
 
-    a.local_base = xcalloc((size_t)a.nf + 1, sizeof(int));
-    a.local_base[0] = a.n_nodes;
-    for (int i = 0; i < pr->main_n_locals; i++) new_node(&a);
-    for (int f = 0; f < a.nf; f++) {
-        a.local_base[f + 1] = a.n_nodes;
-        for (int i = 0; i < pr->funcs.items[f]->n_locals; i++) new_node(&a);
+void layout_analyze(CG *c, int closed, const TreeShakeEscape *esc) {
+    const ParseResult *pr = c->pr;
+    Layouts *L = xcalloc(1, sizeof(Layouts));
+    c->lay = L;
+    if (!c->frozen_lib) {
+        snprintf(L->why_not, sizeof L->why_not, "-O0 specializes nothing");
+        return;
     }
-    a.glob_base = a.n_nodes;
+    if (!closed) {
+        if (esc && esc->name[0])
+            snprintf(L->why_not, sizeof L->why_not, "`%s` at line %d reaches values by name, so every table escapes",
+                     esc->name, esc->line);
+        else snprintf(L->why_not, sizeof L->why_not, "the program isn't globally closed, so every table escapes");
+        return;
+    }
+    A *ap = &L->a;
+    *ap = (A){.c = c, .pr = pr, .nf = (int)pr->funcs.count, .nb = builtin_count(), .cur_fn = -1};
+    walk_stmts(&pr->main_body, collect_stmt, ap);
+    for (int f = 0; f < ap->nf; f++) walk_stmts(&pr->funcs.items[f]->body, collect_stmt, ap);
+    if (ap->debug_meta) {
+        snprintf(L->why_not, sizeof L->why_not, "`debug` can change the metatables of strings and numbers");
+        return;
+    }
+    ap->words = (ap->ns + ap->nf + ap->nb + 63) / 64 + 1;
+
+    ap->local_base = xcalloc((size_t)ap->nf + 1, sizeof(int));
+    ap->local_base[0] = ap->n_nodes;
+    for (int i = 0; i < pr->main_n_locals; i++) new_node(ap);
+    for (int f = 0; f < ap->nf; f++) {
+        ap->local_base[f + 1] = ap->n_nodes;
+        for (int i = 0; i < pr->funcs.items[f]->n_locals; i++) new_node(ap);
+    }
+    ap->glob_base = ap->n_nodes;
     for (size_t g = 0; g < pr->globals.count; g++) {
-        int n = new_node(&a);
+        int n = new_node(ap);
         const GlobalDecl *gd = &pr->globals.items[g];
-        a.nodes[n].prim = gd->name_len == 8 && memcmp(gd->name, "_VERSION", 8) == 0 ? P_STR : P_NIL;
+        ap->nodes[n].prim = gd->name_len == 8 && memcmp(gd->name, "_VERSION", 8) == 0 ? P_STR : P_NIL;
     }
-    a.blt_base = a.n_nodes;
-    for (int b = 0; b < a.nb; b++) {
-        int n = new_node(&a);
-        set_bit(&a.nodes[n], blt_bit(&a, b));
+    ap->blt_base = ap->n_nodes;
+    for (int b = 0; b < ap->nb; b++) {
+        int n = new_node(ap);
+        set_bit(&ap->nodes[n], blt_bit(ap, b));
     }
-    a.err_node = new_node(&a);
-    a.sink = new_node(&a);
-    a.nodes[a.sink].prim = P_UNK;
-    a.ret_base = xcalloc((size_t)a.nf + 1, sizeof(int));
-    a.va_node = xcalloc((size_t)a.nf + 1, sizeof(int));
-    a.fesc = xcalloc((size_t)a.nf + 1, sizeof(int));
-    for (int f = 0; f < a.nf; f++) {
-        a.ret_base[f] = a.n_nodes;
-        for (int p = 0; p <= R; p++) new_node(&a);
-        a.va_node[f] = new_node(&a);
+    ap->err_node = new_node(ap);
+    ap->sink = new_node(ap);
+    ap->nodes[ap->sink].prim = P_UNK;
+    ap->ret_base = xcalloc((size_t)ap->nf + 1, sizeof(int));
+    ap->va_node = xcalloc((size_t)ap->nf + 1, sizeof(int));
+    ap->fesc = xcalloc((size_t)ap->nf + 1, sizeof(int));
+    for (int f = 0; f < ap->nf; f++) {
+        ap->ret_base[f] = ap->n_nodes;
+        for (int p = 0; p <= R; p++) new_node(ap);
+        ap->va_node[f] = new_node(ap);
     }
-    for (int s = 0; s < a.ns; s++) {
-        a.sites[s].elems = new_node(&a);
-        a.sites[s].dyn = new_node(&a);
-        a.sites[s].keys = new_node(&a);
-        a.sites[s].meta = new_node(&a);
-        join_prim(&a, a.sites[s].meta, P_NIL); /* no metatable until setmetatable */
+    for (int s = 0; s < ap->ns; s++) {
+        ap->sites[s].elems = new_node(ap);
+        ap->sites[s].dyn = new_node(ap);
+        ap->sites[s].keys = new_node(ap);
+        ap->sites[s].meta = new_node(ap);
+        join_prim(ap, ap->sites[s].meta, P_NIL); /* no metatable until setmetatable */
         /* the constructor's own constant string keys come first */
-        const Expr *e = a.sites[s].expr;
+        const Expr *e = ap->sites[s].expr;
         if (e->kind == EXPR_TABLE)
             for (int i = 0; i < e->as.table_ctor.n_entries; i++) {
                 const TableEntry *en = &e->as.table_ctor.entries[i];
                 if (en->kind == TENT_KEY_EXPR && en->key->kind == EXPR_STRING)
-                    site_field(&a, s, key_id(&a, en->key->as.s.bytes, en->key->as.s.len));
+                    site_field(ap, s, key_id(ap, en->key->as.s.bytes, en->key->as.s.len));
             }
-        a.sites[s].ctor_keys = a.sites[s].n_fields;
+        ap->sites[s].ctor_keys = ap->sites[s].n_fields;
     }
-    /* The main chunk's arguments come from the host. */
     for (int rounds = 0;; rounds++) {
-        a.changed = 0;
-        walk_body(&a, -1, &pr->main_body);
-        for (int f = 0; f < a.nf; f++) walk_body(&a, f, &pr->funcs.items[f]->body);
-        settle_escapes(&a);
-        arena_reset(&a);
-        if (!a.changed || rounds > 1000) break;
+        ap->changed = 0;
+        walk_body(ap, -1, &pr->main_body);
+        for (int f = 0; f < ap->nf; f++) walk_body(ap, f, &pr->funcs.items[f]->body);
+        settle_escapes(ap);
+        arena_reset(ap);
+        if (!ap->changed || rounds > 1000) break;
     }
+    compute_layouts(ap);
+    L->analyzed = 1;
+}
 
-    report(&a, w);
-    for (int f = 0; f < a.nf; f++) {
+void layout_dump(CG *c) {
+    WatBuilder *w = codegen_layouts.out;
+    Layouts *L = c->lay;
+    if (!w || !L) return;
+    const ParseResult *pr = c->pr;
+    wat_appendf(w, "lua2wasm --dump-layouts: %s\n", codegen_layouts.path ? codegen_layouts.path : "input");
+    if (!L->analyzed) {
+        wat_appendf(w, "not analyzed: %s\n", L->why_not);
+        return;
+    }
+    A *ap = &L->a;
+    report(ap, w);
+    for (int f = 0; f < ap->nf; f++) {
         const LuaFunc *F = pr->funcs.items[f];
         wat_appendf(w, "function %d(", F->line);
         for (int p = 0; p < F->n_params; p++) {
             const SlotDecl *d = F->decls ? &F->decls[p] : NULL;
             wat_appendf(w, "%s%.*s: ", p ? ", " : "", d ? (int)d->len : 1, d ? d->name : "?");
-            put_type(&a, w, node(&a, a.local_base[f + 1] + p), 0, NULL);
+            put_type(ap, w, node(ap, ap->local_base[f + 1] + p), 0, NULL);
         }
         if (F->is_vararg) {
             wat_append(w, F->n_params ? ", ...: " : "...: ");
-            put_type(&a, w, node(&a, a.va_node[f]), 0, NULL);
+            put_type(ap, w, node(ap, ap->va_node[f]), 0, NULL);
         }
         wat_append(w, ") -> ");
-        put_type(&a, w, node(&a, a.ret_base[f]), 0, NULL);
-        if (a.fesc[f]) wat_append(w, " (escapes)");
+        put_type(ap, w, node(ap, ap->ret_base[f]), 0, NULL);
+        if (ap->fesc[f]) wat_append(w, " (escapes)");
         wat_append(w, "\n");
-        arena_reset(&a);
+        arena_reset(ap);
     }
-    CallsWalk cw = {.a = &a, .w = w};
-    a.cur_fn = -1;
+    CallsWalk cw = {.a = ap, .w = w};
+    ap->cur_fn = -1;
     walk_stmts(&pr->main_body, calls_stmt, &cw);
-    arena_reset(&a);
-    for (int f = 0; f < a.nf; f++) {
-        a.cur_fn = f;
+    arena_reset(ap);
+    for (int f = 0; f < ap->nf; f++) {
+        ap->cur_fn = f;
         walk_stmts(&pr->funcs.items[f]->body, calls_stmt, &cw);
-        arena_reset(&a);
+        arena_reset(ap);
     }
+}
 
-    for (int i = 0; i < a.n_nodes; i++) free(a.nodes[i].b);
-    free(a.nodes);
-    for (int s = 0; s < a.ns; s++) free(a.sites[s].fields);
-    free(a.sites);
-    free(a.local_base);
-    free(a.ret_base);
-    free(a.va_node);
-    free(a.fesc);
-    free(a.calls.slots);
-    free(a.ctors.slots);
-    free(a.keys);
-    while (a.arena) {
-        Chunk *n = a.arena->next;
-        free(a.arena);
-        a.arena = n;
+/* ----- what codegen asks ----- */
+
+int layout_of_ctor(const CG *c, const Expr *ctor) {
+    const Layouts *L = c->lay;
+    if (!L || !L->analyzed) return -1;
+    int s = pm_get(&L->a.ctors, ctor);
+    return s < 0 ? -1 : L->a.site_layout[s];
+}
+
+int layout_count(const CG *c) { return c->lay && c->lay->analyzed ? c->lay->a.n_layouts : 0; }
+
+const LayoutDesc *layout_desc(const CG *c, int l) { return &c->lay->a.layouts[l]; }
+
+int layout_slot(const LayoutDesc *d, const char *key, size_t len) {
+    for (int i = 0; i < d->n; i++)
+        if (d->len[i] == len && memcmp(d->key[i], key, len) == 0) return i;
+    return -1;
+}
+
+void layout_free(CG *c) {
+    Layouts *L = c->lay;
+    if (!L) return;
+    A *a = &L->a;
+    for (int i = 0; i < a->n_nodes; i++) free(a->nodes[i].b);
+    free(a->nodes);
+    for (int s = 0; s < a->ns; s++) free(a->sites[s].fields);
+    free(a->sites);
+    free(a->local_base);
+    free(a->ret_base);
+    free(a->va_node);
+    free(a->fesc);
+    free(a->calls.slots);
+    free(a->ctors.slots);
+    free(a->keys);
+    for (int l = 0; l < a->n_layouts; l++) {
+        free(a->layouts[l].key);
+        free(a->layouts[l].len);
+        free(a->layouts[l].kind);
     }
+    free(a->layouts);
+    free(a->site_layout);
+    free(a->site_why);
+    while (a->arena) {
+        Chunk *n = a->arena->next;
+        free(a->arena);
+        a->arena = n;
+    }
+    free(L);
+    c->lay = NULL;
+}
+
+/* ----- lowering (phase 1): layout types, constructors, getters/setters ----- */
+
+/* Constructor sites lowered so far, for layout_emit_module: which layout,
+ * and each of its keys' slot in source order. */
+typedef struct {
+    const Expr *expr;
+    int layout, n; /* n entries */
+    int *slot;     /* per entry: its layout slot; -1 a key outside the layout; -2 positional */
+} LCtor;
+static LCtor *lctors;
+static int n_lctors, cap_lctors;
+
+static const char *const BASE_FIELDS =
+    "(field $shape (mut (ref $Shape))) (field $vals (mut (ref null $TArr))) (field $own (mut i32))"
+    " (field $meta (mut (ref null $LuaTable))) (field $id i32) (field $arr (mut (ref null $TArr)))"
+    " (field $alen (mut i32)) (field $fvals (mut (ref null $FArr))) (field $farr (mut (ref null $FArr)))"
+    " (field $desc (ref $LDesc))";
+
+/* `{k1 = v1, ...}` at a layout site: its values, in source order, to the
+ * site's constructor function, which builds the struct. */
+void emit_layout_ctor(CG *c, const Expr *e, int l, int depth) {
+    int k = 0;
+    for (; k < n_lctors; k++)
+        if (lctors[k].expr == e) break;
+    if (k == n_lctors) {
+        if (n_lctors == cap_lctors) {
+            cap_lctors = cap_lctors ? cap_lctors * 2 : 32;
+            lctors = xrealloc(lctors, sizeof(LCtor) * (size_t)cap_lctors);
+        }
+        LCtor *lc = &lctors[n_lctors++];
+        const LayoutDesc *d = layout_desc(c, l);
+        lc->expr = e;
+        lc->layout = l;
+        lc->n = e->as.table_ctor.n_entries;
+        lc->slot = xcalloc((size_t)lc->n + 1, sizeof(int));
+        for (int i = 0; i < lc->n; i++) {
+            const TableEntry *en = &e->as.table_ctor.entries[i];
+            lc->slot[i] = en->kind == TENT_POSITIONAL ? -2 : layout_slot(d, en->key->as.s.bytes, en->key->as.s.len);
+        }
+    }
+    emit_linef(c, depth, "(call $lnew_%d\n", k);
+    for (int i = 0; i < e->as.table_ctor.n_entries; i++) emit_expr(c, e->as.table_ctor.entries[i].value, depth + 1);
+    emit_line(c, depth, ")\n");
+}
+
+/* Slot s of layout l, of the struct `r` (a WAT expression), as a Lua value. */
+static void emit_box_of(CG *c, const LayoutDesc *d, int l, int s, const char *r) {
+    switch (d->kind[s]) {
+    case LK_INT: wat_appendf(c->w, "(call $make_int (struct.get $Lay%d $f%d %s))", l, s, r); break;
+    case LK_FLOAT: wat_appendf(c->w, "(call $make_float (struct.get $Lay%d $f%d %s))", l, s, r); break;
+    case LK_NUM:
+        wat_appendf(c->w, "(call $layout_num_box (struct.get $Lay%d $f%d %s) (struct.get $Lay%d $k%d %s))", l, s, r, l,
+                    s, r);
+        break;
+    case LK_ANY: wat_appendf(c->w, "(struct.get $Lay%d $f%d %s)", l, s, r); break;
+    }
+}
+static void emit_box(CG *c, const LayoutDesc *d, int l, int s) { emit_box_of(c, d, l, s, "(local.get $l)"); }
+
+/* The struct field values for slot s from anyref `src` (a WAT expression). */
+static void emit_unbox(CG *c, const LayoutDesc *d, int s, const char *src) {
+    switch (d->kind[s]) {
+    case LK_INT: wat_appendf(c->w, "(call $layout_int %s)", src); break;
+    case LK_FLOAT: wat_appendf(c->w, "(call $layout_float %s)", src); break;
+    case LK_NUM: wat_appendf(c->w, "(call $layout_num_bits %s) (call $layout_num_kind %s)", src, src); break;
+    case LK_ANY: wat_appendf(c->w, "(call $layout_any %s)", src); break;
+    }
+}
+
+/* A br_table over a layout's slots, with `body(slot)` for each. */
+static void emit_slot_switch(CG *c, int n, void (*body)(CG *, int, int, void *), int l, void *ctx) {
+    for (int s = n - 1; s >= 0; s--) wat_appendf(c->w, "    (block $s%d\n", s);
+    wat_append(c->w, "      (br_table");
+    for (int s = 0; s < n; s++) wat_appendf(c->w, " $s%d", s);
+    wat_appendf(c->w, " $s%d (local.get $slot)))\n", n - 1);
+    /* The code for slot s follows block $s's end; the last slot's follows
+     * them all. */
+    for (int s = 0; s < n; s++) {
+        wat_append(c->w, "    ");
+        body(c, l, s, ctx);
+        wat_append(c->w, s + 1 < n ? ")\n" : "\n");
+    }
+}
+
+static void getter_case(CG *c, int l, int s, void *ctx) {
+    (void)ctx;
+    wat_append(c->w, "(return ");
+    emit_box(c, layout_desc(c, l), l, s);
+    wat_append(c->w, ")");
+}
+static void setter_case(CG *c, int l, int s, void *ctx) {
+    (void)ctx;
+    const LayoutDesc *d = layout_desc(c, l);
+    if (d->kind[s] == LK_NUM) {
+        wat_appendf(c->w, "(struct.set $Lay%d $f%d (local.get $l) (call $layout_num_bits (local.get $v)))", l, s);
+        wat_appendf(c->w, " (struct.set $Lay%d $k%d (local.get $l) (call $layout_num_kind (local.get $v)))", l, s);
+    } else {
+        wat_appendf(c->w, "(struct.set $Lay%d $f%d (local.get $l) ", l, s);
+        emit_unbox(c, d, s, "(local.get $v)");
+        wat_append(c->w, ")");
+    }
+    wat_append(c->w, " (return)");
+}
+
+/* ----- constant-key accesses on layout tables (phase 1) ----- */
+
+/* The layouts a table expression's value may have that hold `key`, into
+ * out (at most max); 0 when none (or the analysis didn't run). The value is
+ * re-evaluated in the function being emitted; at the fixpoint that changes
+ * no node. */
+static int receiver_layouts(CG *c, const Expr *tab, const char *key, size_t len, int *out, int max) {
+    Layouts *L = c->lay;
+    if (!L || !L->analyzed) return 0;
+    A *a = &L->a;
+    int saved = a->cur_fn;
+    a->cur_fn = c->cur_func_idx;
+    AV v = eval(a, tab);
+    int n = 0;
+    for (int s = 0; s < a->ns && n <= max; s++) {
+        int l = a->site_layout[s];
+        if (!bit(&v, s) || l < 0 || layout_slot(&a->layouts[l], key, len) < 0) continue;
+        int dup = 0;
+        for (int i = 0; i < n; i++) dup |= out[i] == l;
+        if (!dup) {
+            if (n == max) {
+                n = max + 1; /* too many to test one by one */
+                break;
+            }
+            out[n++] = l;
+        }
+    }
+    arena_reset(a);
+    a->cur_fn = saved;
+    return n > max ? 0 : n;
+}
+
+enum { LACC_MAX = 4 };
+typedef struct {
+    LayoutAccess form;
+    int n, lay[LACC_MAX], slot[LACC_MAX];
+} LAcc;
+static LAcc *laccs;
+static int n_laccs, cap_laccs;
+
+/* The function a constant-key access `tab.key` of the given form calls when
+ * its receiver may be a layout table: the inline-cached prelude entry's
+ * signature, with each possible layout's field read or written directly
+ * behind a cast, else the entry itself. NULL: use the entry. */
+const char *layout_access(CG *c, LayoutAccess form, const Expr *tab, const char *key, size_t len, char *buf,
+                          size_t cap) {
+    int ls[LACC_MAX];
+    int n = receiver_layouts(c, tab, key, len, ls, LACC_MAX);
+    if (!n) return NULL;
+    LAcc acc = {.form = form, .n = n};
+    for (int i = 0; i < n; i++) {
+        acc.lay[i] = ls[i];
+        acc.slot[i] = layout_slot(layout_desc(c, ls[i]), key, len);
+        /* a float store needs a field that can hold a float */
+        if (form == LACC_WRITE_F && layout_desc(c, ls[i])->kind[acc.slot[i]] == LK_INT) return NULL;
+    }
+    int k = 0;
+    for (; k < n_laccs; k++)
+        if (laccs[k].form == form && laccs[k].n == n && !memcmp(laccs[k].lay, acc.lay, sizeof acc.lay) &&
+            !memcmp(laccs[k].slot, acc.slot, sizeof acc.slot))
+            break;
+    if (k == n_laccs) {
+        if (n_laccs == cap_laccs) {
+            cap_laccs = cap_laccs ? cap_laccs * 2 : 32;
+            laccs = xrealloc(laccs, sizeof(LAcc) * (size_t)cap_laccs);
+        }
+        memset(&laccs[k], 0, sizeof(LAcc));
+        laccs[k] = acc;
+        n_laccs++;
+    }
+    snprintf(buf, cap, "$lacc%d", k);
+    return buf;
+}
+
+static void emit_access_fn(CG *c, int k) {
+    const LAcc *x = &laccs[k];
+    static const char *const SIG[] = {
+        [LACC_READ] = "(param $tv anyref) (param $k (ref $LuaString)) (param $line i32) (param $ic (ref $IC)) (result anyref)",
+        [LACC_READ_CELL] = ("(param $tv anyref) (param $k (ref $LuaString)) (param $line i32) (param $ic (ref $IC))"
+                            " (result i32 i64 f64 anyref)"),
+        [LACC_WRITE] = "(param $ic (ref $IC)) (param $tv anyref) (param $k (ref $LuaString)) (param $v anyref)",
+        [LACC_WRITE_F] = "(param $ic (ref $IC)) (param $tv anyref) (param $k (ref $LuaString)) (param $f f64)",
+    };
+    static const char *const FALLBACK[] = {
+        [LACC_READ] = "$lua_index_ic (local.get $tv) (local.get $k) (local.get $line) (local.get $ic)",
+        [LACC_READ_CELL] = "$lua_index_ic_cell (local.get $tv) (local.get $k) (local.get $line) (local.get $ic)",
+        [LACC_WRITE] = "$lua_tabset_ic (local.get $ic) (local.get $tv) (local.get $k) (local.get $v)",
+        [LACC_WRITE_F] = "$lua_tabset_ic_f (local.get $ic) (local.get $tv) (local.get $k) (local.get $f)",
+    };
+    wat_appendf(c->w, "  (func $lacc%d %s\n    (local $b i64) (local $a anyref)\n", k, SIG[x->form]);
+    for (int i = 0; i < x->n; i++) {
+        int l = x->lay[i], s = x->slot[i];
+        const LayoutDesc *d = layout_desc(c, l);
+        char r[64];
+        snprintf(r, sizeof r, "(ref.cast (ref $Lay%d) (local.get $tv))", l);
+        wat_appendf(c->w, "    (if (ref.test (ref $Lay%d) (local.get $tv)) (then\n      ", l);
+        switch (x->form) {
+        case LACC_READ:
+            wat_append(c->w, "(return ");
+            emit_box_of(c, d, l, s, r);
+            wat_append(c->w, ")");
+            break;
+        case LACC_READ_CELL:
+            switch (d->kind[s]) {
+            case LK_INT:
+                wat_appendf(c->w, "(return (i32.const 1) (struct.get $Lay%d $f%d %s) (f64.const 0) (ref.null any))", l, s, r);
+                break;
+            case LK_FLOAT:
+                wat_appendf(c->w, "(return (i32.const 2) (i64.const 0) (struct.get $Lay%d $f%d %s) (ref.null any))", l, s, r);
+                break;
+            case LK_NUM:
+                wat_appendf(c->w, "(local.set $b (struct.get $Lay%d $f%d %s))\n      ", l, s, r);
+                wat_appendf(c->w, "(return (i32.add (i32.const 1) (struct.get $Lay%d $k%d %s)) (local.get $b)"
+                                  " (f64.reinterpret_i64 (local.get $b)) (ref.null any))",
+                            l, s, r);
+                break;
+            case LK_ANY:
+                wat_appendf(c->w, "(local.set $a (struct.get $Lay%d $f%d %s))\n      ", l, s, r);
+                wat_append(c->w, "(return (call $unbox_num (local.get $a)) (local.get $a))");
+                break;
+            }
+            break;
+        case LACC_WRITE:
+            if (d->kind[s] == LK_NUM) {
+                wat_appendf(c->w, "(struct.set $Lay%d $f%d %s (call $layout_num_bits (local.get $v)))\n      ", l, s, r);
+                wat_appendf(c->w, "(struct.set $Lay%d $k%d %s (call $layout_num_kind (local.get $v)))", l, s, r);
+            } else {
+                wat_appendf(c->w, "(struct.set $Lay%d $f%d %s ", l, s, r);
+                emit_unbox(c, d, s, "(local.get $v)");
+                wat_append(c->w, ")");
+            }
+            wat_append(c->w, " (return)");
+            break;
+        case LACC_WRITE_F:
+            switch (d->kind[s]) {
+            case LK_FLOAT: wat_appendf(c->w, "(struct.set $Lay%d $f%d %s (local.get $f))", l, s, r); break;
+            case LK_NUM:
+                wat_appendf(c->w, "(struct.set $Lay%d $f%d %s (i64.reinterpret_f64 (local.get $f)))\n      ", l, s, r);
+                wat_appendf(c->w, "(struct.set $Lay%d $k%d %s (i32.const 1))", l, s, r);
+                break;
+            default: wat_appendf(c->w, "(struct.set $Lay%d $f%d %s (call $make_float (local.get $f)))", l, s, r); break;
+            }
+            wat_append(c->w, " (return)");
+            break;
+        }
+        wat_append(c->w, "))\n");
+    }
+    wat_appendf(c->w, "    (return_call %s))\n", FALLBACK[x->form]);
+}
+
+/* Types, getters, setters and descriptors of every layout; the constructor
+ * functions of the sites emit_layout_ctor lowered; the slot markers. Before
+ * emit_kstr_globals, since constructors name their keys' constant strings. */
+void layout_emit_module(CG *c) {
+    int nl = layout_count(c), max_n = 0;
+    if (!nl) goto done;
+    wat_append(c->w, "\n  ;; Table layouts (src/codegen/layout.c; design note 26)\n");
+    for (int l = 0; l < nl; l++) {
+        const LayoutDesc *d = layout_desc(c, l);
+        if (d->n > max_n) max_n = d->n;
+        wat_appendf(c->w, "  (type $Lay%d (sub final $LuaLayout (struct %s", l, BASE_FIELDS);
+        for (int s = 0; s < d->n; s++) {
+            static const char *const T[] = {"i64", "f64", "i64", "anyref"};
+            wat_appendf(c->w, " (field $f%d (mut %s))", s, T[d->kind[s]]);
+            if (d->kind[s] == LK_NUM) wat_appendf(c->w, " (field $k%d (mut i32))", s);
+        }
+        wat_append(c->w, ")))\n");
+        wat_appendf(c->w, "  (func $lget%d (type $LGetFn) (param $t (ref $LuaLayout)) (param $slot i32) (result anyref)\n"
+                          "    (local $l (ref $Lay%d))\n"
+                          "    (local.set $l (ref.cast (ref $Lay%d) (local.get $t)))\n",
+                    l, l, l);
+        emit_slot_switch(c, d->n, getter_case, l, NULL);
+        wat_append(c->w, "    unreachable)\n");
+        wat_appendf(c->w, "  (func $lset%d (type $LSetFn) (param $t (ref $LuaLayout)) (param $slot i32) (param $v anyref)\n"
+                          "    (local $l (ref $Lay%d))\n"
+                          "    (local.set $l (ref.cast (ref $Lay%d) (local.get $t)))\n",
+                    l, l, l);
+        emit_slot_switch(c, d->n, setter_case, l, NULL);
+        wat_append(c->w, "    unreachable)\n");
+        wat_appendf(c->w, "  (elem declare func $lget%d $lset%d)\n", l, l);
+        wat_appendf(c->w, "  (global $ldesc%d (ref $LDesc) (struct.new $LDesc (ref.func $lget%d) (ref.func $lset%d)))\n", l,
+                    l, l);
+    }
+    for (int k = 0; k < n_lctors; k++) {
+        const LCtor *lc = &lctors[k];
+        const LayoutDesc *d = layout_desc(c, lc->layout);
+        const Expr *e = lc->expr;
+        int nl = 0;
+        for (int i = 0; i < lc->n; i++) nl += lc->slot[i] >= 0;
+        wat_appendf(c->w, "  (global $lshape%d (mut (ref null $Shape)) (ref.null $Shape))\n", k);
+        wat_appendf(c->w, "  (func $lnew%d_shape (result (ref $Shape))\n"
+                          "    (if (ref.is_null (global.get $lshape%d))\n"
+                          "      (then (global.set $lshape%d (call $shape_for_keys (array.new_fixed $TArr %d",
+                    k, k, k, nl);
+        for (int i = 0; i < lc->n; i++) {
+            if (lc->slot[i] < 0) continue;
+            const Expr *key = e->as.table_ctor.entries[i].key;
+            char eb[160];
+            wat_appendf(c->w, " %s", kstr_expr(c, key->as.s.bytes, key->as.s.len, eb, sizeof eb));
+        }
+        wat_appendf(c->w, ")))))\n    (ref.as_non_null (global.get $lshape%d)))\n", k);
+        wat_appendf(c->w, "  (func $lnew_%d", k);
+        for (int i = 0; i < lc->n; i++) wat_appendf(c->w, " (param $p%d anyref)", i);
+        wat_appendf(c->w, " (result anyref)\n    (local $id i32) (local $t (ref null $Lay%d))\n", lc->layout);
+        wat_append(c->w, "    (local.set $id (global.get $g_next_table_id))\n"
+                         "    (global.set $g_next_table_id (i32.add (local.get $id) (i32.const 1)))\n");
+        wat_appendf(c->w, "    (local.set $t (struct.new $Lay%d (call $lnew%d_shape) (array.new_fixed $TArr %d", lc->layout,
+                    k, nl);
+        for (int i = 0; i < lc->n; i++)
+            if (lc->slot[i] >= 0) wat_appendf(c->w, " (global.get $g_lmark%d)", lc->slot[i]);
+        wat_appendf(c->w, ")\n      (i32.const 0) (ref.null $LuaTable) (local.get $id) (ref.null $TArr) (i32.const 0)"
+                          " (ref.null $FArr) (ref.null $FArr) (global.get $ldesc%d)\n     ",
+                    lc->layout);
+        for (int s = 0; s < d->n; s++) {
+            int p = 0;
+            while (p < lc->n && lc->slot[p] != s) p++;
+            char src[32];
+            snprintf(src, sizeof src, "(local.get $p%d)", p);
+            wat_append(c->w, " ");
+            emit_unbox(c, d, s, src);
+        }
+        wat_append(c->w, "))\n");
+        /* The other entries, in order, as the constructor would store them:
+         * a key that may be nil into the hash part (nil stores nothing),
+         * positional values into the array part. */
+        int pos = 1;
+        for (int i = 0; i < lc->n; i++) {
+            if (lc->slot[i] >= 0) continue;
+            if (lc->slot[i] == -2) {
+                wat_appendf(c->w, "    (call $tab_set_ik (ref.as_non_null (local.get $t)) (i64.const %d) (local.get $p%d))\n",
+                            pos++, i);
+                continue;
+            }
+            const Expr *key = e->as.table_ctor.entries[i].key;
+            char eb[160];
+            wat_appendf(c->w, "    (call $tab_set_hash_str (ref.as_non_null (local.get $t)) %s (i32.const %d) (local.get $p%d))\n",
+                        kstr_expr(c, key->as.s.bytes, key->as.s.len, eb, sizeof eb),
+                        (int)kstr_hash(key->as.s.bytes, key->as.s.len), i);
+        }
+        wat_append(c->w, "    (local.get $t))\n");
+    }
+    for (int s = 0; s < max_n; s++)
+        wat_appendf(c->w, "  (global $g_lmark%d (ref $LMark) (struct.new $LMark (i32.const %d)))\n", s, s);
+    for (int k = 0; k < n_laccs; k++) emit_access_fn(c, k);
+done:
+    free(laccs);
+    laccs = NULL;
+    n_laccs = cap_laccs = 0;
+    for (int k = 0; k < n_lctors; k++) free(lctors[k].slot);
+    free(lctors);
+    lctors = NULL;
+    n_lctors = cap_lctors = 0;
 }

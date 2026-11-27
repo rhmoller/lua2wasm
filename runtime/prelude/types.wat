@@ -131,6 +131,31 @@
       (field $fvals (mut (ref null $FArr)))
       (field $farr  (mut (ref null $FArr)))))))
 
+  ;; Table layouts (docs/design/26-table-layouts.md). A table built by a
+  ;; constructor the whole-program analysis lays out (src/codegen/layout.c) is
+  ;; a $LuaLayout: a $LuaTable whose extra struct fields hold its constant
+  ;; keys' values, typed (codegen emits one final subtype per layout). Its
+  ;; shape lists those keys like any table's; their value slots hold an $LMark
+  ;; naming the struct field, so generic code reaches them through the
+  ;; layout's getter and setter ($hval / $hset). Compiled code that knows the
+  ;; layout reads the struct field directly.
+  (type $LMark (struct (field $slot i32)))
+  (rec
+    (type $LuaLayout (sub $LuaTable (struct
+      (field $shape (mut (ref $Shape)))
+      (field $vals (mut (ref null $TArr)))
+      (field $own  (mut i32))
+      (field $meta (mut (ref null $LuaTable)))
+      (field $id   i32)
+      (field $arr  (mut (ref null $TArr)))
+      (field $alen (mut i32))
+      (field $fvals (mut (ref null $FArr)))
+      (field $farr  (mut (ref null $FArr)))
+      (field $desc (ref $LDesc)))))
+    (type $LDesc (struct (field $get (ref $LGetFn)) (field $set (ref $LSetFn))))
+    (type $LGetFn (func (param (ref $LuaLayout)) (param i32) (result anyref)))
+    (type $LSetFn (func (param (ref $LuaLayout)) (param i32) (param anyref))))
+
   ;; Inline caches for constant-key access sites (docs/design/23): codegen
   ;; gives every `t.name` read/write site an $IC and every `obj:m(...)` site a
   ;; $MIC, held in an immutable module global. $pos is valid for $shape: a

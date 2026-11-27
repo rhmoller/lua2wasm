@@ -285,6 +285,8 @@ typedef struct {
     Explain *ex;
     /* --count / --explain --counts (count.c): the counted sites (NULL: off). */
     Counts *cnt;
+    /* Table layouts (layout.c), NULL before layout_analyze. */
+    struct Layouts *lay;
     SlotWhy *why_target;
     const SlotWhy *cur_why_int, *cur_why_float, *cur_why_maybe;
     /* A forced tree-shake of a program that can reach builtins by name:
@@ -571,7 +573,39 @@ void ex_record_global(CG *c, const Expr *e);
 void ex_tree_shake(CG *c, int state, const TreeShakeEscape *esc, int removed, int total);
 
 /* ----- layout.c ----- */
-void layout_report(CG *c, int closed, const TreeShakeEscape *esc);
+/* Table layouts (design note 26): the whole-program analysis, run at -O1 on
+ * a globally closed program. A layout is a set of always-present constant
+ * string keys, sorted (a key's index is its struct field, its "slot"), and
+ * each field's kind. */
+typedef enum { LK_INT,
+               LK_FLOAT,
+               LK_NUM, /* integer or float: an i64 payload and a kind */
+               LK_ANY } LayoutKind;
+typedef struct {
+    int n;
+    const char **key;
+    size_t *len;
+    LayoutKind *kind;
+} LayoutDesc;
+void layout_analyze(CG *c, int closed, const TreeShakeEscape *esc);
+void layout_dump(CG *c);
+int layout_of_ctor(const CG *c, const Expr *ctor); /* the constructor's layout, or -1 */
+int layout_count(const CG *c);
+const LayoutDesc *layout_desc(const CG *c, int l);
+int layout_slot(const LayoutDesc *d, const char *key, size_t len);
+void layout_free(CG *c);
+void emit_layout_ctor(CG *c, const Expr *e, int l, int depth);
+/* A constant-key access whose receiver may be a layout table: the function to
+ * call instead of the inline-cached prelude entry of the same signature
+ * ($lua_index_ic, $lua_index_ic_cell, $lua_tabset_ic, $lua_tabset_ic_f), or
+ * NULL to call the entry. */
+typedef enum { LACC_READ,
+               LACC_READ_CELL,
+               LACC_WRITE,
+               LACC_WRITE_F } LayoutAccess;
+const char *layout_access(CG *c, LayoutAccess form, const Expr *tab, const char *key, size_t len, char *buf,
+                          size_t cap);
+void layout_emit_module(CG *c);
 
 /* ----- count.c ----- */
 /* Site kinds, shared by explain.c's records and count.c's fingerprint. */

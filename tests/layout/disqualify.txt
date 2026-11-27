@@ -9,12 +9,12 @@ site 13: layout L3
 site 15: no layout, escapes at line 16 (passed to unknown code)
 site 18: no layout, escapes at line 20 (held by an escaped table)
 site 19: no layout, escapes at line 20 (passed to unknown code)
-site 22: no layout, no constant string fields
+site 22: no layout, an empty constructor
 layout L1, from site 6
-  i: integer
-  j: integer
+  i: integer [int]
+  j: integer [int]
 layout L2, from site 9
-  v: integer
+  v: integer [int]
 layout L3, from site 13
-  k: integer
+  k: integer [int]
 function 12() -> nil|integer

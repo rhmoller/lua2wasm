@@ -189,10 +189,13 @@ void emit_target_open(CG *c, const AssignTarget *t, int depth) {
         /* Constant string key: $lua_tabset_sk stores to the hash part directly
          * when there is no metatable, else dispatches __newindex; the
          * inline-cached $lua_tabset_ic first tries the site's cached slot. */
-        char icb[48];
+        char icb[48], lab[32];
         const char *ic = ic_new(c, icb, sizeof icb);
+        const char *la = ic ? layout_access(c, LACC_WRITE, t->as.index.table, t->as.index.key->as.s.bytes,
+                                            t->as.index.key->as.s.len, lab, sizeof lab)
+                            : NULL;
         emit_indent(c, depth);
-        if (ic) wat_appendf(c->w, "(call $lua_tabset_ic %s\n", ic);
+        if (ic) wat_appendf(c->w, "(call %s %s\n", la ? la : "$lua_tabset_ic", ic);
         else wat_append(c->w, "(call $lua_tabset_sk\n");
         emit_expr(c, t->as.index.table, depth + 1);
         emit_string_literal(c, t->as.index.key->as.s.bytes, t->as.index.key->as.s.len, depth + 1);
@@ -962,9 +965,13 @@ static void emit_index_expr(CG *c, const Expr *e, int depth) {
          * hash part (strings never live in the array part), through the
          * site's inline cache when the specializer is on. */
         ex_index(c, e, IDX_CONST);
-        char icb[48];
+        char icb[48], lab[32];
         const char *ic = ic_new(c, icb, sizeof icb);
-        emit_line(c, depth, ic ? "(call $lua_index_ic\n" : "(call $lua_index_sk\n");
+        const char *la = ic ? layout_access(c, LACC_READ, e->as.index.table, e->as.index.key->as.s.bytes,
+                                            e->as.index.key->as.s.len, lab, sizeof lab)
+                            : NULL;
+        if (la) emit_linef(c, depth, "(call %s\n", la);
+        else emit_line(c, depth, ic ? "(call $lua_index_ic\n" : "(call $lua_index_sk\n");
         emit_expr(c, e->as.index.table, depth + 1);
         emit_string_literal(c, e->as.index.key->as.s.bytes, e->as.index.key->as.s.len, depth + 1);
         emit_linef(c, depth + 1, "(i32.const %d)%s%s\n", e->line, ic ? " " : "", ic ? ic : "");
@@ -1038,6 +1045,12 @@ static int ctor_is_list(const Expr *e) {
 
 static void emit_table_ctor(CG *c, const Expr *e, int depth) {
     int n = e->as.table_ctor.n_entries;
+    int lay = layout_of_ctor(c, e);
+    if (lay >= 0) {
+        /* A record the layout analysis gave a struct type (design note 26). */
+        emit_layout_ctor(c, e, lay, depth);
+        return;
+    }
     if (ctor_is_list(e)) {
         /* `{v1, ..., vn}`: the values in one array, which becomes the array part. */
         emit_line(c, depth, "(call $tab_new_arr\n");
