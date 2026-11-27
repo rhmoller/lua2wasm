@@ -462,6 +462,35 @@ static int count_of(const char *s, const char *needle) {
     return n;
 }
 
+/* A method nothing calls directly (Sub:update, reached only by a method
+ * call the analysis can't pin) runs through its generic entries, with its
+ * parameters as Lua values; signature inference must see the calls inside it
+ * with arguments of any kind, so `Base.update(self, dt)` there still reaches
+ * Base.update's direct entry (instead of typing it for an integer self). */
+static MunitResult test_super_call_direct(const MunitParameter params[], void *fixture) {
+    (void)params; (void)fixture;
+    char *m = module_wat("local Base = {}\n"
+                         "Base.__index = Base\n"
+                         "function Base.new() return setmetatable({age = 0}, Base) end\n"
+                         "function Base:update(dt) self.age = self.age + dt end\n"
+                         "local Sub = setmetatable({}, {__index = Base})\n"
+                         "Sub.__index = Sub\n"
+                         "function Sub.new() local o = Base.new(); return setmetatable(o, Sub) end\n"
+                         "function Sub:update(dt) Base.update(self, dt) end\n"
+                         "local xs = {Sub.new(), Base.new()}\n"
+                         "for i = 1, 2 do xs[i]:update(0.5) end\n"
+                         "print(xs[1].age)\n",
+                         1);
+    const char *sub = strstr(m, "(func $user_3_f ");
+    munit_assert_not_null(sub);
+    const char *end = strstr(sub + 1, "(func ");
+    munit_assert_not_null(end);
+    const char *hit = strstr(sub, "(call $user_1_da");
+    munit_assert_true(hit && hit < end);
+    free(m);
+    return MUNIT_OK;
+}
+
 /* The main chunk's outermost loops, and those of a local function it calls
  * exactly once outside any loop, run in functions of their own ($ol_N) that
  * the caller calls until they report the loop done (src/codegen/outline.c). */
@@ -563,6 +592,7 @@ static MunitTest tests[] = {
     { "/inline_caches",        test_inline_caches,          NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/direct_method_calls",  test_direct_method_calls,    NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/table_locals_not_maybe", test_table_locals_not_maybe, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
+    { "/super_call_direct", test_super_call_direct, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/type_names_shared",    test_type_names_shared,      NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/concat_flatten",       test_concat_flatten,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/run_once_loops",       test_run_once_loops,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },

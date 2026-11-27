@@ -1015,33 +1015,36 @@ static void infer_step_body(CG *c, const Block *body, int n_locals, int n_params
 }
 
 /* Allocate and infer c->sigs for every user function. */
-void infer_signatures(CG *c, const ParseResult *pr) {
-    int n = (int)pr->funcs.count;
-    c->n_sigs = n;
-    c->sigs = xcalloc(n, sizeof *c->sigs);
-    for (int i = 0; i < n; i++) {
+/* The starting signatures: results optimistic (narrowing downward), params
+ * unset (narrowed by sites), except a parameter that is reassigned or
+ * captured, and every parameter of a function no direct call reaches
+ * (generic[i]: it runs only through its generic entries, where parameters
+ * are Lua values, so the call sites inside it pass values of any kind). */
+static void init_signatures(CG *c, const ParseResult *pr, const unsigned char *generic) {
+    for (int i = 0; i < c->n_sigs; i++) {
         const LuaFunc *fn = pr->funcs.items[i];
         FuncSig *sg = &c->sigs[i];
         sg->n_params = fn->n_params;
-        sg->ret_ty = NT_INT; /* optimistic; narrows downward */
+        sg->ret_ty = NT_INT;
         sg->has_site = 0;
+        free(sg->param_ty);
         sg->param_ty = fn->n_params ? xcalloc(fn->n_params, sizeof(NumTy)) : NULL;
-        /* A parameter is eligible for unboxing only if it is never reassigned
-         * and never captured; others are pinned to NT_ANY. */
         int nl = fn->n_locals;
         unsigned char *reassigned = xcalloc(nl, 1);
         walk_stmts(&fn->body, mark_reassigned_visit, &(Reassigned){reassigned, nl});
         for (int p = 0; p < fn->n_params; p++) {
-            int pinned = reassigned[p] || (fn->captured && fn->captured[p]);
-            sg->param_ty[p] = pinned ? NT_ANY : NT_UNSET; /* narrowed by sites */
+            int pinned = (generic && generic[i]) || reassigned[p] || (fn->captured && fn->captured[p]);
+            sg->param_ty[p] = pinned ? NT_ANY : NT_UNSET;
         }
         free(reassigned);
     }
+}
 
+static void infer_fixpoint(CG *c, const ParseResult *pr) {
     int changed = 1;
     while (changed) {
         changed = 0;
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < c->n_sigs; i++) {
             const LuaFunc *fn = pr->funcs.items[i];
             infer_step_body(c, &fn->body, fn->n_locals, fn->n_params, fn->captured,
                             c->sigs[i].param_ty, fn, i, &changed);
@@ -1049,6 +1052,22 @@ void infer_signatures(CG *c, const ParseResult *pr) {
         infer_step_body(c, &pr->main_body, pr->main_n_locals, 0, pr->main_captured,
                         NULL, NULL, -1, &changed);
     }
+}
+
+void infer_signatures(CG *c, const ParseResult *pr) {
+    int n = (int)pr->funcs.count;
+    c->n_sigs = n;
+    c->sigs = xcalloc(n, sizeof *c->sigs);
+    /* Which functions direct calls reach doesn't depend on the signatures:
+     * a first fixpoint finds them, and a second runs with the others'
+     * parameters as values of any kind. */
+    init_signatures(c, pr, NULL);
+    infer_fixpoint(c, pr);
+    unsigned char *generic = xcalloc((size_t)n + 1, 1);
+    for (int i = 0; i < n; i++) generic[i] = !c->sigs[i].has_site;
+    init_signatures(c, pr, generic);
+    infer_fixpoint(c, pr);
+    free(generic);
 
     /* Finalize: a parameter with no narrowing evidence (NT_UNSET) becomes ANY,
      * and a function nothing direct-calls keeps its (dead) entries fully boxed —
