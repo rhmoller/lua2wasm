@@ -625,3 +625,42 @@ a `tests/diff/cases/layout_sound_*` case, run in every compile mode.
 A value that reaches a layout field the analysis didn't predict hits
 `$layout_mismatch`: a bare `unreachable`, or under `--check-proofs` a
 message first.
+
+## As built: OO call paths (2026-11-27)
+
+Commits `f934ecf` through `3d3c9db`, each behind a diff case run in every
+compile mode. These work on how OO code reaches its methods and metamethods:
+
+- **Nil-guarded direct metamethods.** A table operand that may also be nil
+  (an array element) gets the direct call; a nil takes the generic operator
+  (`metamethod_nil_operand`).
+- **Table-only locals aren't maybe-typed.** A local the analysis shows
+  never holds a number or string stays a plain slot, so its operators reach
+  their handlers (`layout_never_number`).
+- **Generic-only functions infer with untyped arguments.** Signature
+  inference runs twice: the first finds which functions direct calls reach,
+  the second pins the others' parameters to "any", so a super call inside
+  a method reached only generically goes direct.
+- **The __index chain cache** (`$XIC`, runtime/prelude/index.wat): a read of
+  a key the receiver lacks caches the chain that resolves it, shape by
+  shape (`index_chain_cache`).
+- **Cell parameters** (`FuncSig.cell`): a direct entry takes an
+  int-or-float parameter as a maybe cell when it computes with it or stores
+  it into an unboxed field; layout constructors take int, float and
+  int-or-float fields unboxed. This removed the box/unbox of every
+  `vec(a.x + b.x, ...)` (`cell_params`).
+- **Aliases in initialization phases.** `C.__add = C.add` reads a key
+  stored earlier in the phase: a raw read, so the phase continues
+  (`phase_read`). A method call's receiver no longer counts as a
+  multi-value argument, so `a:f():g()` calls each method directly.
+- **Closures made once.** A function expression run at most once (in the
+  main chunk or a run-once function, outside loops, with no goto) keeps its
+  closure in `$clo<f>`. A pinned method call whose lookup runs no code
+  (`raw_lookup`) and a direct metamethod take the callee from there instead
+  of an inline cache. Under `--check-proofs`, the lookup runs and must find
+  that closure (`closure_once`).
+
+Per-caller allocation sites (context-sensitive heap cloning) were
+measured first and set aside. Hand-splitting entities' constructors bounds
+them at about 5%. They also need a metatable strong update, because a
+subclass constructor re-metatables the table its base constructor built.

@@ -10,8 +10,9 @@ item lands or a measurement changes.
 Seconds, best of three, on one machine, Node 26, 2026-11-27 (after design
 note 26: table layouts, direct calls and metamethods, float versions, type
 tests, polymorphic method caches, raw lengths, nil-guarded direct
-metamethods, table-only locals and generic-only signature inference; load
-average under 3, with other work running on the machine).
+metamethods, table-only locals, generic-only signature inference, the
+__index chain cache, cell parameters, init-phase aliases and closures made
+once; load average under 3, with other work running on the machine).
 `TIME` is `os.clock()`, CPU time, which for lua2wasm includes V8's
 background compiler and parallel GC threads; `wall` is the same run timed
 by the wall clock (`LUA2WASM_CLOCK=wall`), the fairer comparison with
@@ -19,19 +20,19 @@ single-threaded Lua. LuaJIT is there for scale.
 
 | bench | lua5.5 | luajit | lua2wasm | ratio | wall | wall ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| nbody | 0.436 | 0.038 | 0.067 | 0.15× | 0.061 | 0.14× |
-| spectralnorm | 0.908 | 0.035 | 0.199 | 0.22× | 0.192 | 0.21× |
-| vectors | 1.088 | 0.524 | 0.353 | 0.32× | 0.329 | 0.30× |
-| binarytrees | 0.357 | 0.171 | 0.118 | 0.33× | 0.083 | 0.23× |
-| fannkuch | 0.824 | 0.214 | 0.341 | 0.41× | 0.339 | 0.41× |
-| entities | 0.691 | 0.077 | 0.290 | 0.42× | 0.247 | 0.36× |
-| oo | 0.458 | 0.071 | 0.200 | 0.44× | 0.181 | 0.40× |
-| nbody_arr | 0.384 | 0.034 | 0.220 | 0.57× | 0.211 | 0.55× |
-| tilemap | 0.287 | 0.126 | 0.194 | 0.68× | 0.147 | 0.51× |
-| closures | 0.074 | 0.049 | 0.057 | 0.77× | 0.040 | 0.54× |
-| particles | 0.591 | 0.104 | 0.460 | 0.78× | 0.423 | 0.72× |
-| hashtab | 0.100 | 0.030 | 0.113 | 1.13× | 0.070 | 0.70× |
-| strings | 0.065 | 0.037 | 0.106 | 1.63× | 0.060 | 0.92× |
+| nbody | 0.434 | 0.040 | 0.068 | 0.16× | 0.062 | 0.14× |
+| vectors | 1.087 | 0.531 | 0.233 | 0.21× | 0.209 | 0.19× |
+| spectralnorm | 0.895 | 0.035 | 0.200 | 0.22× | 0.193 | 0.22× |
+| oo | 0.456 | 0.072 | 0.112 | 0.25× | 0.102 | 0.22× |
+| entities | 0.683 | 0.077 | 0.202 | 0.30× | 0.160 | 0.23× |
+| binarytrees | 0.361 | 0.173 | 0.116 | 0.32× | 0.086 | 0.24× |
+| fannkuch | 0.825 | 0.210 | 0.339 | 0.41× | 0.338 | 0.41× |
+| nbody_arr | 0.388 | 0.036 | 0.223 | 0.57× | 0.212 | 0.55× |
+| tilemap | 0.305 | 0.129 | 0.210 | 0.69× | 0.157 | 0.51× |
+| closures | 0.075 | 0.051 | 0.054 | 0.72× | 0.036 | 0.48× |
+| particles | 0.589 | 0.105 | 0.471 | 0.80× | 0.436 | 0.74× |
+| hashtab | 0.102 | 0.037 | 0.110 | 1.08× | 0.075 | 0.74× |
+| strings | 0.068 | 0.040 | 0.111 | 1.63× | 0.059 | 0.87× |
 
 ## Measuring
 
@@ -96,9 +97,17 @@ classes per site, and `#` without a reachable __len as a typed integer
 metamethods on a table-or-nil operand, locals that only hold tables kept
 out of the maybe-number lowering, and calls inside generic-only functions
 inferred with untyped arguments (vectors 0.50 -> 0.35, entities 0.31 ->
-0.29). Open: entities' `enemies[i]:update` stays indirect because every
-entity comes from one constructor site in `Entity.new` (needs a
-per-caller allocation site for small factory functions); typed array
+0.29); then a cache for keys an __index chain lacks, int-or-float
+parameters passed as maybe cells with unboxed constructor fields,
+`C.__add = C.add` in initialization phases, chained method calls, and
+callees taken from the global of a closure made once (vectors 0.35 ->
+0.23, entities 0.29 -> 0.20, oo 0.20 -> 0.11). Open: entities'
+`enemies[i]:update` stays indirect because every entity comes from one
+constructor site in `Entity.new`; per-caller allocation sites would pin it,
+but need a metatable strong update too (Enemy.new re-metatables the table
+Entity.new made) and measured at most 5% (hand-split constructors), so
+they wait. A fast entry's `return f(...)` to a known function stays an
+indirect tail call (only generic entries tail-call direct entries). Typed array
 parts (phase 2: element reads are int-or-float-or-nil, so they need bounds
 or speculation to pay), vectors' metamethods running in two entries, and
 int-or-float values in short-lived tables (the field counters don't drop
