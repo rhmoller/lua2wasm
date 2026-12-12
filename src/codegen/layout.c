@@ -395,7 +395,8 @@ static AV multi_from(A *a, const Multi *m, int p) {
 typedef struct {
     AV *fixed;
     int n_fixed;
-    Multi tail; /* positions after the fixed ones (M_NONE: none) */
+    Multi tail;      /* positions after the fixed ones (M_NONE: none) */
+    int a0_quotient; /* the first argument is an integer over a constant (int_range_quotient) */
 } Args;
 
 static AV args_at(A *a, const Args *g, int p) {
@@ -851,7 +852,18 @@ static void call_builtin(A *a, int b, const Args *g, Res r) {
         if (name_is(b, "type")) res_prim(a, r, 0, P_STR | P_NIL);
         else if (name_is(b, "ult")) res_prim(a, r, 0, P_BOOL);
         else if (name_is(b, "tointeger")) res_prim(a, r, 0, P_INT | P_NIL);
-        else if (name_is(b, "floor") || name_is(b, "ceil")) res_prim(a, r, 0, P_NUM);
+        else if (name_is(b, "abs") && a0.prim && !(a0.prim & ~P_NUM))
+            res_prim(a, r, 0, a0.prim); /* the same kind (abs(mininteger) wraps) */
+        else if ((name_is(b, "max") || name_is(b, "min")) && (g->n_fixed >= 1 || g->tail.kind != M_NONE)) {
+            /* one of the arguments as passed; compares tables via __lt */
+            AV all = args_from(a, g, 0);
+            if (has_tables(a, all)) {
+                Args hm = args2(a, all, all);
+                call_meta(a, all, key_lit(a, "__lt"), &hm, NULL, 0);
+            }
+            res_join(a, r, 0, all);
+        } else if (name_is(b, "floor") || name_is(b, "ceil"))
+            res_prim(a, r, 0, a0.prim == P_INT || g->a0_quotient ? P_INT : P_NUM);
         else if (name_is(b, "sqrt") || name_is(b, "sin") || name_is(b, "cos") || name_is(b, "tan") ||
                  name_is(b, "asin") || name_is(b, "acos") || name_is(b, "atan") || name_is(b, "exp") ||
                  name_is(b, "log") || name_is(b, "deg") || name_is(b, "rad") || name_is(b, "fmod"))
@@ -1055,6 +1067,11 @@ static void eval_call(A *a, const Expr *e, int base) {
     }
     AV fn = eval(a, e->as.call.callee);
     Args g = eval_args(a, NULL, e->as.call.args, e->as.call.nargs);
+    if (e->as.call.nargs >= 1) {
+        const Expr *x = int_range_quotient(e->as.call.args[0]);
+        AV xv = x ? eval(a, x) : tmp(a, 0);
+        g.a0_quotient = x && xv.prim == P_INT && !has_tables(a, xv); /* a table might have __div */
+    }
     int s = pm_get(&a->ctors, e); /* table.pack / table.create */
     a->collect = s >= 0;
     call_value(a, fn, &g, r);

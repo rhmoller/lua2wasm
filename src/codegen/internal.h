@@ -567,6 +567,10 @@ MathBuiltin callee_math_kind(CG *c, const Expr *callee);
 /* A one-argument call of a math builtin with a typed-number argument: its
  * result type (NT_ANY when it isn't one), and its inline emission. */
 NumTy math_call_type(CG *c, const Expr *e);
+/* `x / k` for a constant k with |k| >= 2: the numerator x, else NULL. When x
+ * is an integer the quotient is finite with |x / k| <= 2^62, so its floor and
+ * ceiling are integers (math.floor(n / 2) is an integer, not int-or-float). */
+const Expr *int_range_quotient(const Expr *e);
 void emit_typed_math_call(CG *c, const Expr *e, int depth);
 void emit_maybe_lower(CG *c, const Expr *e, const MCell *d, int depth);
 void emit_maybe_store(CG *c, int slot, const Expr *e, int depth);

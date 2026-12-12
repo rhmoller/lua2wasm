@@ -400,6 +400,28 @@ static MunitResult test_table_locals_not_maybe(const MunitParameter params[], vo
     return MUNIT_OK;
 }
 
+/* math.floor of an integer over a constant |k| >= 2 always fits an integer,
+ * so it is one: `math.floor(n / 2)` truncates the floored quotient to an i64,
+ * and a field it is stored in holds only integers (no int-or-float checks). */
+static MunitResult test_floor_quotient_int(const MunitParameter params[], void *fixture) {
+    (void)params; (void)fixture;
+    char *m = main_func_wat("local n = 7\n"
+                            "local h = math.floor(n / 2)\n"
+                            "local q = math.ceil(n / 3)\n"
+                            "print(h + 1, q + 1)\n");
+    munit_assert_not_null(strstr(m, "(i64.trunc_f64_s (f64.floor"));
+    munit_assert_not_null(strstr(m, "(i64.trunc_f64_s (f64.ceil"));
+    munit_assert_null(strstr(m, "$builtin_math_floor"));
+    free(m);
+    /* a float numerator might not fit: the builtin decides */
+    m = main_func_wat("local x = tonumber(\"7.5\") + 0.0\n"
+                      "local h = math.floor(x / 2)\n"
+                      "print(h + 1)\n");
+    munit_assert_null(strstr(m, "(i64.trunc_f64_s (f64.floor"));
+    free(m);
+    return MUNIT_OK;
+}
+
 /* type() returns preallocated name strings, and a literal type name in the
  * program is that same object, so comparing a kept name needs no allocation
  * and compares by identity; `type(x) == "number"` itself never makes one. */
@@ -617,6 +639,7 @@ static MunitTest tests[] = {
     { "/table_locals_not_maybe", test_table_locals_not_maybe, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/super_call_direct", test_super_call_direct, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/cell_params", test_cell_params, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
+    { "/floor_quotient_int",   test_floor_quotient_int,     NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/type_names_shared",    test_type_names_shared,      NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/concat_flatten",       test_concat_flatten,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/run_once_loops",       test_run_once_loops,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },

@@ -592,8 +592,11 @@ NumTy math_call_type(CG *c, const Expr *e) {
     if (math_float_kind(n) >= 0) return NT_FLOAT;
     if (strcmp(n, "abs") == 0) return ai ? NT_INT : NT_FLOAT;
     /* floor / ceil of an integer is itself; of a float, an integer only when
-     * it fits, so not typed */
-    if (strcmp(n, "floor") == 0 || strcmp(n, "ceil") == 0) return ai ? NT_INT : NT_ANY;
+     * it fits, so not typed unless the float is an integer quotient that does */
+    if (strcmp(n, "floor") == 0 || strcmp(n, "ceil") == 0) {
+        const Expr *x = int_range_quotient(a);
+        return ai || (x && expr_is_int(c, x)) ? NT_INT : NT_ANY;
+    }
     return NT_ANY;
 }
 
@@ -612,8 +615,13 @@ void emit_typed_math_call(CG *c, const Expr *e, int depth) {
         else emit_float_expr(c, a, depth + 1);
         emit_line(c, depth, ")\n");
         return;
-    } else { /* floor / ceil of an integer */
+    } else if (expr_is_int(c, a)) { /* floor / ceil of an integer */
         emit_int_expr(c, a, depth);
+        return;
+    } else { /* of an integer quotient, which fits (int_range_quotient) */
+        emit_linef(c, depth, "(i64.trunc_f64_s (%s\n", strcmp(n, "floor") == 0 ? "f64.floor" : "f64.ceil");
+        emit_float_expr(c, a, depth + 1);
+        emit_line(c, depth, "))\n");
         return;
     }
     emit_num_as_f64(c, a, depth + 1);

@@ -1,6 +1,6 @@
 lua2wasm --explain: tests/explain/report.lua
 tests/explain/report.lua:22: 1. global: `count` is a global variable, looked up by name in _G at each use
-    1 checked operation, 2 global lookups, 2 in loops; 1 also has another cause
+    1 checked operation, 2 global lookups, 2 in loops
     at lines 22, 24
     fix: declare it `local`
 tests/explain/report.lua:6: 2. mixed-number: `sum` holds both integers (line 6) and floats (line 13)
@@ -11,10 +11,6 @@ tests/explain/report.lua:16: 3. nil-start: `best` is declared without a value, s
     1 generic operation, it runs in loops
     at line 18
     fix: give it a number where it is declared
-tests/explain/report.lua:22: 4. call-result: the result of `math.floor(...)`, a call the compiler can't see into, is checked when used
-    1 checked operation, it runs in loops; 1 also has another cause
-    at line 22
-    fix: nothing to change; a result that doesn't change can be computed before the loop
 
 operations: 60.0% typed (6 typed, 3 checked, 1 generic)
 calls: 50.0% direct (2 direct, 2 indirect)

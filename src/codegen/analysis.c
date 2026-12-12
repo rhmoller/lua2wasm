@@ -29,6 +29,14 @@ int slot_is_int(const CG *c, int slot) {
     return c->cur_is_int[slot] || (c->fview && c->fview[slot] == FV_INT);
 }
 
+const Expr *int_range_quotient(const Expr *e) {
+    if (e->kind != EXPR_BINOP || e->as.binop.op != BIN_DIV) return NULL;
+    const Expr *k = e->as.binop.rhs;
+    double v = k->kind == EXPR_INT ? (double)k->as.i_val : k->kind == EXPR_FLOAT ? k->as.f_val
+                                                                                 : 0.0;
+    return v >= 2.0 || v <= -2.0 ? e->as.binop.lhs : NULL; /* NaN compares false */
+}
+
 /* True iff `e` provably evaluates to a Lua integer and can be emitted as a
  * raw i64 via emit_int_expr. Conservative: only integer literals, i64 locals,
  * and integer-closed arithmetic over those. `/` and `^` are always float; `<<`

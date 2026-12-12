@@ -1,0 +1,15 @@
+7	3	4	-3	3	integer	integer	integer	integer
+-7	-4	-3	2	-2	integer	integer	integer	integer
+0	0	0	0	0	integer	integer	integer	integer
+1	0	1	-1	1	integer	integer	integer	integer
+-1	-1	0	0	0	integer	integer	integer	integer
+9223372036854775807	4611686018427387904	4611686018427387904	-3074457345618258432	3689348814741910528	integer	integer	integer	integer
+-9223372036854775808	-4611686018427387904	-4611686018427387904	3074457345618258432	-3689348814741910528	integer	integer	integer	integer
+123456789012345	61728394506172	61728394506173	-41152263004115	49382715604938	integer	integer	integer	integer
+3	integer
+5e+299	float
+-5e+299	float
+inf	float
+true
+5	integer
+360	integer	integer
