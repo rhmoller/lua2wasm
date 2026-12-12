@@ -347,6 +347,32 @@ static int store_cause(CG *c, const SlotWhy *w, const char *name, Cause *k, Trac
     return r;
 }
 
+typedef struct {
+    CG *c;
+    int slot;
+    NumTy want;
+    int line;
+} MixedFind;
+
+static void find_mixed_visit(const Stmt *s, void *ctx) {
+    MixedFind *m = ctx;
+    if (m->line) return;
+    if (s->kind == STMT_LOCAL) {
+        int n = s->as.local.n_names, nv = s->as.local.n_values;
+        for (int i = 0; i < n && i < nv; i++)
+            if (s->as.local.local_idxs[i] == m->slot && shape(m->c, s->as.local.values[i], m->slot) == m->want)
+                m->line = s->as.local.values[i]->line ? s->as.local.values[i]->line : s->line;
+    } else if (s->kind == STMT_ASSIGN) {
+        int n = s->as.assign.n_targets, nv = s->as.assign.n_values;
+        for (int i = 0; i < n && i < nv; i++) {
+            const AssignTarget *at = &s->as.assign.targets[i];
+            if (at->kind == TGT_VAR && at->as.var.kind == VAR_LOCAL && at->as.var.idx == m->slot &&
+                shape(m->c, s->as.assign.values[i], m->slot) == m->want)
+                m->line = s->as.assign.values[i]->line ? s->as.assign.values[i]->line : s->line;
+        }
+    }
+}
+
 static int slot_cause(CG *c, int slot, const Expr *use, Cause *k, Trace *t) {
     for (int i = 0; i < t->n_seen; i++)
         if (t->seen[i] == slot) return -1;
@@ -392,6 +418,19 @@ static int slot_cause(CG *c, int slot, const Expr *use, Cause *k, Trace *t) {
         return 1;
     }
     if (r == -1) return -1;
+    if (r == 0 && c->fview) {
+        NumTy s1 = shape(c, wi->value, slot);
+        if (s1 == NT_FLOAT || s1 == NT_INT) {
+            const Block *body = c->cur_func_idx < 0 ? &c->pr->main_body : &c->pr->funcs.items[c->cur_func_idx]->body;
+            MixedFind mf = {.c = c, .slot = slot, .want = s1 == NT_FLOAT ? NT_INT : NT_FLOAT};
+            walk_stmts(body, find_mixed_visit, &mf);
+            if (mf.line) {
+                cause_set(k, CAUSE_MIXED, s1 == NT_FLOAT ? mf.line : wi->line, name);
+                k->line2 = s1 == NT_FLOAT ? wi->line : mf.line;
+                return 1;
+            }
+        }
+    }
     cause_set(k, CAUSE_UNKNOWN, wi->line, name);
     return 1;
 }

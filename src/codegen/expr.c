@@ -476,6 +476,28 @@ static int emit_type_test(CG *c, const Expr *e, int depth) {
 }
 
 void emit_truthy(CG *c, const Expr *e, int depth) {
+    if (e->kind == EXPR_UNOP && e->as.unop.op == UN_NOT) {
+        emit_line(c, depth, "(i32.eqz\n");
+        emit_truthy(c, e->as.unop.operand, depth + 1);
+        emit_line(c, depth, ")\n");
+        return;
+    }
+    if (e->kind == EXPR_BINOP && (e->as.binop.op == BIN_AND || e->as.binop.op == BIN_OR)) {
+        emit_line(c, depth, "(if (result i32)\n");
+        emit_truthy(c, e->as.binop.lhs, depth + 1);
+        if (e->as.binop.op == BIN_OR) {
+            emit_line(c, depth + 1, "(then (i32.const 1))\n");
+            emit_line(c, depth + 1, "(else\n");
+            emit_truthy(c, e->as.binop.rhs, depth + 2);
+            emit_line(c, depth + 1, "))\n");
+        } else {
+            emit_line(c, depth + 1, "(then\n");
+            emit_truthy(c, e->as.binop.rhs, depth + 2);
+            emit_line(c, depth + 1, ")\n");
+            emit_line(c, depth + 1, "(else (i32.const 0)))\n");
+        }
+        return;
+    }
     if (emit_type_test(c, e, depth)) return;
     if (emit_eq_lit(c, e, depth)) return;
     if (e->kind == EXPR_BINOP && is_cmp_op(e->as.binop.op) && expr_involves_maybe(c, e)) {

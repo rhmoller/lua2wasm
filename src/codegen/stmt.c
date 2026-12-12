@@ -1621,6 +1621,10 @@ static void emit_spec_probe(CG *c, const Expr *e, int ints, int lenient, int lab
                    " (ref.as_non_null (struct.get $LuaTable $farr (local.get $ix_tt))) (local.get $ix_i)))))\n",
                    n);
         if (lenient) {
+            emit_line(c, depth + 1, "(if (ref.test (ref i31) (local.get $ix_v))\n");
+            emit_linef(c, depth + 2,
+                       "(then (br $spd%d (f64.convert_i32_s (i31.get_s (ref.cast (ref i31) (local.get $ix_v)))))))\n",
+                       n);
             emit_line(c, depth + 1, "(call $spec_fl_slow (local.get $ix_t) (local.get $ix_k) (local.get $ix_v))\n");
             emit_line(c, depth + 1, "i32.eqz\n");
             emit_linef(c, depth + 1, "br_if $sr_%d)\n", label);
