@@ -1,0 +1,200 @@
+# Approaching LuaJIT Speed — Notes & High-Level Plan
+
+Snapshot: 2026-12-12 (measured against `HEAD` `53836a8`, Node 26 / V8, `RUNS=3 scripts/bench.sh`).
+Complements [`perf-backlog.md`](perf-backlog.md) and [`design/26-table-layouts.md`](design/26-table-layouts.md).
+
+## Goal
+
+Bring `lua2wasm` from "faster than reference Lua 5.5" to **approaching LuaJIT** (~1.0–1.3× wall clock across `bench/*.lua`), while preserving our lead on trace-hostile workloads (`vectors`, `binarytrees`, `closures`) and maintaining full Lua 5.5 semantic fidelity (`run(compile(p)) == lua5.5(p)`).
+
+---
+
+## Baseline vs LuaJIT (2026-12-12)
+
+Wall clock (`LUA2WASM_CLOCK=wall`) is the fair comparison against single-threaded `lua5.5` and `luajit` (`os.clock()` on V8 includes background compiler and parallel GC threads).
+
+| bench | lua5.5 | luajit | lua2wasm (wall) | wall / luajit | Primary measured bottleneck |
+|---|---:|---:|---:|---:|---|
+| `vectors` | 1.084 | 0.527 | **0.206** | **0.39×** | Ahead of LuaJIT; 75 GC events from temporary `Vec3`s |
+| `binarytrees` | 0.355 | 0.175 | **0.091** | **0.52×** | Ahead of LuaJIT |
+| `closures` | 0.076 | 0.051 | **0.040** | **0.78×** | Ahead of LuaJIT |
+| `tilemap` | 0.296 | 0.130 | 0.163 | **1.25×** | Dynamic string keys (`g[k]`, `closed[k]`), small table allocs, `<=`/`~=` checked ops |
+| `oo` | 0.459 | 0.071 | 0.100 | **1.41×** | Mixed int/float fields (`Vec.x/y`), 69 GC events from `Vec` temps |
+| `fannkuch` | 0.820 | 0.209 | 0.333 | **1.59×** | `repeat ... until` unversioned (118.5M checked ops), boxed `$TArr` probes |
+| `nbody` | 0.438 | 0.038 | 0.062 | **1.63×** | V8 inlining budget starved by generic loop copy; repeated `ref.cast`s |
+| `strings` | 0.067 | 0.037 | 0.062 | **1.68×** | `string.format` parsing, `$match_pat` interpreter, 2-object strings + GC |
+| `entities` | 0.685 | 0.075 | 0.157 | **2.09×** | 115 GC events from `Vec` temps, mixed int/float fields, polymorphic `:update` |
+| `hashtab` | 0.103 | 0.030 | 0.075 | **2.50×** | 3–4 object hash lookup chain (`Table -> Shape -> idx -> keys -> vals`), string allocs |
+| `spectralnorm` | 0.945 | 0.034 | 0.104 | **3.06×** | Per-iter `$spec_fl` double indirection (`$TArr -> $FMark -> $FArr`), unhoisted bounds |
+| `particles` | 0.601 | 0.104 | 0.340 | **3.27×** | `$spec_fl`/`$spec_i` double indirection, inlining budget, `table.sort` (13% + GC), line 46 leak |
+| `nbody_arr` | 0.389 | 0.034 | 0.119 | **3.50×** | `$spec_fl` 7×/iter double indirection, 10.7 KB `advance` starving inlining |
+
+---
+
+## Measured Evidence
+
+### 1. V8 inlining budget A/B (`--wasm-inlining-budget=50000`, wall clock)
+
+| bench | default | big inline budget | takeaway |
+|---|---:|---:|---|
+| `nbody` | 0.063 | **0.043** | **Within 13% of LuaJIT (0.038s)** solely by unblocking inlining of 4 `$lacc*` setters |
+| `nbody_arr` | 0.121 | 0.126 | Bottlenecked on per-element `$spec_fl` work, not call overhead |
+| `spectralnorm` | 0.106 | 0.108 | `$spec_fl` and `A` already inline; bottlenecked on double-indirection work |
+| `particles` | 0.338 | 0.339 | Bottlenecked on per-element work, checked ops, and `table.sort` |
+| `fannkuch` | 0.339 | 0.333 | Bottlenecked on unversioned `repeat` loops + array probes |
+| `entities` | 0.162 | 0.161 | Bottlenecked on `Vec` allocations and mixed-field tag checks |
+| `oo` | 0.104 | 0.104 | Bottlenecked on `Vec` allocations and mixed-field tag checks |
+
+### 2. Allocation pressure (`--trace-gc`, Scavenge + Mark-Compact events)
+
+V8's Turboshaft backend does **not** perform escape analysis / allocation sinking on WasmGC `struct.new`:
+
+| bench | GC events | Main allocation source |
+|---|---:|---|
+| `entities` | 115 | Per-frame `Vec` temporaries (`pos - self.pos`, `vel * dt`, `:normalized()`) |
+| `vectors` | 75 | Per-operation `Vec3` temporaries in Rodrigues rotation / `lerp` |
+| `oo` | 69 | `Vec.new` temporaries in `Particle:step` (`pos + vel:scale(...)`) |
+| `particles` | 33 | `table.sort` comparator boxing 4.4M floats via generic `lua_index` + closures |
+| `hashtab` | 9 | 100k `"key" .. i` strings (2 GC objects each) + 100k `{i}` tables |
+| `strings` | 9 | Short strings, `gmatch` captures, `string.format` results |
+
+### 3. Hot-code anatomy (from `scripts/profile.sh`, `scripts/count.sh`, and WAT inspection)
+
+- **Function bloat from in-function loop versioning:** Putting the generic fallback loop inside the same Wasm function bloats `nbody`'s `$user_0_da1` to 7,283 bytes (budget cap = 8,011 -> only 728 bytes for inlining), `nbody_arr`'s `$user_0_da1` to 10,693 bytes, and `particles`'s `$ol_2` to 9,783 bytes.
+- **Array read cost inside typed loops (`$spec_fl` / `$spec_i`):** Every read currently checks `$g_spec_every` (even without `--spec-fail`), `ref.test`/`ref.cast $LuaTable`, `k - 1 < alen`, loads `$arr[k-1]`, checks `$FMark`/`i31`, and then loads `$farr[k-1]`. On `spectralnorm`, LuaJIT takes 0.85 ns/iter (~3.4 cycles, `divsd`-bound) vs our 2.6 ns/iter (~10.4 cycles); the extra ~7 cycles/iter are `$spec_fl` plus an unhoisted `ref.cast (ref $LuaClosure)` on `A`'s upvalue box.
+- **`repeat ... until` gap:** `SpecLoop` in `src/codegen/stmt.c` handles `for` and `while`, not `repeat`. `fannkuch`'s hot flip/reverse loops stay on maybe-typed cells (118.5M checked ops on `q1` and `qq`).
+- **`particles` leaks:** `bench/particles.lua:46-47` (`local x, y = ...; if y > 600`) triggers 11.4M checked ops (and `life[id] = l` emits a tag branch + `box_num`); `table.sort` at line 61 takes ~13% of total CPU time (`lua_index` + `call_mm1` + `partition` + `lua_tabset`) and drives most of the 33 GC events.
+- **Lua 5.5 int-vs-float subtype tax:** `entities` (22.5% of all counted slow ops) and `oo` lose typed arithmetic on `Vec.x`/`Vec.y` and `scale(k)` because one constructor/call passes integer `0` or `1` while everything else is float. LuaJIT (Lua 5.1) pays none of this because all numbers are `double`.
+- **Fat layout structs:** Every `$LuaLayout` inherits all 9 fields of `$LuaTable` plus `$desc` (`runtime/prelude/types.wat`), making a 2-field `Vec {x, y}` ~72–88 bytes in V8's heap.
+- **Hash tables & strings:** Dictionary lookups chase `$LuaTable -> $Shape -> $idx -> $keys -> $vals` (3–4 cache lines + `anyref` write barriers). WasmGC has no `i64`/`v128` loads from `(array i8)`, so string hashing and equality run 1 byte at a time, and each string is 2 GC objects.
+
+---
+
+## Architectural Boundaries & Ceiling
+
+### Where WasmGC + Turboshaft can match or beat LuaJIT (~0.4–1.3×)
+- **Numeric loops over typed arrays and records** (`nbody`, `nbody_arr`, `spectralnorm`, `particles`, `fannkuch`): Turboshaft emits native x86-64/ARM64 machine code comparable to LuaJIT once array accesses are single `array.get`s with hoisted checks and loops aren't starved of inlining budget.
+- **OO / vector math** (`oo`, `entities`, `vectors`): AOT inlining + scalar replacement (allocation sinking) + int-to-float observability promotion remove both the GC pressure and the subtype tag checks.
+- **Trace-hostile / branchy / recursive code** (`binarytrees`, `vectors`, `closures`, `tilemap` A*): AOT has no trace-abort cliffs; we already beat LuaJIT on 3 of these.
+
+### Where WasmGC has a real structural tax vs LuaJIT
+1. **No interior pointers / flat struct arrays / wide loads on `(array i8)`:** Hurts cache locality on large dictionary tables (`hashtab`) and forces byte-at-a-time string hashing/compares (`strings`).
+2. **No SIMD on WasmGC arrays:** `v128` SIMD only operates on linear memory.
+3. **No weak references:** Prevents full string interning; forces V8's general generational GC and `anyref` write barriers.
+4. **No runtime deoptimization for open-world / polymorphic code:** Dynamic sites the static analysis can't prove (e.g. `enemies[i]:update` sharing one base constructor, or non-closed programs) stay indirect unless fed profile data.
+5. **Short-run warm-up (< 50 ms):** V8's Liftoff -> TurboFan tier-up adds fixed ms on tiny runs like `strings` and `hashtab`.
+
+### Role of linear memory & PGO
+- **Do NOT use linear memory for general NaN-boxing of mixed Lua values** (already rejected in Note 26: GC refs cannot live in linear memory without handle tables, and WasmGC structs already give raw `f64`/`i64` at 0.56 ns/iter).
+- **Use linear memory selectively (only if WasmGC-only steps leave a gap and A/B proves a win):**
+  - Flat open-addressed / coalesced dictionary slabs (`hashtab`).
+  - A linear-memory string byte arena enabling `i64.load` 8-byte hashing/equality and `v128` SIMD pattern/char scans (`strings`).
+- **Profile-Guided Optimization (PGO) as an AOT superpower:** `--count` already instruments sites and feeds counts back into compilation. Extending `.counts` to record observed receiver layouts, callees, and number kinds allows monomorphic speculative fast paths even in polymorphic or open-world code — bridging the one genuine capability gap between AOT and a tracing JIT.
+
+---
+
+## High-Level Plan
+
+```mermaid
+flowchart LR
+  S1["Stage 1<br/>Outline Cold Loops<br/>& Inline Layout Access"] --> S2["Stage 2<br/>Typed Arrays &<br/>Loop Guard Hoisting"]
+  S1 --> S3["Stage 3<br/>Int-to-Float Promotion<br/>& Stdlib Specialization"]
+  S2 --> S4["Stage 4<br/>AOT Inlining &<br/>Scalar Replacement"]
+  S3 --> S4
+  S4 --> S5["Stage 5<br/>Typed Maps &<br/>Slim Layouts"]
+  S5 --> S6["Stage 6 (Optional)<br/>Hybrid Linear Memory<br/>& PGO"]
+```
+
+### Stage 1 — Unblock V8 Inlining & Eliminate Redundant Layout Casts
+**Effort:** S–M · **Targets:** `nbody` (0.062 -> ~0.040s), `nbody_arr`, `particles`
+
+1. **Outline cold generic loop fallbacks:** Move the generic copy of versioned loops (`src/codegen/stmt.c`) into a sibling Wasm function (passing live locals by value), keeping the hot fast-loop function small (~1–2 KB) so V8 gives it full inlining headroom.
+2. **Cast layout locals once & emit `struct.get`/`struct.set` directly:** When a local is proven to hold one layout (or nil) in a loop or function (`bi`, `bj` in `nbody`), cast it once to `(ref $LayN)` and emit direct `struct.get`/`struct.set` instead of calling `$lrdt*`/`$lacc*` per field.
+3. **Gate `--spec-fail` instrumentation:** Do not emit `(if (global.get $g_spec_every) ...)` in `$spec_*` unless `--spec-fail` is enabled.
+4. **Drop closure upvalue `ref.cast` on upvalue-free direct calls:** Pure/stateless functions like `A(i, j)` in `spectralnorm` don't need their closure fetched and cast on every iteration.
+
+*Gate:* `ctest` green (all 4 modes + `test_freestanding`), wall-clock A/B confirms `nbody` approaches ~0.040–0.043s without `--wasm-inlining-budget`.
+
+---
+
+### Stage 2 — Typed Dense Array Parts & Loop-Invariant Guard Hoisting (Note 26 Phase 2)
+**Effort:** L (write design note / extend Note 26 first) · **Targets:** `nbody_arr` (0.119 -> ~0.045s), `spectralnorm` (0.104 -> ~0.040s), `particles` (0.340 -> ~0.130s), `fannkuch` (0.333 -> ~0.220s)
+
+1. **Typed array parts (`$FloatTable` / `$IntTable` or typed backing fields on `$LuaTable`):** Tables whose `site[]` is proven numeric (int-only, float-only, or promotable num) store elements directly in `(array (mut f64))` or `(array (mut i64))` with a dense/hole-free invariant (or canonical NaN sentinel for nil in float arrays). Eliminates the `$TArr` + `$FMark` + `$FArr` double indirection on both reads and writes.
+2. **Loop-invariant table, backing-array, and bounds hoisting:** In versioned `for` loops (`for i = lo, hi`), when an array table `t` is loop-invariant and no effect in the body can shrink/detach its backing array:
+   - Extract `(ref $FArr)` / `(ref $I64Arr)` once before the loop.
+   - Check `1 <= lo` and `hi <= alen` (plus dense/no-holes) once at entry; fall back to the generic version on failure.
+   - Emit raw `(array.get ...)` / `(array.set ...)` inside the loop body.
+3. **Extend `SpecLoop` to `repeat ... until`:** Unlocks typed integer array loops in `fannkuch` (118.5M currently checked ops).
+4. **Fix `particles.lua` leaks:** Trace and fix why `local x, y = ...; if y > 600` (line 46–47) and `life[id] = l` (line 43) drop out of the float view in `stmt.c` / `maybe.c`.
+
+*Gate:* New diff cases covering holes, out-of-bounds reads, array shrinking mid-loop, aliased writes, and `repeat` restarts; `--check-proofs` and `--spec-fail` green; A/B on `nbody_arr`, `spectralnorm`, `particles`, `fannkuch`.
+
+---
+
+### Stage 3 — Int-to-Float Subtype Promotion & Compile-Time Stdlib Specialization
+**Effort:** M–L · **Targets:** `oo` (0.100 -> ~0.075s), `entities` (0.157 -> ~0.110s), `particles` (table.sort ~13%), `strings` (0.062 -> ~0.045s)
+
+1. **Subtype-observability analysis (closing the Lua 5.5 vs 5.1 gap):** Track which `num` (`int|float`) layout fields, parameters, and locals can ever have their integer-vs-float subtype observed (`math.type`, `//`, `%`, bitwise ops, `tostring`, integer `string.format` specifiers, table keys, or escape to unknown code). When unobservable and every integer store is exact in IEEE-754 (`|n| < 2^53`, e.g., constant `0`, `1`, `-1`), store and compute as pure `f64`.
+2. **Clone small direct methods by numeric argument kind:** Where integers *are* observed at some sites (e.g., `Vec:scale(1)` vs `Vec:scale(dt)`), specialize small direct callees per `(int|float)` call-site signature instead of merging to maybe-cells.
+3. **Specialize `table.sort(t, cmp)` for statically known comparators:** Emit a monomorphized sort function that calls `cmp`'s direct entry (or inlines it) with unboxed elements, eliminating the 4.4M boxed reads and 33 GC events in `particles`.
+4. **Compile constant `string.format` and constant Lua patterns:**
+   - Constant format strings (`"%5d:%8.3f:%s"`) lower directly to inline builder writes with typed operands (no format parsing, no `$ArgArr`).
+   - Simple constant patterns (`"%a+%d"`, literal `"a"`) lower to specialized Wasm byte loops instead of `$match_pat`.
+
+*Gate:* Diff tests verifying `math.type`, `tostring(0)` vs `tostring(0.0)`, `//`, `%`, and large 64-bit ints (`> 2^53`) are *never* promoted; `--check-proofs` green.
+
+---
+
+### Stage 4 — AOT Inlining & Scalar Replacement (Note 26 Phase 4)
+**Effort:** L (write design note first) · **Targets:** `entities` (0.110 -> ~0.075s), `oo` (0.075 -> ~0.060s), `vectors` (0.206 -> ~0.120s)
+
+1. **AOT inlining of small direct callees:** Inline small, non-recursive direct user functions/methods/metamethods (`vec`, `Vec.__add`, `Vec.__sub`, `Vec.__mul`, `Vec:len`, `Vec:normalized`, `Entity:aabb`) before codegen (respecting error line numbers / frame semantics where observable).
+2. **Intra-procedural escape analysis & scalar replacement:** After inlining, any layout table constructor whose reference never escapes (no store into a heap object/upvalue/global, no return, no passing to an unknown call, no identity comparison/table-key use) is replaced by raw `f64`/`i64`/`anyref` locals — zero `struct.new`, zero GC pressure.
+3. **Slimmer `$LuaLayout` base (measure after scalar replacement):** For surviving layout sites that never use an array part or dynamic keys, split the 7 unused `$LuaTable` fields behind a lazy overflow struct to cut heap size and scavenge cost.
+
+*Gate:* `--trace-gc` confirms drastic GC-event drop on `entities`, `oo`, `vectors`; diff tests for `rawequal` / table-key identity / `setmetatable` / `__gc`-less aliasing edge cases; `--check-proofs` green.
+
+---
+
+### Stage 5 — Specialized Primitive-Keyed Hash Tables (WasmGC)
+**Effort:** M–L · **Targets:** `hashtab` (0.075 -> ~0.045s), `tilemap` (0.163 -> ~0.130s), `strings` (`freq[w]`)
+
+1. **Homogeneous dictionary specialization in `layout.c`:** When a table site is used as a dictionary with uniform key/value types (`int -> int` in `hashtab`, `string -> int` in `strings`'s `freq` and `tilemap`'s `g`, `string -> bool` in `tilemap`'s `closed`), represent its hash part directly with typed arrays (`(array (mut i64))` keys + `(array (mut i64))` / `(array (mut i32))` values + state/meta byte array) instead of `$Shape -> $idx -> $keys -> $vals`.
+2. **Eliminate boxing & write barriers:** No `i31ref` boxing for int keys/values, no `$Shape` indirection, fewer cache misses per probe, and zero GC write barriers on primitive stores.
+
+*Gate:* Diff tests covering `pairs`/`next`, key deletion/tombstones, resize under churn (`tests/fixtures/hash_churn.lua`, `hash_key_spread.lua`), and generic fallback if a table escapes.
+
+---
+
+### Stage 6 (Optional, Measurement-Gated) — Selective Linear Memory & PGO
+Only pursue if Stages 1–5 leave meaningful gaps against LuaJIT on specific workloads:
+
+1. **Linear-memory dictionary slabs & string byte arena:**
+   - Flat interleaved `(key, val, hash)` hash nodes in linear memory (1 cache line per probe) for large dictionaries (`hashtab`).
+   - Linear-memory byte arena for strings enabling `i64.load` 8-byte-at-a-time hashing/comparison and `v128` SIMD scanning (`strings`).
+   - Requires a clean lifetime/reclamation scheme (e.g., bump + mark/compact or reference-free arena reset) without regressing WasmGC simplicity elsewhere.
+2. **Profile-Guided Optimization (PGO) over `--count`:**
+   - Extend `--count` to record observed types, polymorphic call targets (e.g., `enemies[i]:update`'s class distribution), and hot branches into `<prog>.counts`.
+   - Use `--pgo=<file>` to emit guarded monomorphic fast paths for polymorphic and open-world call sites that closed-world static analysis cannot prove.
+
+---
+
+## Summary Roadmap & Target Trajectory
+
+| Stage | Core Lever | Primary Benchmarks Moved | Expected `wall / luajit` |
+|---|---|---|---|
+| **Baseline** | Note 26 phases 0, 1, 3 + restartable loops | — | 0.39× – 3.50× (median ~1.6×) |
+| **Stage 1** | Outline cold fallbacks, cast-once layout access | `nbody`, `nbody_arr`, `particles` | `nbody` ~1.1× |
+| **Stage 2** | Typed dense array parts + hoisted bounds + `repeat` | `nbody_arr`, `spectralnorm`, `particles`, `fannkuch` | array benches ~1.1–1.4× |
+| **Stage 3** | Int-to-float promotion + `sort`/`format`/pattern spec | `oo`, `entities`, `particles`, `strings` | `oo` ~1.0–1.1×, `particles` ~1.2× |
+| **Stage 4** | AOT inlining + scalar replacement + slim layouts | `entities`, `oo`, `vectors` | `entities` ~1.0–1.2×, `oo` ≤ 1.0× |
+| **Stage 5** | Specialized WasmGC primitive hash maps | `hashtab`, `tilemap`, `strings` | `hashtab` ~1.4–1.6×, `tilemap` ~1.0× |
+| **Stage 6** | Selective linear memory (SIMD/slabs) + PGO | `hashtab`, `strings`, open-world Lua | ~1.0× across the suite |
+
+## Guardrails (apply to every stage)
+
+- **Wall-clock A/B against the previous commit** (`RUNS=5 scripts/bench.sh`, alternating runs) before keeping a change; check `INLINING=` traces whenever a function grows.
+- **All four test modes stay green:** default, `-O0`, `--loop-chunk=1`, `--check-proofs`, plus `--spec-fail` and `test_freestanding`.
+- **Clean-room discipline:** Design from Lua 5.5 manual semantics and public compiler techniques; never read reference Lua or LuaJIT C source.
+- **Design doc before high-blast-radius changes:** Stages 2, 4, and 6 each get a short `docs/design/<n>-*.md` locking in invariants and edge-case fixtures before coding.
