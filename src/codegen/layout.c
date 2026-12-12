@@ -2568,6 +2568,169 @@ int layout_float_loop(CG *c, const Stmt *loop, int *nums, int max_nums, const Ex
     return x.ok ? x.n_nums : -1;
 }
 
+typedef struct {
+    FloatLoop fl;
+    int *pchecks, n_pchecks, max_pchecks;
+    unsigned char *reassigned;
+} FloatFunc;
+
+static void ff_pcheck(FloatFunc *ff, int slot, int l, int f) {
+    int v = (slot << 16) | (l << 8) | f;
+    for (int i = 0; i < ff->n_pchecks; i++)
+        if (ff->pchecks[i] == v) return;
+    if (ff->n_pchecks == ff->max_pchecks) ff->fl.ok = 0;
+    else ff->pchecks[ff->n_pchecks++] = v;
+}
+
+static void ff_expr(const Expr *e, void *ctx) {
+    FloatFunc *ff = ctx;
+    FloatLoop *x = &ff->fl;
+    A *a = x->a;
+    if (!x->ok) return;
+    if (e->kind == EXPR_INDEX && lib_class(a, e->as.index.table) < 0) {
+        int r = pm_get(&a->read_map, e);
+        if (r >= 0 && a->reads[r].kind == LK_NUM) {
+            const Expr *t = e->as.index.table;
+            if (t->kind == EXPR_VAR && t->as.var.kind == VAR_LOCAL && t->as.var.idx < x->c->cur_n_params &&
+                !ff->reassigned[t->as.var.idx] && !slot_is_boxed(x->c, t->as.var.idx)) {
+                ff_pcheck(ff, t->as.var.idx, a->reads[r].layout, a->reads[r].slot);
+                return;
+            }
+        }
+    }
+    /* Reuse fl_expr for this node, then walk subexprs with ff_expr */
+    switch (e->kind) {
+    case EXPR_CALL: {
+        int i = pm_get(&a->call_map, e);
+        int b = i < 0 ? -1 : a->calls_to[i].builtin;
+        int f = i < 0 || a->calls_to[i].maybe_nil ? -1 : a->calls_to[i].func;
+        if (b < 0 && f >= 0 && !direct_call_target(x->c, e)) f = -1;
+        if (b >= 0 ? builtin_class(b) != BLT_LIB_MATH : f < 0 || !fn_float_pure(x->c, a->pr->funcs.items[f])) x->ok = 0;
+        break;
+    }
+    case EXPR_METHOD_CALL: x->ok = 0; break;
+    case EXPR_TABLE: {
+        int s = pm_get(&a->ctors, e);
+        int l = s < 0 ? -1 : a->site_layout[s];
+        if (l >= 0)
+            for (int i = 0; i < a->layouts[l].n; i++)
+                if (a->layouts[l].kind[i] == LK_NUM) x->ok = 0;
+        break;
+    }
+    case EXPR_INDEX: {
+        if (lib_class(a, e->as.index.table) >= 0) break;
+        int r = pm_get(&a->read_map, e);
+        if (r >= 0) {
+            if (a->reads[r].kind == LK_NUM) fl_num(x, a->reads[r].layout, a->reads[r].slot);
+            break;
+        }
+        if (may_have_meta(a, eval(a, e->as.index.table))) x->ok = 0;
+        break;
+    }
+    case EXPR_BINOP:
+        if (e->as.binop.op != BIN_AND && e->as.binop.op != BIN_OR &&
+            (has_tables(a, eval(a, e->as.binop.lhs)) || has_tables(a, eval(a, e->as.binop.rhs))))
+            x->ok = 0;
+        break;
+    case EXPR_UNOP: {
+        AV v = eval(a, e->as.unop.operand);
+        if (e->as.unop.op == UN_LEN ? may_have_meta(a, v) : (e->as.unop.op != UN_NOT && has_tables(a, v))) x->ok = 0;
+        break;
+    }
+    default: break;
+    }
+    if (x->ok) for_each_subexpr(e, ff_expr, ctx);
+}
+
+static void ff_mark_assigned(const Stmt *s, void *ctx) {
+    unsigned char *ra = ctx;
+    if (s->kind != STMT_ASSIGN) return;
+    for (int i = 0; i < s->as.assign.n_targets; i++) {
+        const AssignTarget *t = &s->as.assign.targets[i];
+        if (t->kind == TGT_VAR && t->as.var.kind == VAR_LOCAL) ra[t->as.var.idx] = 1;
+    }
+}
+
+static void fl_func_stmt(const Stmt *s, void *ctx) {
+    FloatFunc *ff = ctx;
+    FloatLoop *x = &ff->fl;
+    if (!x->ok) return;
+    x->a->line = s->line;
+    switch (s->kind) {
+    case STMT_FOR_NUM:
+    case STMT_FOR_GEN:
+    case STMT_WHILE:
+    case STMT_REPEAT:
+    case STMT_GOTO:
+    case STMT_LABEL: x->ok = 0; return;
+    case STMT_LOCAL:
+        if (s->as.local.attribs) {
+            x->ok = 0;
+            return;
+        }
+        break;
+    case STMT_ASSIGN: {
+        int n = s->as.assign.n_targets;
+        int single = s->as.assign.n_values == n;
+        for (int i = 0; i < n && x->ok; i++)
+            if (s->as.assign.targets[i].kind == TGT_INDEX) {
+                const AssignTarget *t = &s->as.assign.targets[i];
+                const Expr *val = single ? s->as.assign.values[i] : NULL;
+                int before = x->n_nums;
+                fl_store(x, t, val);
+                /* If the store targets an unmodified parameter's layout field,
+                 * we don't need the global $lnum counter for it (only the store
+                 * value check in stores[], which fl_store already recorded). */
+                if (x->ok && t->as.index.table->kind == EXPR_VAR && t->as.index.table->as.var.kind == VAR_LOCAL &&
+                    t->as.index.table->as.var.idx < x->c->cur_n_params &&
+                    !ff->reassigned[t->as.index.table->as.var.idx])
+                    x->n_nums = before;
+            }
+        break;
+    }
+    case STMT_RETURN:
+        if (s->as.return_stmt.n_values == 1) {
+            const Expr *e = s->as.return_stmt.values[0];
+            if (e->kind == EXPR_CALL && layout_call_raw(x->c, e)) {
+                for (size_t i = 0; i < e->as.call.nargs && x->ok; i++) ff_expr(e->as.call.args[i], ctx);
+                return;
+            }
+            if (e->kind == EXPR_METHOD_CALL && layout_call_raw(x->c, e)) {
+                ff_expr(e->as.method_call.recv, ctx);
+                for (size_t i = 0; i < e->as.method_call.nargs && x->ok; i++) ff_expr(e->as.method_call.args[i], ctx);
+                return;
+            }
+        }
+        break;
+    default: break;
+    }
+    if (x->ok) for_each_own_expr(s, ff_expr, ctx);
+}
+
+int layout_float_func(CG *c, const Block *body, int *global_nums, int max_global, int *param_checks, int max_pchecks,
+                      int *n_pchecks, const Expr **stores, int max_stores, int *n_stores) {
+    Layouts *L = c->lay;
+    if (!L || !L->analyzed || !body || body->count == 0 || body->count > 8) return -1;
+    A *a = &L->a;
+    int saved = a->cur_fn;
+    a->cur_fn = c->cur_func_idx;
+    unsigned char *ra = xcalloc((size_t)c->cur_n_locals + 1, 1);
+    walk_stmts(body, ff_mark_assigned, ra);
+    FloatFunc ff = {
+        .fl = {.a = a, .c = c, .ok = 1, .nums = global_nums, .max_nums = max_global, .stores = stores, .max_stores = max_stores},
+        .pchecks = param_checks,
+        .max_pchecks = max_pchecks,
+        .reassigned = ra,
+    };
+    walk_stmts(body, fl_func_stmt, &ff);
+    free(ra);
+    arena_reset(a);
+    a->cur_fn = saved;
+    *n_pchecks = ff.n_pchecks;
+    *n_stores = ff.fl.n_stores;
+    return (ff.fl.ok && (ff.fl.n_nums > 0 || ff.n_pchecks > 0)) ? ff.fl.n_nums : -1;
+}
+
 /* ----- unobservable int-to-float promotion for numeric arrays (note 27) -----
  * An unescaped numeric array site holding both exact integers (|v| <= 2^53)
  * and floats can store its integers as f64 (keeping AK_FLOAT dense) when no

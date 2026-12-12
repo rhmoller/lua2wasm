@@ -739,6 +739,12 @@ int layout_call_builtin(const CG *c, const Expr *call);
  * nums (layout << 8 | slot), and the values it stores into them. */
 int layout_float_loop(CG *c, const Stmt *loop, int *nums, int max_nums, const Expr **stores, int max_stores,
                       int *n_stores);
+/* Same for a small straight-line function body reading LK_NUM fields.
+ * param_checks[i] = (param_slot << 16) | (layout << 8) | field_slot for reads
+ * directly on an unmodified parameter (checked via the object's own $k bit,
+ * immune to GC'd int-initialized instances); global_nums[] holds any others. */
+int layout_float_func(CG *c, const Block *body, int *global_nums, int max_global, int *param_checks, int max_pchecks,
+                      int *n_pchecks, const Expr **stores, int max_stores, int *n_stores);
 /* Emit such a read of an int or float field as a raw i64 / f64. */
 void emit_layout_read_typed(CG *c, const Expr *e, int depth);
 void layout_free(CG *c);

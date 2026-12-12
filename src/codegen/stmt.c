@@ -2704,10 +2704,90 @@ static void emit_tbc_init(WatBuilder *w, int n_total) {
  * entry depth and stack cost, closes whatever is still open with the error
  * object, and rethrows (via $close_upto, which always throws when given an
  * error; $raised never makes one null). */
+/* Function-level $lnum == 0 fast path for small straight-line functions
+ * reading LK_NUM layout fields (design note 28). */
+static int emit_float_func(CG *c, const Block *body, int depth) {
+    if (!c->opt_int || c->fview || !c->cur_is_maybe || c->cur_func_idx < 0 || c->ol_active) return 0;
+    int nums[FV_MAX], pchecks[FV_MAX], n_pchecks = 0, n_stores = 0;
+    const Expr *stores[FV_MAX];
+    int n = layout_float_func(c, body, nums, FV_MAX, pchecks, FV_MAX, &n_pchecks, stores, FV_MAX, &n_stores);
+    if (n < 0) return 0;
+    int nl = c->cur_n_locals;
+    unsigned char *ref = xcalloc((size_t)nl + 1, 1), *decl = xcalloc((size_t)nl + 1, 1);
+    FvScan sc = {c, ref, decl};
+    walk_stmts(body, fv_stmt, &sc);
+    unsigned char *view = ref;
+    for (int i = 0; i < nl; i++) view[i] = ref[i] ? (layout_local_num(c, i) == 2 ? FV_INT : FV_FLOAT) : FV_NONE;
+    c->fview = view;
+    FvKill k = {c, view, 1};
+    while (k.dropped) {
+        k.dropped = 0;
+        walk_stmts(body, fv_kill_stmt, &k);
+    }
+    int ok = 1;
+    for (int i = 0; i < n_stores && ok; i++) ok = expr_is_float(c, stores[i]);
+    if (!ok) {
+        c->fview = NULL;
+        free(ref);
+        free(decl);
+        return 0;
+    }
+    WatBuilder scratch, *w = c->w;
+    wat_init(&scratch);
+    c->w = &scratch;
+    c->fv_abort = 0;
+    emit_block(c, body, depth + 2);
+    c->fview = NULL;
+    c->w = w;
+    if (c->fv_abort || !c->ok) {
+        c->fv_abort = 0;
+        wat_free(&scratch);
+        free(ref);
+        free(decl);
+        return 0;
+    }
+    emit_line(c, depth, "(if (i32.and\n");
+    emit_indent(c, depth + 1);
+    wat_append(c->w, "(i32.eqz");
+    for (int i = 0; i < n; i++) wat_appendf(c->w, " (i32.or (global.get $lnum%d_%d)", nums[i] >> 8, nums[i] & 255);
+    wat_append(c->w, " (i32.const 0)");
+    for (int i = 0; i < n; i++) wat_append(c->w, ")");
+    wat_append(c->w, ")\n");
+    emit_indent(c, depth + 1);
+    int n_and = 0;
+    for (int i = 0; i < n_pchecks; i++) {
+        int ps = pchecks[i] >> 16, l = (pchecks[i] >> 8) & 255, fs = pchecks[i] & 255;
+        wat_appendf(c->w,
+                    "(i32.and (if (result i32) (ref.test (ref $Lay%d) (local.get $L%d))"
+                    " (then (struct.get $Lay%d $k%d (ref.cast (ref $Lay%d) (local.get $L%d))))"
+                    " (else (i32.const 0))) ",
+                    l, ps, l, fs, l, ps);
+        n_and++;
+    }
+    for (int i = 0; i < nl; i++)
+        if (view[i] && !decl[i]) {
+            wat_appendf(c->w, "(i32.and (i32.eq (local.get $Lt%d) (i32.const %d)) ", i, view[i] == FV_INT ? 1 : 2);
+            n_and++;
+        }
+    wat_append(c->w, "(i32.const 1)");
+    for (int i = 0; i < n_and; i++) wat_append(c->w, ")");
+    wat_append(c->w, ")\n");
+    emit_line(c, depth + 1, "(then\n");
+    wat_append(c->w, wat_cstr(&scratch));
+    emit_line(c, depth + 1, ")\n");
+    emit_line(c, depth + 1, "(else\n");
+    emit_block(c, body, depth + 2);
+    emit_line(c, depth + 1, "))\n");
+    wat_free(&scratch);
+    free(ref);
+    free(decl);
+    return 1;
+}
+
 static void emit_close_body(CG *c, const Block *body, int has_close, int depth) {
     c->close_count = 0;
     if (!has_close) {
-        emit_block(c, body, depth);
+        if (!emit_float_func(c, body, depth)) emit_block(c, body, depth);
         return;
     }
     int L = c->next_label++;

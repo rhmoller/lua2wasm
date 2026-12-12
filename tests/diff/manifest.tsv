@@ -202,3 +202,4 @@ pass	spec_repeat	restartable versions of repeat ... until loops over numeric arr
 pass	dense_arrays	dense AK_FLOAT and AK_INT array parts, tail-pop, demotion, wide ints, stdlib, metatables
 pass	array_promote_sound	unobservable int-to-float promotion for numeric arrays and soundness boundaries
 pass	hoist_array_bounds	loop-invariant backing-array and bounds hoisting, per-iter hoisting, runtime promotion, aliasing
+pass	float_func_lnum	function-level $lnum == 0 fast path and mixed->float->mixed transitions
