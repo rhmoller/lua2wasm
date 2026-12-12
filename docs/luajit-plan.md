@@ -105,15 +105,23 @@ flowchart LR
   S5 --> S6["Stage 6 (Optional)<br/>Hybrid Linear Memory<br/>& PGO"]
 ```
 
-### Stage 1 — Unblock V8 Inlining & Eliminate Redundant Layout Casts
-**Effort:** S–M · **Targets:** `nbody` (0.062 -> ~0.040s), `nbody_arr`, `particles`
+### Stage 1 — Unblock V8 Inlining & Eliminate Redundant Layout Overhead *(Done: `5fcec67`, `26a9fbb`, `53b6906`)*
+**Effort:** S–M · **Targets:** `nbody`, `nbody_arr`, `spectralnorm`, `particles`, `oo`, `tilemap`
 
-1. **Outline cold generic loop fallbacks:** Move the generic copy of versioned loops (`src/codegen/stmt.c`) into a sibling Wasm function (passing live locals by value), keeping the hot fast-loop function small (~1–2 KB) so V8 gives it full inlining headroom.
-2. **Cast layout locals once & emit `struct.get`/`struct.set` directly:** When a local is proven to hold one layout (or nil) in a loop or function (`bi`, `bj` in `nbody`), cast it once to `(ref $LayN)` and emit direct `struct.get`/`struct.set` instead of calling `$lrdt*`/`$lacc*` per field.
-3. **Gate `--spec-fail` instrumentation:** Do not emit `(if (global.get $g_spec_every) ...)` in `$spec_*` unless `--spec-fail` is enabled.
-4. **Drop closure upvalue `ref.cast` on upvalue-free direct calls:** Pure/stateless functions like `A(i, j)` in `spectralnorm` don't need their closure fetched and cast on every iteration.
+Landed:
+1. **Outline cold generic loop fallbacks (`5fcec67`):** `emit_outlined_fallback` in `src/codegen/outline.c` moves the generic copy of versioned loops into a sibling `$fv_N` function, shrinking `nbody`'s `$user_0_da1` from 7,283 to 1,345 bytes so V8 inlines every layout accessor.
+2. **Inline speculated array probes & gate `--spec-fail` (`5fcec67`):** `emit_spec_probe` in `src/codegen/stmt.c` emits the `$spec_fl`/`$spec_f`/`$spec_i` fast path inline (immune to V8's `1.1×` budget cliff on large functions like `nbody_arr` and `particles`) and omits `$spec_inject` unless `--spec-fail` is enabled.
+3. **Reuse once-made closures on direct calls (`26a9fbb`):** Extended `raw_lookup` / `closure_known` from method calls to variable and raw table calls (`A(i, j)`, `Vec.new(...)`, `v3(...)`, `Entity.update(...)`), dropping `$lua_index_ic` and upvalue box `ref.cast`s.
+4. **Skip `$lnum` counter & kind writes on steady-state float stores (`53b6906`):** `LACC_WRITE_F` on `LK_NUM` fields now updates `$lnum` and `$k` only on the rare int->float transition.
 
-*Gate:* `ctest` green (all 4 modes + `test_freestanding`), wall-clock A/B confirms `nbody` approaches ~0.040–0.043s without `--wasm-inlining-budget`.
+**Stage 1 results** (`RUNS=3 scripts/bench.sh`, wall clock, vs baseline `53836a8`):
+- `nbody`: **0.062 -> 0.030s** (**0.77× of LuaJIT's 0.039s** — now beating LuaJIT on 4/13 benchmarks)
+- `spectralnorm`: **0.104 -> 0.085s** (-18%)
+- `particles`: **0.340 -> 0.307s** (-10%)
+- `tilemap`: **0.163 -> 0.149s** (1.16× of LuaJIT)
+- `oo`: **0.100 -> 0.093s** (1.29× of LuaJIT)
+- `nbody_arr`: **0.119 -> 0.112s** (-6%)
+- `ctest`: 622/622 green (default, `-O0`, `--loop-chunk=1`, `--check-proofs`, `--spec-fail`, `test_freestanding`).
 
 ---
 
