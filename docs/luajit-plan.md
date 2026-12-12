@@ -125,18 +125,23 @@ Landed:
 
 ---
 
-### Stage 2 — Typed Dense Array Parts & Loop-Invariant Guard Hoisting (Note 26 Phase 2)
-**Effort:** L (write design note / extend Note 26 first) · **Targets:** `nbody_arr` (0.119 -> ~0.045s), `spectralnorm` (0.104 -> ~0.040s), `particles` (0.340 -> ~0.130s), `fannkuch` (0.333 -> ~0.220s)
+### Stage 2 — Typed Dense Array Parts & Loop-Invariant Guard Hoisting *(Done: `b68a18b`, `e31cba1`, `9d065d3`, `b331562`, `1483751`)*
+**Effort:** L (Design Note 27: `docs/design/27-typed-arrays.md`) · **Targets:** `nbody_arr`, `spectralnorm`, `particles`, `fannkuch`
 
-1. **Typed array parts (`$FloatTable` / `$IntTable` or typed backing fields on `$LuaTable`):** Tables whose `site[]` is proven numeric (int-only, float-only, or promotable num) store elements directly in `(array (mut f64))` or `(array (mut i64))` with a dense/hole-free invariant (or canonical NaN sentinel for nil in float arrays). Eliminates the `$TArr` + `$FMark` + `$FArr` double indirection on both reads and writes.
-2. **Loop-invariant table, backing-array, and bounds hoisting:** In versioned `for` loops (`for i = lo, hi`), when an array table `t` is loop-invariant and no effect in the body can shrink/detach its backing array:
-   - Extract `(ref $FArr)` / `(ref $I64Arr)` once before the loop.
-   - Check `1 <= lo` and `hi <= alen` (plus dense/no-holes) once at entry; fall back to the generic version on failure.
-   - Emit raw `(array.get ...)` / `(array.set ...)` inside the loop body.
-3. **Extend `SpecLoop` to `repeat ... until`:** Unlocks typed integer array loops in `fannkuch` (118.5M currently checked ops).
-4. **Fix `particles.lua` leaks:** Trace and fix why `local x, y = ...; if y > 600` (line 46–47) and `life[id] = l` (line 43) drop out of the float view in `stmt.c` / `maybe.c`.
+Landed:
+1. **Restartable versioning of `repeat ... until` loops (`e31cba1`):** Extended `SpecLoop` / `emit_float_version` to `STMT_REPEAT`, unlocking typed integer array operations in `fannkuch`'s flip and swap loops (`spec_repeat` diff fixture).
+2. **Dense `AK_FLOAT` and `AK_INT` array parts with one-way demotion (`9d065d3`):** Added `$I64Arr`, `$akind`, and `$iarr` to `$LuaTable`/`$LuaLayout`, dense birth in `$tab_new_farr`/`$tab_new_iarr`/`$arr_append`/`$tab_set_arr_{f,i}`, inline dense reads/writes in `arrays.c`/`stmt.c`, and one-way demotion on mixed/hole writes (`dense_arrays` diff fixture).
+3. **Unobservable exact int-to-float promotion for numeric arrays (`b331562`):** Added `inexact` (`|v| > 2^53`) tracking and conservative backward subtype-observability analysis (`compute_array_promotes`) in `layout.c`, promoting exact integer constants into `AK_FLOAT` (with `--check-proofs` exact-f64 checks and `array_promote_sound` soundness fixture).
+4. **Loop-invariant and per-iteration dense-array backing & bounds hoisting (`1483751`):** Hoisted `$farr`/`$iarr` + `$alen` (with counter-bounds checks, constant-key bounds checks, dynamic-store `$hal = 0` invalidation, runtime `$tab_try_promote_f`, and `--check-proofs` `$pc_hoist_{f,i}` checks; `hoist_array_bounds` diff fixture).
 
-*Gate:* New diff cases covering holes, out-of-bounds reads, array shrinking mid-loop, aliased writes, and `repeat` restarts; `--check-proofs` and `--spec-fail` green; A/B on `nbody_arr`, `spectralnorm`, `particles`, `fannkuch`.
+**Stage 2 results** (`RUNS=3 scripts/bench.sh`, wall clock, vs baseline `53836a8` and Stage 1 `78d11ef`):
+- `fannkuch`: **0.336 -> 0.203s** (-40% — **0.97× of LuaJIT's 0.210s**, now beating LuaJIT on **5/13** benchmarks!)
+- `spectralnorm`: **0.104 -> 0.085 -> 0.048s** (-54% vs baseline, -44% vs Stage 1; 1.37× of LuaJIT)
+- `nbody_arr`: **0.119 -> 0.112 -> 0.071s** (-40% vs baseline, -37% vs Stage 1; 2.09× of LuaJIT)
+- `particles`: **0.340 -> 0.307 -> 0.242s** (-29% vs baseline, -21% vs Stage 1; 2.35× of LuaJIT)
+- `nbody`: **0.033s** (0.87× of LuaJIT), `vectors`: **0.201s** (0.38×), `binarytrees`: **0.088s** (0.52×), `closures`: **0.046s** (0.90×), `tilemap`: **0.148s** (1.19×), `oo`: **0.099s** (1.41×), `entities`: **0.158s** (2.00×), `strings`: **0.060s** (1.67×), `hashtab`: **0.075s** (2.34×).
+- `ctest`: 622/622 green (default, `-O0`, `--loop-chunk=1`, `--check-proofs`, `--spec-fail`, `test_freestanding`).
+- Note: `particles.lua:47` (`if y > 600 then y = 600`) remains a local/field int-to-float promotion target for Stage 3.
 
 ---
 
