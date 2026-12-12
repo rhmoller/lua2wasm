@@ -915,11 +915,15 @@ static void emit_direct_call_as(CG *c, const Expr *e, const LuaFunc *K, const ch
     }
     if (!tail) emit_linef(c, depth, "(call $user_%d_%s\n", K->func_idx, entry);
     if (closure_known(c, e, K) && !c->check) {
-        emit_line(c, depth + 1, "(if (result (ref $LuaClosure)) (ref.is_null (local.get $tmp_any))\n");
-        emit_line(c, depth + 2, "(then (ref.cast (ref $LuaClosure)\n");
-        emit_callee(c, e, depth + 3);
-        emit_line(c, depth + 2, "))\n");
-        emit_linef(c, depth + 2, "(else (ref.as_non_null (global.get $clo%d))))\n", K->func_idx);
+        if (e->kind == EXPR_METHOD_CALL) {
+            emit_line(c, depth + 1, "(if (result (ref $LuaClosure)) (ref.is_null (local.get $tmp_any))\n");
+            emit_line(c, depth + 2, "(then (ref.cast (ref $LuaClosure)\n");
+            emit_callee(c, e, depth + 3);
+            emit_line(c, depth + 2, "))\n");
+            emit_linef(c, depth + 2, "(else (ref.as_non_null (global.get $clo%d))))\n", K->func_idx);
+        } else {
+            emit_linef(c, depth + 1, "(ref.as_non_null (global.get $clo%d))\n", K->func_idx);
+        }
     } else {
         if (c->check) emit_line(c, depth + 1, "(call $pc_fid\n");
         if (c->check && closure_known(c, e, K)) emit_line(c, depth + 1, "(call $pc_clo\n");
@@ -1317,7 +1321,8 @@ void emit_function_expr(CG *c, const LuaFunc *fn, int depth) {
  * from $clo<K> rather than through the lookup (--check-proofs: the lookup,
  * checked against it). The lookup still runs for a nil receiver, to raise. */
 static int closure_known(CG *c, const Expr *e, const LuaFunc *K) {
-    return e->kind == EXPR_METHOD_CALL && c->clo_once && c->clo_once[K->func_idx] && layout_call_raw(c, e);
+    return (e->kind == EXPR_METHOD_CALL || e->kind == EXPR_CALL) && c->clo_once && c->clo_once[K->func_idx] &&
+           layout_call_raw(c, e);
 }
 
 /* ----- table operations ----- */

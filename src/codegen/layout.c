@@ -2243,6 +2243,17 @@ static void prove_call(A *a, const Expr *e) {
             fn = eval(a, callee);
         }
         pure = b >= 0 || callee->kind == EXPR_VAR;
+        if (callee->kind == EXPR_VAR &&
+            (callee->as.var.kind == VAR_LOCAL || callee->as.var.kind == VAR_UPVAL)) {
+            raw = 1;
+        } else if (callee->kind == EXPR_INDEX && callee->as.index.key->kind == EXPR_STRING &&
+                   callee->as.index.table->kind == EXPR_VAR &&
+                   (callee->as.index.table->as.var.kind == VAR_LOCAL ||
+                    callee->as.index.table->as.var.kind == VAR_UPVAL)) {
+            AV tv = eval(a, callee->as.index.table);
+            int kc = key_id(a, callee->as.index.key->as.s.bytes, callee->as.index.key->as.s.len);
+            raw = raw_lookup(a, tv, kc, 0);
+        }
     }
     if ((fn.prim & ~P_NIL) != 0) return;
     int func = -1, builtin = -1, n = 0;
