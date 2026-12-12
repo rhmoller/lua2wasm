@@ -1437,18 +1437,34 @@ static void emit_table_ctor(CG *c, const Expr *e, int depth) {
         return;
     }
     if (ctor_is_list(e)) {
-        /* `{v1, ..., vn}`: pure-float or pure-int lists start dense; others in $TArr. */
+        /* `{v1, ..., vn}`: pure-float, float-promoted, or pure-int lists start dense; others in $TArr. */
         if (c->opt_int) {
-            int all_f = 1, all_i = 1;
-            for (int i = 0; i < n && (all_f || all_i); i++) {
+            int prom = layout_ctor_promote_float(c, e);
+            int all_f = 1, all_i = 1, all_num = 1;
+            for (int i = 0; i < n && (all_f || all_i || all_num); i++) {
                 const Expr *v = e->as.table_ctor.entries[i].value;
-                all_f &= expr_is_float(c, v);
-                all_i &= expr_is_int(c, v);
+                int f = expr_is_float(c, v), iv = expr_is_int(c, v);
+                all_f &= f;
+                all_i &= iv;
+                all_num &= f || iv;
             }
-            if (all_f) {
+            if (all_f || (prom && all_num)) {
                 emit_line(c, depth, "(call $tab_new_farr\n");
                 emit_linef(c, depth + 1, "(array.new_fixed $FArr %d\n", n);
-                for (int i = 0; i < n; i++) emit_float_expr(c, e->as.table_ctor.entries[i].value, depth + 2);
+                for (int i = 0; i < n; i++) {
+                    const Expr *v = e->as.table_ctor.entries[i].value;
+                    if (expr_is_float(c, v)) {
+                        emit_float_expr(c, v, depth + 2);
+                    } else if (c->check) {
+                        emit_line(c, depth + 2, "(call $pc_exact_f64\n");
+                        emit_int_expr(c, v, depth + 3);
+                        pc_exact_f64_close(c, v->line, depth + 3);
+                    } else {
+                        emit_line(c, depth + 2, "(f64.convert_i64_s\n");
+                        emit_int_expr(c, v, depth + 3);
+                        emit_line(c, depth + 2, ")\n");
+                    }
+                }
                 emit_line(c, depth + 1, "))\n");
                 return;
             }

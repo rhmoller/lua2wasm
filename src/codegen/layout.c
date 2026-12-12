@@ -49,7 +49,8 @@ enum {
 
 typedef struct {
     unsigned prim;
-    uint64_t *b; /* [A.words]: sites, then user functions, then builtins */
+    unsigned char inexact; /* may hold an integer with |v| > 2^53 (not exact in f64) */
+    uint64_t *b;           /* [A.words]: sites, then user functions, then builtins */
 } AV;
 
 typedef struct {
@@ -140,6 +141,8 @@ typedef struct {
     /* prove_len: `#x` that can't call __len (x a string, or a table that
      * never has a metatable): expression -> 1 */
     PtrMap len_map;
+    /* compute_array_promotes: per site, 1 if int elements may be stored as f64 */
+    unsigned char *site_promote_f;
 } A;
 
 typedef struct CallTarget {
@@ -225,14 +228,16 @@ static void arena_reset(A *a) {
     a->arena->used = 0;
 }
 
-static AV tmp(A *a, unsigned prim) { return (AV){prim, arena_words(a, a->words)}; }
+static AV tmp(A *a, unsigned prim) {
+    return (AV){.prim = prim, .inexact = (unsigned char)((prim & (P_INT | P_UNK)) != 0), .b = arena_words(a, a->words)};
+}
 
 static int new_node(A *a) {
     if (a->n_nodes == a->cap_nodes) {
         a->cap_nodes = a->cap_nodes ? a->cap_nodes * 2 : 1024;
         a->nodes = xrealloc(a->nodes, sizeof(AV) * (size_t)a->cap_nodes);
     }
-    a->nodes[a->n_nodes] = (AV){0, xcalloc((size_t)a->words, sizeof(uint64_t))};
+    a->nodes[a->n_nodes] = (AV){.prim = 0, .inexact = 0, .b = xcalloc((size_t)a->words, sizeof(uint64_t))};
     if (a->n_nodes % 1024 == 0) {
         a->int_line = xrealloc(a->int_line, sizeof(int) * (size_t)(a->n_nodes + 1024));
         a->float_line = xrealloc(a->float_line, sizeof(int) * (size_t)(a->n_nodes + 1024));
@@ -256,8 +261,9 @@ static int blt_bit(const A *a, int b) {
 
 /* dst |= src; a join into a node (persistent) reports growth. */
 static void join(A *a, AV *dst, AV src, int persistent) {
-    int grew = (src.prim & ~dst->prim) != 0;
+    int grew = (src.prim & ~dst->prim) != 0 || (src.inexact && !dst->inexact);
     dst->prim |= src.prim;
+    dst->inexact |= src.inexact;
     for (int i = 0; i < a->words; i++) {
         uint64_t nw = dst->b[i] | src.b[i];
         grew |= nw != dst->b[i];
@@ -275,12 +281,15 @@ static void join_node(A *a, int n, AV src) {
 }
 static void join_prim(A *a, int n, unsigned prim) {
     note_lines(a, n, prim);
-    if (prim & ~a->nodes[n].prim) a->changed = 1;
+    int inx = (prim & (P_INT | P_UNK)) != 0;
+    if ((prim & ~a->nodes[n].prim) || (inx && !a->nodes[n].inexact)) a->changed = 1;
     a->nodes[n].prim |= prim;
+    if (inx) a->nodes[n].inexact = 1;
 }
 static AV node(A *a, int n) { return a->nodes[n]; }
 static AV copy(A *a, AV v) {
     AV t = tmp(a, v.prim);
+    t.inexact = v.inexact;
     memcpy(t.b, v.b, sizeof(uint64_t) * (size_t)a->words);
     return t;
 }
@@ -509,7 +518,7 @@ static void call_meta(A *a, AV t, int event, const Args *g, AV *out, int depth) 
         if (out) out->prim |= P_UNK;
     }
     Res r = res_tmp(a);
-    call_value(a, (AV){0, h.b}, g, r);
+    call_value(a, (AV){.prim = 0, .b = h.b}, g, r);
     if (out) join(a, out, res_at(a, r, 0), 0);
 }
 
@@ -612,7 +621,7 @@ static AV read(A *a, AV t, AV k, int kc, int raw, int depth) {
         if (raw || !has_tables(a, m)) continue;
         AV h = read(a, m, tmp(a, P_STR), key_lit(a, "__index"), 1, depth + 1);
         if (h.prim & (P_NIL | P_UNK)) out.prim |= h.prim & (P_NIL | P_UNK);
-        join(a, &out, read(a, only_sites(a, (AV){0, h.b}), k, kc, 0, depth + 1), 0);
+        join(a, &out, read(a, only_sites(a, (AV){.prim = 0, .b = h.b}), k, kc, 0, depth + 1), 0);
         Args g = args2(a, site_value(a, s), k);
         Res r = res_tmp(a);
         call_value(a, only_funcs(a, h), &g, r);
@@ -766,7 +775,7 @@ static void call_builtin(A *a, int b, const Args *g, Res r) {
                     escape(a, a0, "iterated by an unknown __pairs");
                     res_all(a, r, P_UNK);
                 }
-                call_value(a, (AV){0, h.b}, &g1, r);
+                call_value(a, (AV){.prim = 0, .b = h.b}, &g1, r);
             }
             AV it = tmp(a, 0);
             put_builtin(a, &it, ip ? "_ipairs_iter" : "next");
@@ -1022,7 +1031,7 @@ static void call_value(A *a, AV callee, const Args *g, Res r) {
             escape_args(a, &h);
             res_all(a, r, P_UNK);
         }
-        call_value(a, (AV){0, hd.b}, &h, r);
+        call_value(a, (AV){.prim = 0, .b = hd.b}, &h, r);
     }
 }
 
@@ -1204,6 +1213,7 @@ static AV eval_binop(A *a, const Expr *e) {
     if (op >= BIN_EQ) out.prim = P_BOOL;
     else if (op == BIN_CONCAT) out.prim = P_STR;
     else out.prim = arith_prim(op, l.prim, r.prim);
+    if (out.prim & (P_INT | P_UNK)) out.inexact = 1;
     if (has_tables(a, l) || has_tables(a, r)) {
         Args g = args2(a, l, r);
         AV res = tmp(a, 0);
@@ -1344,7 +1354,11 @@ static AV eval(A *a, const Expr *e) {
     case EXPR_NIL: return tmp(a, P_NIL);
     case EXPR_TRUE:
     case EXPR_FALSE: return tmp(a, P_BOOL);
-    case EXPR_INT: return tmp(a, P_INT);
+    case EXPR_INT: {
+        AV v = tmp(a, P_INT);
+        v.inexact = (e->as.i_val < -9007199254740992LL || e->as.i_val > 9007199254740992LL) ? 1 : 0;
+        return v;
+    }
     case EXPR_FLOAT: return tmp(a, P_FLOAT);
     case EXPR_STRING: return tmp(a, P_STR);
     case EXPR_VAR:
@@ -1365,14 +1379,17 @@ static AV eval(A *a, const Expr *e) {
         case UN_NOT: out.prim = P_BOOL; break;
         case UN_NEG:
             out.prim = arith_prim(BIN_SUB, P_INT, x.prim);
+            out.inexact = (unsigned char)(x.inexact || (x.prim & P_UNK) != 0);
             ev = "__unm";
             break;
         case UN_BNOT:
             out.prim = P_INT;
+            out.inexact = 1;
             ev = "__bnot";
             break;
         case UN_LEN:
             out.prim = P_INT;
+            out.inexact = 1;
             ev = "__len";
             break;
         }
@@ -2547,6 +2564,463 @@ int layout_float_loop(CG *c, const Stmt *loop, int *nums, int max_nums, const Ex
     return x.ok ? x.n_nums : -1;
 }
 
+/* ----- unobservable int-to-float promotion for numeric arrays (note 27) -----
+ * An unescaped numeric array site holding both exact integers (|v| <= 2^53)
+ * and floats can store its integers as f64 (keeping AK_FLOAT dense) when no
+ * consumer can observe the integer-vs-float subtype. `obs[n]` is 1 if any
+ * consumer of node `n` could observe subtype or integer precision/wrapping. */
+static void mark_obs(unsigned char *obs, int n_nodes, int n, int *changed) {
+    if (n >= 0 && n < n_nodes && !obs[n]) {
+        obs[n] = 1;
+        *changed = 1;
+    }
+}
+
+static int av_has_bits(const A *a, AV v) {
+    for (int i = 0; i < a->words; i++)
+        if (v.b[i]) return 1;
+    return 0;
+}
+
+static int is_pure_float(const A *a, AV v) { return v.prim == P_FLOAT && !av_has_bits(a, v); }
+
+static void mark_av_sites_obs(const A *a, unsigned char *obs, AV v, int *changed) {
+    for (int s = 0; s < a->ns; s++) {
+        if (!bit(&v, s)) continue;
+        mark_obs(obs, a->n_nodes, a->sites[s].elems, changed);
+        mark_obs(obs, a->n_nodes, a->sites[s].dyn, changed);
+    }
+}
+
+static int site_field_find(const A *a, int s, int kc) {
+    const Site *st = &a->sites[s];
+    for (int i = 0; i < st->n_fields; i++)
+        if (st->fields[i].key == kc) return st->fields[i].node;
+    return -1;
+}
+
+static int fmt_arg_is_float(const char *s, size_t len, int arg_idx) {
+    int cur = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] != '%') continue;
+        i++;
+        if (i >= len) return 0;
+        if (s[i] == '%') continue;
+        while (i < len && (s[i] == '-' || s[i] == '+' || s[i] == ' ' || s[i] == '#' || s[i] == '0')) i++;
+        while (i < len && s[i] >= '0' && s[i] <= '9') i++;
+        if (i < len && s[i] == '.') {
+            i++;
+            while (i < len && s[i] >= '0' && s[i] <= '9') i++;
+        }
+        if (i >= len) return 0;
+        char ch = s[i];
+        if (cur == arg_idx)
+            return ch == 'f' || ch == 'F' || ch == 'e' || ch == 'E' || ch == 'g' || ch == 'G' || ch == 'a' ||
+                   ch == 'A';
+        cur++;
+    }
+    return 0;
+}
+
+static int math_coerces_float(int b) {
+    return builtin_class(b) == BLT_LIB_MATH &&
+           (name_is(b, "sin") || name_is(b, "cos") || name_is(b, "tan") || name_is(b, "asin") ||
+            name_is(b, "acos") || name_is(b, "atan") || name_is(b, "sinh") || name_is(b, "cosh") ||
+            name_is(b, "tanh") || name_is(b, "exp") || name_is(b, "log") || name_is(b, "sqrt") ||
+            name_is(b, "deg") || name_is(b, "rad") || name_is(b, "floor") || name_is(b, "ceil"));
+}
+
+static void obs_expr(A *a, unsigned char *obs, const Expr *e, int needed, int multi, int *changed);
+
+static void obs_expr_list(A *a, unsigned char *obs, Expr *const *vals, int n_vals, const int *tgt_obs, int n_tgts,
+                          int *changed) {
+    for (int i = 0; i < n_vals; i++) {
+        if (i + 1 == n_vals && is_multival_tail(vals[i])) {
+            int need = 0;
+            for (int j = i; j < n_tgts; j++) need |= tgt_obs[j];
+            obs_expr(a, obs, vals[i], need, 1, changed);
+        } else {
+            int need = i < n_tgts ? tgt_obs[i] : 0;
+            obs_expr(a, obs, vals[i], need, 0, changed);
+        }
+    }
+}
+
+static void obs_expr(A *a, unsigned char *obs, const Expr *e, int needed, int multi, int *changed) {
+    if (!e) return;
+    switch (e->kind) {
+    case EXPR_NIL:
+    case EXPR_TRUE:
+    case EXPR_FALSE:
+    case EXPR_INT:
+    case EXPR_FLOAT:
+    case EXPR_STRING:
+    case EXPR_FUNCTION: break;
+    case EXPR_VAR:
+        if (lib_class(a, e) >= 0) break;
+        if (needed) mark_obs(obs, a->n_nodes, var_node(a, e->as.var.kind, e->as.var.idx), changed);
+        break;
+    case EXPR_VARARG:
+        if (e->as.vararg.tab) {
+            obs_expr(a, obs, e->as.vararg.tab, 0, 0, changed);
+            if (needed) mark_av_sites_obs(a, obs, eval(a, e->as.vararg.tab), changed);
+        } else if (needed && a->cur_fn >= 0) {
+            mark_obs(obs, a->n_nodes, a->va_node[a->cur_fn], changed);
+        }
+        break;
+    case EXPR_INDEX: {
+        if (lib_class(a, e->as.index.table) >= 0) {
+            obs_expr(a, obs, e->as.index.key, 1, 0, changed);
+            break;
+        }
+        obs_expr(a, obs, e->as.index.table, 0, 0, changed);
+        obs_expr(a, obs, e->as.index.key, 1, 0, changed);
+        if (needed) {
+            AV tv = eval(a, e->as.index.table);
+            int kc = e->as.index.key->kind == EXPR_STRING
+                         ? key_id(a, e->as.index.key->as.s.bytes, e->as.index.key->as.s.len)
+                         : -1;
+            for (int s = 0; s < a->ns; s++) {
+                if (!bit(&tv, s)) continue;
+                mark_obs(obs, a->n_nodes, a->sites[s].dyn, changed);
+                if (kc >= 0) {
+                    int fn = site_field_find(a, s, kc);
+                    if (fn >= 0) mark_obs(obs, a->n_nodes, fn, changed);
+                } else {
+                    mark_obs(obs, a->n_nodes, a->sites[s].elems, changed);
+                }
+            }
+        }
+        break;
+    }
+    case EXPR_BINOP: {
+        BinOp op = e->as.binop.op;
+        if (op == BIN_AND || op == BIN_OR) {
+            obs_expr(a, obs, e->as.binop.lhs, needed, 0, changed);
+            obs_expr(a, obs, e->as.binop.rhs, needed, 0, changed);
+            break;
+        }
+        AV lv = eval(a, e->as.binop.lhs), rv = eval(a, e->as.binop.rhs);
+        int meta = has_tables(a, lv) || has_tables(a, rv) || ((lv.prim | rv.prim) & P_UNK);
+        if (!meta && (op == BIN_DIV || op == BIN_POW || op >= BIN_EQ)) {
+            obs_expr(a, obs, e->as.binop.lhs, 0, 0, changed);
+            obs_expr(a, obs, e->as.binop.rhs, 0, 0, changed);
+        } else if (!meta && (op == BIN_ADD || op == BIN_SUB || op == BIN_MUL)) {
+            obs_expr(a, obs, e->as.binop.lhs, is_pure_float(a, rv) ? 0 : 1, 0, changed);
+            obs_expr(a, obs, e->as.binop.rhs, is_pure_float(a, lv) ? 0 : 1, 0, changed);
+        } else {
+            obs_expr(a, obs, e->as.binop.lhs, 1, 0, changed);
+            obs_expr(a, obs, e->as.binop.rhs, 1, 0, changed);
+        }
+        break;
+    }
+    case EXPR_UNOP:
+        obs_expr(a, obs, e->as.unop.operand, e->as.unop.op == UN_NOT ? 0 : 1, 0, changed);
+        break;
+    case EXPR_TABLE: {
+        int s = pm_get(&a->ctors, e);
+        for (int i = 0; i < e->as.table_ctor.n_entries; i++) {
+            const TableEntry *en = &e->as.table_ctor.entries[i];
+            if (en->kind == TENT_POSITIONAL) {
+                int to = s >= 0 ? (obs[a->sites[s].elems] | obs[a->sites[s].dyn]) : 1;
+                obs_expr(a, obs, en->value, to, i + 1 == e->as.table_ctor.n_entries && is_multival_tail(en->value),
+                         changed);
+            } else if (en->key->kind == EXPR_STRING) {
+                int to = 1;
+                if (s >= 0) {
+                    int fn = site_field_find(a, s, key_id(a, en->key->as.s.bytes, en->key->as.s.len));
+                    to = obs[a->sites[s].dyn] | (fn >= 0 ? obs[fn] : 0);
+                }
+                obs_expr(a, obs, en->value, to, 0, changed);
+            } else {
+                obs_expr(a, obs, en->key, 1, 0, changed);
+                int to = s >= 0 ? (obs[a->sites[s].elems] | obs[a->sites[s].dyn]) : 1;
+                obs_expr(a, obs, en->value, to, 0, changed);
+            }
+        }
+        break;
+    }
+    case EXPR_CALL: {
+        int ci = pm_get(&a->call_map, e);
+        int nargs = e->as.call.nargs;
+        Expr *const *args = e->as.call.args;
+        if (ci >= 0 && a->calls_to[ci].builtin >= 0) {
+            int b = a->calls_to[ci].builtin;
+            obs_expr(a, obs, e->as.call.callee, 0, 0, changed);
+            int any_meta = 0;
+            for (int i = 0; i < nargs; i++) {
+                AV av = eval(a, args[i]);
+                if (has_tables(a, av) || (av.prim & P_UNK)) any_meta = 1;
+            }
+            if (!any_meta && math_coerces_float(b)) {
+                for (int i = 0; i < nargs; i++) obs_expr(a, obs, args[i], 0, 0, changed);
+                break;
+            }
+            if (!any_meta && builtin_class(b) == BLT_LIB_MATH &&
+                (name_is(b, "abs") || name_is(b, "min") || name_is(b, "max"))) {
+                for (int i = 0; i < nargs; i++) obs_expr(a, obs, args[i], needed, 0, changed);
+                break;
+            }
+            if (builtin_class(b) == BLT_LIB_STRING && name_is(b, "format") && nargs >= 1 &&
+                args[0]->kind == EXPR_STRING) {
+                obs_expr(a, obs, args[0], 0, 0, changed);
+                for (int i = 1; i < nargs; i++) {
+                    int mv = i + 1 == nargs && is_multival_tail(args[i]);
+                    int flt = !mv && fmt_arg_is_float(args[0]->as.s.bytes, args[0]->as.s.len, i - 1);
+                    obs_expr(a, obs, args[i], flt ? 0 : 1, mv, changed);
+                }
+                break;
+            }
+            if (builtin_class(b) == BLT_LIB_TABLE && name_is(b, "sort") && nargs >= 1) {
+                obs_expr(a, obs, args[0], 0, 0, changed);
+                if (nargs >= 2) {
+                    obs_expr(a, obs, args[1], 0, 0, changed);
+                    AV cv = eval(a, args[1]);
+                    int cf = -1, ok = !(cv.prim & ~0u);
+                    for (int s = 0; s < a->ns && ok; s++)
+                        if (bit(&cv, s)) ok = 0;
+                    for (int bl = 0; bl < a->nb && ok; bl++)
+                        if (bit(&cv, blt_bit(a, bl))) ok = 0;
+                    for (int f = 0; f < a->nf && ok; f++)
+                        if (bit(&cv, fn_bit(a, f))) {
+                            if (cf >= 0) ok = 0;
+                            else cf = f;
+                        }
+                    int cobs = 1;
+                    if (ok && cf >= 0 && !a->fesc[cf]) {
+                        const LuaFunc *CF = a->pr->funcs.items[cf];
+                        cobs = 0;
+                        for (int p = 0; p < 2; p++)
+                            cobs |= p < CF->n_params ? obs[a->local_base[cf + 1] + p]
+                                                     : (CF->is_vararg ? obs[a->va_node[cf]] : 0);
+                    }
+                    if (cobs) mark_av_sites_obs(a, obs, eval(a, args[0]), changed);
+                }
+                for (int i = 2; i < nargs; i++) obs_expr(a, obs, args[i], 1, 0, changed);
+                break;
+            }
+            for (int i = 0; i < nargs; i++) {
+                obs_expr(a, obs, args[i], 1, i + 1 == nargs && is_multival_tail(args[i]), changed);
+                mark_av_sites_obs(a, obs, eval(a, args[i]), changed);
+            }
+            break;
+        }
+        if (ci >= 0 && a->calls_to[ci].func >= 0) {
+            int f = a->calls_to[ci].func;
+            const LuaFunc *F = a->pr->funcs.items[f];
+            obs_expr(a, obs, e->as.call.callee, 0, 0, changed);
+            if (needed) {
+                int lim = multi ? R : 0;
+                for (int p = 0; p <= lim; p++) mark_obs(obs, a->n_nodes, a->ret_base[f] + p, changed);
+            }
+            for (int i = 0; i < nargs; i++) {
+                if (i + 1 == nargs && is_multival_tail(args[i])) {
+                    int ao = F->is_vararg ? obs[a->va_node[f]] : 0;
+                    for (int p = i; p < F->n_params; p++) ao |= obs[a->local_base[f + 1] + p];
+                    obs_expr(a, obs, args[i], ao, 1, changed);
+                } else {
+                    int ao = i < F->n_params ? obs[a->local_base[f + 1] + i]
+                                             : (F->is_vararg ? obs[a->va_node[f]] : 0);
+                    obs_expr(a, obs, args[i], ao, 0, changed);
+                }
+            }
+            break;
+        }
+        obs_expr(a, obs, e->as.call.callee, 1, 0, changed);
+        for (int i = 0; i < nargs; i++) {
+            obs_expr(a, obs, args[i], 1, i + 1 == nargs && is_multival_tail(args[i]), changed);
+            mark_av_sites_obs(a, obs, eval(a, args[i]), changed);
+        }
+        break;
+    }
+    case EXPR_METHOD_CALL: {
+        int ci = pm_get(&a->call_map, e);
+        int nargs = e->as.method_call.nargs;
+        Expr *const *args = e->as.method_call.args;
+        if (ci >= 0 && a->calls_to[ci].func >= 0) {
+            int f = a->calls_to[ci].func;
+            const LuaFunc *F = a->pr->funcs.items[f];
+            if (needed) {
+                int lim = multi ? R : 0;
+                for (int p = 0; p <= lim; p++) mark_obs(obs, a->n_nodes, a->ret_base[f] + p, changed);
+            }
+            int ro = F->n_params > 0 ? obs[a->local_base[f + 1] + 0] : (F->is_vararg ? obs[a->va_node[f]] : 0);
+            obs_expr(a, obs, e->as.method_call.recv, ro, 0, changed);
+            for (int i = 0; i < nargs; i++) {
+                int pi = i + 1;
+                if (i + 1 == nargs && is_multival_tail(args[i])) {
+                    int ao = F->is_vararg ? obs[a->va_node[f]] : 0;
+                    for (int p = pi; p < F->n_params; p++) ao |= obs[a->local_base[f + 1] + p];
+                    obs_expr(a, obs, args[i], ao, 1, changed);
+                } else {
+                    int ao = pi < F->n_params ? obs[a->local_base[f + 1] + pi]
+                                              : (F->is_vararg ? obs[a->va_node[f]] : 0);
+                    obs_expr(a, obs, args[i], ao, 0, changed);
+                }
+            }
+            break;
+        }
+        obs_expr(a, obs, e->as.method_call.recv, 1, 0, changed);
+        mark_av_sites_obs(a, obs, eval(a, e->as.method_call.recv), changed);
+        for (int i = 0; i < nargs; i++) {
+            obs_expr(a, obs, args[i], 1, i + 1 == nargs && is_multival_tail(args[i]), changed);
+            mark_av_sites_obs(a, obs, eval(a, args[i]), changed);
+        }
+        break;
+    }
+    }
+}
+
+static void obs_block(A *a, unsigned char *obs, const Block *b, int *changed);
+
+static void obs_stmt(A *a, unsigned char *obs, const Stmt *s, int *changed) {
+    switch (s->kind) {
+    case STMT_LOCAL: {
+        int n = s->as.local.n_names;
+        int *to = xcalloc((size_t)n + 1, sizeof(int));
+        for (int i = 0; i < n; i++) to[i] = obs[a->local_base[a->cur_fn + 1] + s->as.local.local_idxs[i]];
+        obs_expr_list(a, obs, s->as.local.values, s->as.local.n_values, to, n, changed);
+        free(to);
+        break;
+    }
+    case STMT_ASSIGN: {
+        int n = s->as.assign.n_targets;
+        int *to = xcalloc((size_t)n + 1, sizeof(int));
+        for (int i = 0; i < n; i++) {
+            const AssignTarget *t = &s->as.assign.targets[i];
+            if (t->kind == TGT_VAR) {
+                to[i] = obs[var_node(a, t->as.var.kind, t->as.var.idx)];
+            } else {
+                obs_expr(a, obs, t->as.index.table, 0, 0, changed);
+                obs_expr(a, obs, t->as.index.key, 1, 0, changed);
+                AV tv = eval(a, t->as.index.table);
+                int o = (tv.prim & P_UNK) != 0;
+                int kc = t->as.index.key->kind == EXPR_STRING
+                             ? key_id(a, t->as.index.key->as.s.bytes, t->as.index.key->as.s.len)
+                             : -1;
+                for (int si = 0; si < a->ns && !o; si++) {
+                    if (!bit(&tv, si)) continue;
+                    o |= obs[a->sites[si].dyn];
+                    if (kc >= 0) {
+                        int fn = site_field_find(a, si, kc);
+                        if (fn >= 0) o |= obs[fn];
+                    } else {
+                        o |= obs[a->sites[si].elems];
+                    }
+                }
+                to[i] = o;
+            }
+        }
+        obs_expr_list(a, obs, s->as.assign.values, s->as.assign.n_values, to, n, changed);
+        free(to);
+        break;
+    }
+    case STMT_GLOBAL: {
+        int n = s->as.global_decl.n_names;
+        int *to = xcalloc((size_t)n + 1, sizeof(int));
+        for (int i = 0; i < n; i++) to[i] = obs[a->glob_base + s->as.global_decl.global_idxs[i]];
+        obs_expr_list(a, obs, s->as.global_decl.values, s->as.global_decl.n_values, to, n, changed);
+        free(to);
+        break;
+    }
+    case STMT_RETURN: {
+        int n = s->as.return_stmt.n_values;
+        int *to = xcalloc((size_t)n + 1, sizeof(int));
+        for (int i = 0; i < n; i++)
+            to[i] = a->cur_fn >= 0 ? obs[a->ret_base[a->cur_fn] + (i < R ? i : R)] : 1;
+        obs_expr_list(a, obs, s->as.return_stmt.values, n, to, n, changed);
+        free(to);
+        break;
+    }
+    case STMT_EXPR: obs_expr(a, obs, s->as.expr_stmt.expr, 0, 0, changed); break;
+    case STMT_DO: obs_block(a, obs, &s->as.do_stmt.body, changed); break;
+    case STMT_IF:
+        for (size_t i = 0; i < s->as.if_stmt.narms; i++) {
+            obs_expr(a, obs, s->as.if_stmt.arms[i].cond, 0, 0, changed);
+            obs_block(a, obs, &s->as.if_stmt.arms[i].body, changed);
+        }
+        if (s->as.if_stmt.has_else) obs_block(a, obs, &s->as.if_stmt.else_body, changed);
+        break;
+    case STMT_WHILE:
+        obs_expr(a, obs, s->as.while_stmt.cond, 0, 0, changed);
+        obs_block(a, obs, &s->as.while_stmt.body, changed);
+        break;
+    case STMT_REPEAT:
+        obs_block(a, obs, &s->as.repeat.body, changed);
+        obs_expr(a, obs, s->as.repeat.cond, 0, 0, changed);
+        break;
+    case STMT_FOR_NUM:
+        obs_expr(a, obs, s->as.for_num.start, 1, 0, changed);
+        obs_expr(a, obs, s->as.for_num.stop, 1, 0, changed);
+        if (s->as.for_num.step) obs_expr(a, obs, s->as.for_num.step, 1, 0, changed);
+        obs_block(a, obs, &s->as.for_num.body, changed);
+        break;
+    case STMT_FOR_GEN:
+        for (int i = 0; i < s->as.for_gen.n_exprs; i++) {
+            obs_expr(a, obs, s->as.for_gen.exprs[i], 1,
+                     i + 1 == s->as.for_gen.n_exprs && is_multival_tail(s->as.for_gen.exprs[i]), changed);
+            mark_av_sites_obs(a, obs, eval(a, s->as.for_gen.exprs[i]), changed);
+        }
+        obs_block(a, obs, &s->as.for_gen.body, changed);
+        break;
+    default: break;
+    }
+}
+
+static void obs_block(A *a, unsigned char *obs, const Block *b, int *changed) {
+    for (size_t i = 0; i < b->count; i++) {
+        obs_stmt(a, obs, b->items[i], changed);
+        arena_reset(a);
+    }
+}
+
+static void compute_array_promotes(A *a) {
+    a->site_promote_f = xcalloc((size_t)a->ns + 1, 1);
+    if (!a->ns) return;
+    unsigned char *obs = xcalloc((size_t)a->n_nodes + 1, 1);
+    int changed = 0;
+    mark_obs(obs, a->n_nodes, a->err_node, &changed);
+    mark_obs(obs, a->n_nodes, a->sink, &changed);
+    for (int s = 0; s < a->ns; s++) {
+        if (!a->sites[s].escaped) continue;
+        mark_obs(obs, a->n_nodes, a->sites[s].elems, &changed);
+        mark_obs(obs, a->n_nodes, a->sites[s].dyn, &changed);
+        for (int i = 0; i < a->sites[s].n_fields; i++) mark_obs(obs, a->n_nodes, a->sites[s].fields[i].node, &changed);
+    }
+    for (int f = 0; f < a->nf; f++)
+        if (a->fesc[f])
+            for (int p = 0; p <= R; p++) mark_obs(obs, a->n_nodes, a->ret_base[f] + p, &changed);
+    for (int round = 0; round < MAX_ROUNDS; round++) {
+        changed = 0;
+        a->cur_fn = -1;
+        obs_block(a, obs, &a->pr->main_body, &changed);
+        for (int f = 0; f < a->nf; f++) {
+            a->cur_fn = f;
+            obs_block(a, obs, &a->pr->funcs.items[f]->body, &changed);
+        }
+        if (!changed) break;
+        if (round + 1 == MAX_ROUNDS) {
+            free(obs);
+            return;
+        }
+    }
+    for (int s = 0; s < a->ns; s++) {
+        const Site *st = &a->sites[s];
+        if (st->escaped || st->dynstr || st->expr->kind != EXPR_TABLE) continue;
+        AV m = node(a, st->meta);
+        if (has_tables(a, m) || (m.prim & P_UNK)) continue;
+        AV el = node(a, st->elems);
+        AV dy = node(a, st->dyn);
+        if ((dy.prim & ~P_NIL) || av_has_bits(a, dy)) continue;
+        if (av_has_bits(a, el)) continue;
+        if ((el.prim & ~P_NIL) != P_NUM) continue;
+        if (el.inexact) continue;
+        if (obs[st->elems] || obs[st->dyn]) continue;
+        a->site_promote_f[s] = 1;
+    }
+    free(obs);
+}
+
 void layout_analyze(CG *c, int closed, const TreeShakeEscape *esc) {
     const ParseResult *pr = c->pr;
     Layouts *L = xcalloc(1, sizeof(Layouts));
@@ -2634,6 +3108,7 @@ void layout_analyze(CG *c, int closed, const TreeShakeEscape *esc) {
     }
     compute_layouts(ap);
     prove_reads(ap);
+    compute_array_promotes(ap);
     L->analyzed = 1;
 }
 
@@ -2816,6 +3291,32 @@ int layout_len_raw(const CG *c, const Expr *e) {
     return L && L->analyzed && pm_get(&L->a.len_map, e) > 0;
 }
 
+int layout_ctor_promote_float(const CG *c, const Expr *ctor) {
+    const Layouts *L = c->lay;
+    if (!L || !L->analyzed || !L->a.site_promote_f) return 0;
+    int s = pm_get(&L->a.ctors, ctor);
+    return s >= 0 && L->a.site_promote_f[s];
+}
+
+int layout_array_promote_float(const CG *c, const Expr *tab) {
+    const Layouts *L = c->lay;
+    if (!L || !L->analyzed || !L->a.site_promote_f) return 0;
+    AV v;
+    if (!tables_only(c, tab, &v)) return 0;
+    A *a = &c->lay->a;
+    int any = 0, ok = 1;
+    for (int s = 0; s < a->ns; s++) {
+        if (!bit(&v, s)) continue;
+        any = 1;
+        if (!a->site_promote_f[s]) {
+            ok = 0;
+            break;
+        }
+    }
+    arena_reset(a);
+    return any && ok;
+}
+
 int layout_call_builtin(const CG *c, const Expr *call) {
     const Layouts *L = c->lay;
     if (!L || !L->analyzed) return -1;
@@ -2868,6 +3369,7 @@ void layout_free(CG *c) {
     free(a->calls_to);
     free(a->mm_map.slots);
     free(a->len_map.slots);
+    free(a->site_promote_f);
     free(a->int_line);
     free(a->float_line);
     while (a->arena) {

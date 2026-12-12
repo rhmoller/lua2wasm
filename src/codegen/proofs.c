@@ -280,3 +280,35 @@ const char *pc_static_msg(CG *c, const char *text, char *buf, size_t cap) {
     pc_str(c, text, buf, cap);
     return buf;
 }
+
+static void pc_define_exact_f64(CG *c) {
+    if (pc_once(c, "$pc_exact_f64")) return;
+    wat_append(&c->pc_defs,
+               "  (func $pc_exact_f64 (param $v i64) (param $msg anyref) (result f64)\n"
+               "    (if (i64.gt_u (i64.add (local.get $v) (i64.const 9007199254740992)) (i64.const 18014398509481984))\n"
+               "      (then (call $proof_failed (local.get $msg))))\n"
+               "    (f64.convert_i64_s (local.get $v)))\n");
+}
+
+void pc_exact_f64_close(CG *c, int line, int depth) {
+    pc_define_exact_f64(c);
+    char what[160], mb[160];
+    snprintf(what, sizeof what,
+             "lua2wasm --check-proofs: %s:%d: an integer promoted to float exceeded 2^53\n", c->src_name, line);
+    pc_str(c, what, mb, sizeof mb);
+    emit_linef(c, depth, "%s)\n", mb);
+}
+
+const char *pc_exact_f64_expr(CG *c, const char *i64_expr, int line, char *buf, size_t cap) {
+    if (!c->check) {
+        snprintf(buf, cap, "(f64.convert_i64_s %s)", i64_expr);
+        return buf;
+    }
+    pc_define_exact_f64(c);
+    char what[160], mb[160];
+    snprintf(what, sizeof what,
+             "lua2wasm --check-proofs: %s:%d: an integer promoted to float exceeded 2^53\n", c->src_name, line);
+    pc_str(c, what, mb, sizeof mb);
+    snprintf(buf, cap, "(call $pc_exact_f64 %s %s)", i64_expr, mb);
+    return buf;
+}

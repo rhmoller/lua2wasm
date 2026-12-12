@@ -242,12 +242,17 @@ static void emit_index_store_from(CG *c, const AssignTarget *tgt, const char *tb
     else snprintf(box, sizeof box, "%s", vb);
     if (kkind == SK_INT || kkind == SK_MAYBE) { /* the array part written inline (arrays.c) */
         IxKey k = kkind == SK_INT ? (IxKey){.i = kc->i, .append = append} : (IxKey){.cell = kc, .append = append};
+        int prom = layout_array_promote_float(c, tgt->as.index.table);
         if (vc && kkind == SK_INT && vc->static_tag == TAG_FLOAT) {
             emit_ix_set_f(c, tb, kc->i, vc->f, depth);
             return;
         }
         if (vc && kkind == SK_INT && vc->static_tag == TAG_INT) {
-            emit_ix_set_i(c, tb, kc->i, vc->i, depth);
+            if (prom) {
+                char fb[256];
+                emit_ix_set_f(c, tb, kc->i, pc_exact_f64_expr(c, vc->i, tgt->as.index.table->line, fb, sizeof fb),
+                              depth);
+            } else emit_ix_set_i(c, tb, kc->i, vc->i, depth);
             return;
         }
         int d = depth;
@@ -265,7 +270,11 @@ static void emit_index_store_from(CG *c, const AssignTarget *tgt, const char *tb
                            kc->t);
             else emit_linef(c, depth + 2, "(if (i32.eq %s (i32.const 1))\n", vc->t);
             emit_line(c, depth + 3, "(then\n");
-            emit_ix_set_i(c, tb, kc->i, vc->i, depth + 4);
+            if (prom) {
+                char fb[256];
+                emit_ix_set_f(c, tb, kc->i, pc_exact_f64_expr(c, vc->i, tgt->as.index.table->line, fb, sizeof fb),
+                              depth + 4);
+            } else emit_ix_set_i(c, tb, kc->i, vc->i, depth + 4);
             emit_line(c, depth + 3, ")\n");
             emit_line(c, depth + 3, "(else\n");
             d = depth + 4;

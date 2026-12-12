@@ -702,6 +702,9 @@ const char *binop_event(BinOp op); /* "__add", ...; NULL for and / or */
 /* `#x` that can't call __len (x always a string, or a table that never has
  * a metatable): its result is the raw length, an integer. */
 int layout_len_raw(const CG *c, const Expr *e);
+/* Unobservable int-to-float promotion for numeric arrays (design note 27). */
+int layout_ctor_promote_float(const CG *c, const Expr *ctor);
+int layout_array_promote_float(const CG *c, const Expr *tab);
 /* Local `slot` of function fn (-1: the main chunk) never holds a number or
  * a string, by the layout analysis: tables, functions, booleans, nil. */
 int layout_never_number(const CG *c, int fn, int slot);
@@ -771,6 +774,8 @@ void pc_len_raw_close(CG *c, int line, int depth);
 void pc_clo_close(CG *c, int line, const LuaFunc *K, int depth);
 void pc_spec_close(CG *c, int line, const char *fam, int ints, int depth);
 void pc_spec_cached_close(CG *c, int line, const char *fam, int ints, int depth);
+void pc_exact_f64_close(CG *c, int line, int depth);
+const char *pc_exact_f64_expr(CG *c, const char *i64_expr, int line, char *buf, size_t cap);
 /* A fixed --check-proofs message, as a string constant expression. */
 const char *pc_static_msg(CG *c, const char *text, char *buf, size_t cap);
 const char *pc_helper(CG *c, const char *name, const char *ta, const char *tb, const char *rt, const char *native,
