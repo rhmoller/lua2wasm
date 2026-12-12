@@ -597,6 +597,8 @@ void compute_run_once(CG *c, const ParseResult *pr, int closed);
 void compute_closure_once(CG *c, const ParseResult *pr);
 const char *ol_ret_type(const CG *c);
 int emit_outlined_loop(CG *c, const Stmt *s, int depth);
+int emit_outlined_fallback(CG *c, const Stmt *s, int reentry, int vl, void (*plain)(CG *, const Stmt *, int),
+                           int depth);
 int ol_nested_candidate(CG *c, const Stmt *s);
 int emit_outlined_resume(CG *c, const Stmt *s, int depth);
 void ol_loop_header(CG *c, const Stmt *s, int depth);

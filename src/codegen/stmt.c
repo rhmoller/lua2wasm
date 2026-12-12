@@ -1359,6 +1359,53 @@ int spec_read(const CG *c, const Expr *e) {
     return 0;
 }
 
+/* Inline speculated array read into an f64 or i64, branching to $sr_<label>
+ * on any failure (non-table, out of range, wrong kind). Evaluates table and
+ * key onto the stack first so nested index expressions don't clobber $ix_*. */
+static void emit_spec_probe(CG *c, const Expr *e, int ints, int lenient, int label, int depth) {
+    int n = c->next_label++;
+    emit_linef(c, depth, "(block $spd%d (result %s)\n", n, ints ? "i64" : "f64");
+    if (codegen_spec_fail > 0) emit_linef(c, depth + 1, "(br_if $sr_%d (call $spec_inject))\n", label);
+    emit_expr(c, e->as.index.table, depth + 1);
+    emit_int_expr(c, e->as.index.key, depth + 1);
+    emit_line(c, depth + 1, "local.set $ix_k\n");
+    emit_line(c, depth + 1, "local.set $ix_t\n");
+    emit_linef(c, depth + 1, "(br_if $sr_%d (i32.eqz (ref.test (ref $LuaTable) (local.get $ix_t))))\n", label);
+    emit_line(c, depth + 1, "(local.set $ix_tt (ref.cast (ref $LuaTable) (local.get $ix_t)))\n");
+    emit_linef(c, depth + 1,
+               "(br_if $sr_%d (i64.ge_u (i64.sub (local.get $ix_k) (i64.const 1))"
+               " (i64.extend_i32_u (struct.get $LuaTable $alen (local.get $ix_tt)))))\n",
+               label);
+    emit_line(c, depth + 1, "(local.set $ix_i (i32.wrap_i64 (i64.sub (local.get $ix_k) (i64.const 1))))\n");
+    emit_line(c, depth + 1,
+              "(local.set $ix_v (array.get $TArr (ref.as_non_null (struct.get $LuaTable $arr (local.get $ix_tt)))"
+              " (local.get $ix_i)))\n");
+    if (ints) {
+        emit_line(c, depth + 1, "(if (ref.test (ref i31) (local.get $ix_v))\n");
+        emit_linef(c, depth + 2,
+                   "(then (br $spd%d (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (local.get $ix_v)))))))\n", n);
+        emit_linef(c, depth + 1, "(br_if $sr_%d (i32.eqz (ref.test (ref $LuaInt) (local.get $ix_v))))\n", label);
+        emit_line(c, depth + 1, "(struct.get $LuaInt $v (ref.cast (ref $LuaInt) (local.get $ix_v))))\n");
+    } else {
+        emit_line(c, depth + 1, "(if (ref.test (ref $FMark) (local.get $ix_v))\n");
+        emit_linef(c, depth + 2,
+                   "(then (br $spd%d (array.get $FArr"
+                   " (ref.as_non_null (struct.get $LuaTable $farr (local.get $ix_tt))) (local.get $ix_i)))))\n",
+                   n);
+        if (lenient) {
+            emit_line(c, depth + 1, "(call $spec_fl_slow (local.get $ix_t) (local.get $ix_k) (local.get $ix_v))\n");
+            emit_line(c, depth + 1, "i32.eqz\n");
+            emit_linef(c, depth + 1, "br_if $sr_%d)\n", label);
+        } else {
+            emit_linef(c, depth + 1, "(br_if $sr_%d (i32.eqz (call $spec_norm (local.get $ix_t) (local.get $ix_k))))\n",
+                       label);
+            emit_line(c, depth + 1,
+                      "(array.get $FArr (ref.as_non_null (struct.get $LuaTable $farr (local.get $ix_tt)))"
+                      " (local.get $ix_i)))\n");
+        }
+    }
+}
+
 void emit_spec_read(CG *c, const Expr *e, int depth) {
     SpecLoop *sp = c->spec;
     int i = 0;
@@ -1387,13 +1434,7 @@ void emit_spec_read(CG *c, const Expr *e, int depth) {
         else emit_line(c, depth, ")\n");
         return;
     }
-    emit_linef(c, depth, "(block (result %s)\n", ints ? "i64" : "f64");
-    emit_linef(c, depth + 1, "(call $spec_%s\n", fam);
-    emit_expr(c, e->as.index.table, depth + 2);
-    emit_int_expr(c, e->as.index.key, depth + 2);
-    emit_line(c, depth + 1, ")\n");
-    emit_linef(c, depth + 1, "i32.eqz\n");
-    emit_linef(c, depth + 1, "br_if $sr_%d)\n", sp->label); /* run the iteration again, generically */
+    emit_spec_probe(c, e, ints, sp->lenient[i], sp->label, depth);
 }
 
 /* At the boundary: check every read past it (fetching it, when cached). */
@@ -1405,14 +1446,9 @@ static void emit_spec_boundary(CG *c, int depth) {
                                                                        : "f";
         if (sp->cache[i] >= 0) {
             int ints = sp->kind[i] == FV_INT;
-            emit_linef(c, depth, "(local.set $sv%s%d (block (result %s)\n", ints ? "i" : "f", sp->cache[i],
-                       ints ? "i64" : "f64");
-            emit_linef(c, depth + 1, "(call $spec_%s\n", fam);
-            emit_expr(c, sp->reads[i]->as.index.table, depth + 2);
-            emit_int_expr(c, sp->reads[i]->as.index.key, depth + 2);
-            emit_line(c, depth + 1, ")\n");
-            emit_line(c, depth + 1, "i32.eqz\n");
-            emit_linef(c, depth + 1, "br_if $sr_%d))\n", sp->label);
+            emit_linef(c, depth, "(local.set $sv%s%d\n", ints ? "i" : "f", sp->cache[i]);
+            emit_spec_probe(c, sp->reads[i], ints, sp->lenient[i], sp->label, depth + 1);
+            emit_line(c, depth, ")\n");
             continue;
         }
         emit_linef(c, depth, "(br_if $sr_%d (i32.eqz (call $spec_%s_ok\n", sp->label, fam);
@@ -1611,19 +1647,21 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
             emit_linef(c, depth - 1, "(local.set $for_rs_%d (i32.add (local.get $for_rs_%d) (i32.const 1)))\n",
                        c->for_depth, c->for_depth);
         emit_line(c, depth - 2, ")\n"); /* $gen: one generic iteration, then the checks again */
-        if (is_for) {
-            c->for_resume = 1;
-            c->for_again = vl;
-        } else {
-            c->while_again = vl;
+        if (!emit_outlined_fallback(c, s, 1, vl, plain, depth - 2)) {
+            if (is_for) {
+                c->for_resume = 1;
+                c->for_again = vl;
+            } else {
+                c->while_again = vl;
+            }
+            plain(c, s, depth - 2);
+            emit_linef(c, depth - 2, "(br $sv_%d)\n", vl);
         }
-        plain(c, s, depth - 2);
-        emit_linef(c, depth - 2, "(br $sv_%d)\n", vl);
         emit_line(c, depth - 3, ")\n"); /* $again */
         emit_line(c, depth - 4, ")\n"); /* $sv */
     } else {
         emit_line(c, depth + 1, "(else\n");
-        plain(c, s, depth + 2);
+        if (!emit_outlined_fallback(c, s, 0, vl, plain, depth + 2)) plain(c, s, depth + 2);
         emit_line(c, depth + 1, "))\n");
     }
     if (spec) spec_free(&sp);
@@ -2514,7 +2552,7 @@ void body_declare_locals(CG *c, const Body *b, int fast, int vararg) {
     body_declare_locals_of(c, b, NULL, fast, vararg);
     /* The caller's side of an outlined loop: its status, and what a `return`
      * inside it hands back. */
-    if (b->outline) {
+    if (b->outline || c->opt_int) {
         const char *rt = ol_ret_type(c);
         wat_append(c->w, "    (local $olc_st i32)\n");
         if (rt) wat_appendf(c->w, "    (local $olc_ret %s)\n", rt);

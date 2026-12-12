@@ -594,6 +594,141 @@ int emit_outlined_loop(CG *c, const Stmt *s, int depth) {
     return outline_loop(c, s, OL_START, depth);
 }
 
+/* Outline the cold generic fallback of a versioned loop (stmt.c,
+ * emit_float_version) into a sibling function `$fv_N` so the hot fast copy
+ * stays small and gets V8's full inlining budget. When `reentry` is set, one
+ * generic iteration runs and returns OL_SUSPENDED (caller branches to
+ * `$again_<vl>`), OL_DONE (`$sv_<vl>`), or OL_RETURN. Returns 0 when `s`
+ * can't be outlined (a goto leaves it, or state is too wide). */
+int emit_outlined_fallback(CG *c, const Stmt *s, int reentry, int vl, void (*plain)(CG *, const Stmt *, int),
+                           int depth) {
+    const Body *b = c->cur_body;
+    if (!b || !c->opt_int) return 0;
+    LoopScan sc;
+    OlState st = {0};
+    if (!scan_loop(c, s, &sc)) {
+        scan_free(&sc);
+        return 0;
+    }
+    int is_for = s->kind == STMT_FOR_NUM;
+    for (int i = 0; i < sc.n_slots; i++)
+        if (sc.ref[i] && !sc.decl[i]) state_add_slot(&st, b, i);
+    if (reentry && is_for) {
+        int slot = s->as.for_num.local_idx, fd = c->for_depth;
+        state_add_slot(&st, b, slot);
+        state_add(&st, "i64", "$ifor_stop_%d", fd);
+        state_add(&st, "i64", "$ifor_step_%d", fd);
+        state_add(&st, "i32", "$for_skip_%d", fd);
+    }
+    if (c->ol_active) state_add(&st, "i32", "$ol_budget");
+    if (st.overflow) {
+        scan_free(&sc);
+        return 0;
+    }
+    const char *rt = sc.has_return ? ol_ret_type(c) : NULL;
+    int pass_closure = !c->in_main, pass_varargs = b->is_vararg, pass_tbc = b->n_close > 0;
+    int id = c->n_outlined++;
+
+    WatBuilder fn;
+    wat_init(&fn);
+    WatBuilder *outer = c->w;
+    c->w = &fn;
+    wat_appendf(&fn, "  (func $fv_%d", id);
+    for (int i = 0; i < st.n; i++) wat_appendf(&fn, " (param $olp%d %s)", i, st.v[i].type);
+    if (pass_closure) wat_append(&fn, " (param $closure (ref $LuaClosure))");
+    if (pass_varargs) wat_append(&fn, " (param $olp_varargs (ref $ArgArr))");
+    if (pass_tbc) wat_append(&fn, " (param $olp_tbc (ref null $Tbc))");
+    wat_append(&fn, " (result i32");
+    for (int i = 0; i < st.n; i++) wat_appendf(&fn, " %s", st.v[i].type);
+    if (rt) wat_appendf(&fn, " %s", rt);
+    wat_append(&fn, ")\n");
+
+    body_declare_locals_of(c, b, sc.ref, 0, pass_varargs);
+    wat_append(&fn, "    (local $ol_budget i32) (local $ol_status i32)\n");
+    if (rt) wat_appendf(&fn, "    (local $ol_ret %s)\n", rt);
+    const char *brt = ol_ret_type(c);
+    wat_append(&fn, "    (local $olc_st i32)\n");
+    if (brt) wat_appendf(&fn, "    (local $olc_ret %s)\n", brt);
+
+    for (int i = 0; i < sc.n_slots; i++)
+        if (sc.decl[i] && (slot_rep(b, i) == REP_BOX || slot_rep(b, i) == REP_IBOX))
+            wat_appendf(&fn, "    (local.set $L%d %s)\n", i, box_placeholder(b, i));
+    for (int i = 0; i < st.n; i++) wat_appendf(&fn, "    (local.set %s (local.get $olp%d))\n", st.v[i].name, i);
+    if (pass_varargs) wat_append(&fn, "    (local.set $varargs (local.get $olp_varargs))\n");
+    if (pass_tbc) wat_append(&fn, "    (local.set $tbc (local.get $olp_tbc))\n");
+
+    wat_append(&fn, "    (block $ol_exit\n");
+    if (reentry) wat_appendf(&fn, "      (block $again_%d\n", vl);
+
+    const Stmt *saved_loop = c->ol_loop;
+    int saved_active = c->ol_active, saved_base = c->ol_break_base, saved_resumed = c->ol_resumed;
+    int saved_bd = c->break_depth, saved_mt = c->mt_depth;
+    c->ol_active = 1;
+    c->ol_loop = NULL;
+    c->ol_resumed = 1;
+    c->ol_break_base = 0;
+    c->break_depth = 0;
+    c->mt_depth = 0;
+    if (reentry) {
+        if (is_for) {
+            c->for_resume = 1;
+            c->for_again = vl;
+        } else {
+            c->while_again = vl;
+        }
+    }
+    plain(c, s, reentry ? 4 : 3);
+    c->ol_active = saved_active;
+    c->ol_loop = saved_loop;
+    c->ol_break_base = saved_base;
+    c->ol_resumed = saved_resumed;
+    c->break_depth = saved_bd;
+    c->mt_depth = saved_mt;
+
+    if (reentry) {
+        wat_appendf(&fn,
+                    "        (local.set $ol_status (i32.const %d))\n"
+                    "        (br $ol_exit))\n"
+                    "      (local.set $ol_status (i32.const %d)))\n",
+                    OL_DONE, OL_SUSPENDED);
+    } else {
+        wat_appendf(&fn, "      (local.set $ol_status (i32.const %d)))\n", OL_DONE);
+    }
+    wat_append(&fn, "    (local.get $ol_status)");
+    for (int i = 0; i < st.n; i++) wat_appendf(&fn, " (local.get %s)", st.v[i].name);
+    if (rt) wat_append(&fn, " (local.get $ol_ret)");
+    wat_append(&fn, "\n  )\n");
+
+    c->w = outer;
+    wat_append(&c->ol_pending, wat_cstr(&fn));
+    wat_free(&fn);
+
+    emit_linef(c, depth, "(call $fv_%d", id);
+    for (int i = 0; i < st.n; i++) wat_appendf(c->w, " (local.get %s)", st.v[i].name);
+    if (pass_closure) wat_append(c->w, " (local.get $closure)");
+    if (pass_varargs) wat_append(c->w, " (local.get $varargs)");
+    if (pass_tbc) wat_append(c->w, " (local.get $tbc)");
+    wat_append(c->w, ")\n");
+    if (rt) emit_line(c, depth, "(local.set $olc_ret)\n");
+    for (int i = st.n - 1; i >= 0; i--) emit_linef(c, depth, "(local.set %s)\n", st.v[i].name);
+    emit_line(c, depth, "(local.set $olc_st)\n");
+    if (sc.has_return) {
+        emit_linef(c, depth, "(if (i32.eq (local.get $olc_st) (i32.const %d))\n", OL_RETURN);
+        if (c->ol_active) {
+            emit_linef(c, depth + 1, "(then %s(local.set $ol_status (i32.const %d)) (br $ol_exit)))\n",
+                       rt ? "(local.set $ol_ret (local.get $olc_ret)) " : "", OL_RETURN);
+        } else if (!rt) emit_line(c, depth + 1, "(then (return)))\n");
+        else if (rt[0] == '(') emit_line(c, depth + 1, "(then (return (ref.as_non_null (local.get $olc_ret)))))\n");
+        else emit_line(c, depth + 1, "(then (return (local.get $olc_ret))))\n");
+    }
+    if (reentry) {
+        emit_linef(c, depth, "(br_if $again_%d (i32.eq (local.get $olc_st) (i32.const %d)))\n", vl, OL_SUSPENDED);
+        emit_linef(c, depth, "(br $sv_%d)\n", vl);
+    }
+    scan_free(&sc);
+    return 1;
+}
+
 /* Iterations of the outlined loop below which its first iteration is a large
  * share of the run (see ol_nested_candidate). */
 #define OL_FEW_ITERATIONS 64
