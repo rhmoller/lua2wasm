@@ -117,6 +117,7 @@
   ;; index of the parallel $fvals / $farr array. Readers translate; the
   ;; unboxed writers and cell readers below never allocate a $LuaFloat.
   (type $FArr (array (mut f64)))
+  (type $I64Arr (array (mut i64)))
   (type $FMark (struct))
   (rec
     (type $LuaTable (sub (struct
@@ -125,15 +126,18 @@
       (field $own  (mut i32))               ;; 1: $shape is this table's alone
       (field $meta (mut (ref null $LuaTable)))
       (field $id   i32)         ;; unique identity for hashing table keys
-      ;; Array part: integer keys 1..$alen in $arr[0..alen-1]. Slots may be nil
-      ;; (holes) but the last one never is, so $alen is a border; a part that
-      ;; is mostly holes moves to the hash when it would grow ($tab_set_arr).
-      ;; Gives O(1) integer access; everything else lives in the hash.
+      ;; Array part: integer keys 1..$alen.
+      ;; $akind == 0 (AK_MIXED): $arr[0..alen-1] (holes allowed, floats marked
+      ;;   with $g_fmark and stored in $farr); last slot never nil.
+      ;; $akind == 1 (AK_FLOAT): dense unboxed f64s in $farr[0..alen-1], no holes.
+      ;; $akind == 2 (AK_INT):   dense unboxed i64s in $iarr[0..alen-1], no holes.
       (field $arr  (mut (ref null $TArr)))
       (field $alen (mut i32))
-      ;; parallel f64 storage for slots marked $g_fmark (lazily allocated)
+      ;; parallel f64 storage for slots marked $g_fmark, or dense store when $akind == 1
       (field $fvals (mut (ref null $FArr)))
-      (field $farr  (mut (ref null $FArr)))))))
+      (field $farr  (mut (ref null $FArr)))
+      (field $akind (mut i32))
+      (field $iarr  (mut (ref null $I64Arr)))))))
 
   ;; Table layouts (docs/design/26-table-layouts.md). A table built by a
   ;; constructor the whole-program analysis lays out (src/codegen/layout.c) is
@@ -155,6 +159,8 @@
       (field $alen (mut i32))
       (field $fvals (mut (ref null $FArr)))
       (field $farr  (mut (ref null $FArr)))
+      (field $akind (mut i32))
+      (field $iarr  (mut (ref null $I64Arr)))
       (field $desc (ref $LDesc)))))
     (type $LDesc (struct (field $get (ref $LGetFn)) (field $set (ref $LSetFn))))
     (type $LGetFn (func (param (ref $LuaLayout)) (param i32) (result anyref)))

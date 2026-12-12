@@ -2895,6 +2895,7 @@ static const char *const BASE_FIELDS =
     "(field $shape (mut (ref $Shape))) (field $vals (mut (ref null $TArr))) (field $own (mut i32))"
     " (field $meta (mut (ref null $LuaTable))) (field $id i32) (field $arr (mut (ref null $TArr)))"
     " (field $alen (mut i32)) (field $fvals (mut (ref null $FArr))) (field $farr (mut (ref null $FArr)))"
+    " (field $akind (mut i32)) (field $iarr (mut (ref null $I64Arr)))"
     " (field $desc (ref $LDesc))";
 
 /* A constructor's value for a field of kind k, as the field stores it: an
@@ -3338,7 +3339,7 @@ void layout_emit_module(CG *c) {
         for (int i = 0; i < lc->n; i++)
             if (lc->slot[i] >= 0) wat_appendf(c->w, " (global.get $g_lmark%d)", lc->slot[i]);
         wat_appendf(c->w, ")\n      (i32.const 0) (ref.null $LuaTable) (local.get $id) (ref.null $TArr) (i32.const 0)"
-                          " (ref.null $FArr) (ref.null $FArr) (global.get $ldesc%d)\n     ",
+                          " (ref.null $FArr) (ref.null $FArr) (i32.const 0) (ref.null $I64Arr) (global.get $ldesc%d)\n     ",
                     lc->layout);
         for (int s = 0; s < d->n; s++) {
             int p = lc->n - 1; /* a key given twice: the later value, as the stores would leave it */

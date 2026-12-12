@@ -189,8 +189,9 @@ static void la_close_bases(const Block *b, int running) {
  * arithmetic tree over an opaque operand, a maybe slot, or an inline math
  * call. A bare table read or ordinary call is a boxed value already — passing
  * it through the plain store is cheaper than classifying and re-boxing it. */
-static int store_value_lowers(CG *c, const Expr *v) {
+static int store_value_lowers(CG *c, const Expr *v, int allow_int) {
     if (expr_is_float(c, v)) return 1;
+    if (allow_int && expr_is_int(c, v)) return 1;
     switch (v->kind) {
     case EXPR_BINOP:
     case EXPR_UNOP: return expr_involves_maybe(c, v);
@@ -202,14 +203,21 @@ static int store_value_lowers(CG *c, const Expr *v) {
     }
 }
 
-/* Lower a store's value into cell `vc`: a provable float straight into the f64
- * part, anything else through the maybe lowering. */
-static void emit_store_value_cell(CG *c, const Expr *v, const MCell *vc, int depth) {
+/* Lower a store's value into cell `vc`: a provable float/int straight into
+ * its unboxed part, anything else through the maybe lowering. */
+static void emit_store_value_cell(CG *c, const Expr *v, MCell *vc, int depth) {
     if (expr_is_float(c, v)) {
         emit_linef(c, depth, "(local.set %s\n", vc->sf);
         emit_float_expr(c, v, depth + 1);
         emit_line(c, depth, ")\n");
         emit_set_tag(c, vc, TAG_FLOAT, depth);
+        vc->static_tag = TAG_FLOAT;
+    } else if (expr_is_int(c, v)) {
+        emit_linef(c, depth, "(local.set %s\n", vc->si);
+        emit_int_expr(c, v, depth + 1);
+        emit_line(c, depth, ")\n");
+        emit_set_tag(c, vc, TAG_INT, depth);
+        vc->static_tag = TAG_INT;
     } else {
         emit_maybe_lower(c, v, vc, depth);
     }
@@ -234,6 +242,14 @@ static void emit_index_store_from(CG *c, const AssignTarget *tgt, const char *tb
     else snprintf(box, sizeof box, "%s", vb);
     if (kkind == SK_INT || kkind == SK_MAYBE) { /* the array part written inline (arrays.c) */
         IxKey k = kkind == SK_INT ? (IxKey){.i = kc->i, .append = append} : (IxKey){.cell = kc, .append = append};
+        if (vc && kkind == SK_INT && vc->static_tag == TAG_FLOAT) {
+            emit_ix_set_f(c, tb, kc->i, vc->f, depth);
+            return;
+        }
+        if (vc && kkind == SK_INT && vc->static_tag == TAG_INT) {
+            emit_ix_set_i(c, tb, kc->i, vc->i, depth);
+            return;
+        }
         int d = depth;
         if (vc) {
             if (kkind == SK_MAYBE)
@@ -244,11 +260,19 @@ static void emit_index_store_from(CG *c, const AssignTarget *tgt, const char *tb
             emit_ix_set_f(c, tb, kc->i, vc->f, depth + 2);
             emit_line(c, depth + 1, ")\n");
             emit_line(c, depth + 1, "(else\n");
-            d = depth + 2;
+            if (kkind == SK_MAYBE)
+                emit_linef(c, depth + 2, "(if (i32.and (i32.eq %s (i32.const 1)) (i32.eq %s (i32.const 1)))\n", vc->t,
+                           kc->t);
+            else emit_linef(c, depth + 2, "(if (i32.eq %s (i32.const 1))\n", vc->t);
+            emit_line(c, depth + 3, "(then\n");
+            emit_ix_set_i(c, tb, kc->i, vc->i, depth + 4);
+            emit_line(c, depth + 3, ")\n");
+            emit_line(c, depth + 3, "(else\n");
+            d = depth + 4;
         }
         if (vc) emit_linef(c, d, "(local.set $ix_v %s)\n", box);
         emit_ix_set(c, tb, k, vc ? "(local.get $ix_v)" : vb, d);
-        if (vc) emit_line(c, depth + 1, "))\n");
+        if (vc) emit_line(c, depth + 1, "))))\n");
         return;
     }
     /* a constant-key store goes through one inline cache for both forms; a
@@ -361,7 +385,7 @@ static int emit_unboxed_index_store(CG *c, const AssignTarget *t, const Expr *v,
                  slot_is_maybe(c, key->as.var.idx);
     int klow = !kstr && !kint && !kmaybe && key->kind == EXPR_BINOP && maybe_arith_op(key->as.binop.op) &&
                expr_involves_maybe(c, key);
-    int lowers = store_value_lowers(c, v);
+    int lowers = store_value_lowers(c, v, kint || kmaybe || klow);
     if (!(kstr || kint || kmaybe || klow)) return 0;
     if (!lowers && !klow) return 0;
     int k = mt_alloc(c, 3);
@@ -452,7 +476,8 @@ static int emit_assign_multi_cells(CG *c, const Stmt *s, int depth) {
     for (int i = 0; i < nt; i++) {
         const Expr *v = s->as.assign.values[i];
         g[i].v = mcell_tmp(mt_alloc(c, 1));
-        g[i].lowered = s->as.assign.targets[i].kind == TGT_INDEX && store_value_lowers(c, v);
+        g[i].lowered = s->as.assign.targets[i].kind == TGT_INDEX &&
+                       store_value_lowers(c, v, g[i].kkind == SK_INT || g[i].kkind == SK_MAYBE);
         if (g[i].lowered) {
             emit_store_value_cell(c, v, &g[i].v, depth);
         } else {
@@ -1384,16 +1409,42 @@ static void emit_spec_probe(CG *c, const Expr *e, int ints, int lenient, int lab
                " (i64.extend_i32_u (struct.get $LuaTable $alen (local.get $ix_tt)))))\n",
                label);
     emit_line(c, depth + 1, "(local.set $ix_i (i32.wrap_i64 (i64.sub (local.get $ix_k) (i64.const 1))))\n");
-    emit_line(c, depth + 1,
-              "(local.set $ix_v (array.get $TArr (ref.as_non_null (struct.get $LuaTable $arr (local.get $ix_tt)))"
-              " (local.get $ix_i)))\n");
     if (ints) {
+        emit_line(c, depth + 1, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 2))\n");
+        emit_linef(c, depth + 2,
+                   "(then (br $spd%d (array.get $I64Arr"
+                   " (ref.as_non_null (struct.get $LuaTable $iarr (local.get $ix_tt))) (local.get $ix_i)))))\n",
+                   n);
+        emit_linef(c, depth + 1, "(br_if $sr_%d (struct.get $LuaTable $akind (local.get $ix_tt)))\n", label);
+        emit_line(c, depth + 1,
+                  "(local.set $ix_v (array.get $TArr (ref.as_non_null (struct.get $LuaTable $arr (local.get $ix_tt)))"
+                  " (local.get $ix_i)))\n");
         emit_line(c, depth + 1, "(if (ref.test (ref i31) (local.get $ix_v))\n");
         emit_linef(c, depth + 2,
                    "(then (br $spd%d (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (local.get $ix_v)))))))\n", n);
         emit_linef(c, depth + 1, "(br_if $sr_%d (i32.eqz (ref.test (ref $LuaInt) (local.get $ix_v))))\n", label);
         emit_line(c, depth + 1, "(struct.get $LuaInt $v (ref.cast (ref $LuaInt) (local.get $ix_v))))\n");
     } else {
+        emit_line(c, depth + 1, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 1))\n");
+        emit_linef(c, depth + 2,
+                   "(then (br $spd%d (array.get $FArr"
+                   " (ref.as_non_null (struct.get $LuaTable $farr (local.get $ix_tt))) (local.get $ix_i)))))\n",
+                   n);
+        if (lenient) {
+            emit_line(c, depth + 1, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 2))\n");
+            emit_line(c, depth + 2,
+                      "(then (local.set $ix_k (array.get $I64Arr"
+                      " (ref.as_non_null (struct.get $LuaTable $iarr (local.get $ix_tt))) (local.get $ix_i)))\n");
+            emit_linef(c, depth + 3,
+                       "(br_if $sr_%d (i64.gt_u (i64.add (local.get $ix_k) (i64.const 9007199254740992))"
+                       " (i64.const 18014398509481984)))\n",
+                       label);
+            emit_linef(c, depth + 3, "(br $spd%d (f64.convert_i64_s (local.get $ix_k)))))\n", n);
+        }
+        emit_linef(c, depth + 1, "(br_if $sr_%d (struct.get $LuaTable $akind (local.get $ix_tt)))\n", label);
+        emit_line(c, depth + 1,
+                  "(local.set $ix_v (array.get $TArr (ref.as_non_null (struct.get $LuaTable $arr (local.get $ix_tt)))"
+                  " (local.get $ix_i)))\n");
         emit_line(c, depth + 1, "(if (ref.test (ref $FMark) (local.get $ix_v))\n");
         emit_linef(c, depth + 2,
                    "(then (br $spd%d (array.get $FArr"

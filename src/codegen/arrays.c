@@ -46,6 +46,7 @@ static void emit_ix_probe(CG *c, const char *tv, IxKey k, int n, int depth) {
  * the $g_fmark marker). */
 #define IX_SLOT  "(array.get $TArr (struct.get $LuaTable $arr (local.get $ix_tt)) (local.get $ix_i))"
 #define IX_FSLOT "(array.get $FArr (struct.get $LuaTable $farr (local.get $ix_tt)) (local.get $ix_i))"
+#define IX_ISLOT "(array.get $I64Arr (struct.get $LuaTable $iarr (local.get $ix_tt)) (local.get $ix_i))"
 
 /* The tail of a read site's slow path: the generic read of `tv`[key]. */
 static void emit_ix_slow_read(CG *c, const char *helper_ik, const char *helper_mk, const char *tv, IxKey k,
@@ -70,6 +71,10 @@ void emit_ix_get_close(CG *c, int n, const MCell *cell, int line, int depth) {
     emit_line(c, depth + 1, "local.set $ix_t\n");
     emit_linef(c, depth + 1, "(block $ixs%d\n", n);
     emit_ix_probe(c, "(local.get $ix_t)", k, n, depth + 2);
+    emit_linef(c, depth + 2, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 1))\n");
+    emit_linef(c, depth + 3, "(then (br $ixd%d (struct.new $LuaFloat %s))))\n", n, IX_FSLOT);
+    emit_linef(c, depth + 2, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 2))\n");
+    emit_linef(c, depth + 3, "(then (br $ixd%d (call $make_int %s))))\n", n, IX_ISLOT);
     emit_linef(c, depth + 2, "(local.set $ix_v %s)\n", IX_SLOT);
     emit_linef(c, depth + 2, "(if (ref.test (ref $FMark) (local.get $ix_v))\n");
     emit_linef(c, depth + 3, "(then (br $ixd%d (struct.new $LuaFloat %s))))\n", n, IX_FSLOT);
@@ -92,6 +97,12 @@ void emit_ix_get_cell(CG *c, const MCell *cell, const MCell *d, int line, int de
     emit_linef(c, depth, "(block $ixd%d\n", n);
     emit_linef(c, depth + 1, "(block $ixs%d\n", n);
     emit_ix_probe(c, "(local.get $ix_t)", k, n, depth + 2);
+    emit_linef(c, depth + 2, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 1))\n");
+    emit_linef(c, depth + 3, "(then (local.set %s %s) (local.set %s (i32.const %d)) (br $ixd%d)))\n", d->sf, IX_FSLOT,
+               d->st, TAG_FLOAT, n);
+    emit_linef(c, depth + 2, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 2))\n");
+    emit_linef(c, depth + 3, "(then (local.set %s %s) (local.set %s (i32.const %d)) (br $ixd%d)))\n", d->si, IX_ISLOT,
+               d->st, TAG_INT, n);
     emit_linef(c, depth + 2, "(local.set $ix_v %s)\n", IX_SLOT);
     emit_linef(c, depth + 2, "(if (ref.test (ref $FMark) (local.get $ix_v))\n");
     emit_linef(c, depth + 3, "(then (local.set %s %s) (local.set %s (i32.const %d)) (br $ixd%d)))\n", d->sf,
@@ -139,7 +150,26 @@ void emit_ix_set(CG *c, const char *tb, IxKey k, const char *v, int depth) {
                "(if (i64.lt_u (i64.sub %s (i64.const 1)) (i64.extend_i32_u (struct.get $LuaTable $alen (local.get "
                "$ix_tt))))\n",
                ki);
-    emit_linef(c, depth + 3, "(then (br_if $ixs%d (ref.is_null %s))\n", n, IX_SLOT);
+    emit_linef(c, depth + 3, "(then\n");
+    emit_linef(c, depth + 4, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 2))\n");
+    emit_linef(c, depth + 5, "(then (if (ref.test (ref i31) %s)\n", v);
+    emit_linef(c, depth + 6,
+               "(then (array.set $I64Arr (struct.get $LuaTable $iarr (local.get $ix_tt)) (local.get $ix_i)"
+               " (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) %s)))) (br $ixd%d)))\n",
+               v, n);
+    emit_linef(c, depth + 5, "(if (ref.test (ref $LuaInt) %s)\n", v);
+    emit_linef(c, depth + 6,
+               "(then (array.set $I64Arr (struct.get $LuaTable $iarr (local.get $ix_tt)) (local.get $ix_i)"
+               " (struct.get $LuaInt $v (ref.cast (ref $LuaInt) %s))) (br $ixd%d)))\n",
+               v, n);
+    emit_linef(c, depth + 5, "(br $ixs%d)))\n", n);
+    emit_linef(c, depth + 4, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 1))\n");
+    emit_linef(c, depth + 5, "(then (br_if $ixs%d (i32.eqz (ref.test (ref $LuaFloat) %s)))\n", n, v);
+    emit_linef(c, depth + 6,
+               "(array.set $FArr (struct.get $LuaTable $farr (local.get $ix_tt)) (local.get $ix_i)"
+               " (struct.get $LuaFloat $v (ref.cast (ref $LuaFloat) %s))) (br $ixd%d)))\n",
+               v, n);
+    emit_linef(c, depth + 4, "(br_if $ixs%d (ref.is_null %s))\n", n, IX_SLOT);
     emit_linef(c, depth + 4,
                "(array.set $TArr (struct.get $LuaTable $arr (local.get $ix_tt)) (local.get $ix_i) %s) (br $ixd%d)))\n", v,
                n);
@@ -173,11 +203,41 @@ void emit_ix_set_f(CG *c, const char *tb, const char *ki, const char *f, int dep
     emit_linef(c, depth, "(block $ixd%d\n", n);
     emit_linef(c, depth + 1, "(block $ixs%d\n", n);
     emit_ix_probe(c, tb, (IxKey){.i = ki}, n, depth + 2);
+    emit_linef(c, depth + 2, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 1))\n");
+    emit_linef(c, depth + 3,
+               "(then (array.set $FArr (struct.get $LuaTable $farr (local.get $ix_tt)) (local.get $ix_i) %s)"
+               " (br $ixd%d)))\n",
+               f, n);
+    emit_linef(c, depth + 2, "(br_if $ixs%d (struct.get $LuaTable $akind (local.get $ix_tt)))\n", n);
     emit_linef(c, depth + 2, "(br_if $ixs%d (i32.eqz (ref.test (ref $FMark) %s)))\n", n, IX_SLOT);
     emit_linef(c, depth + 2,
                "(array.set $FArr (struct.get $LuaTable $farr (local.get $ix_tt)) (local.get $ix_i) %s)\n", f);
     emit_linef(c, depth + 2, "(br $ixd%d))\n", n);
     emit_linef(c, depth + 1, "(call $lua_tabset_ik_f %s %s %s))\n", tb, ki, f);
+}
+
+/* `tb[k] = i` for an i64 `i` and an int key: a dense-int array takes the new
+ * value directly; anything else goes through $lua_tabset_ik_i. */
+void emit_ix_set_i(CG *c, const char *tb, const char *ki, const char *iv, int depth) {
+    int n = c->next_label++;
+    emit_linef(c, depth, "(block $ixd%d\n", n);
+    emit_linef(c, depth + 1, "(block $ixs%d\n", n);
+    emit_ix_probe(c, tb, (IxKey){.i = ki}, n, depth + 2);
+    emit_linef(c, depth + 2, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 2))\n");
+    emit_linef(c, depth + 3,
+               "(then (array.set $I64Arr (struct.get $LuaTable $iarr (local.get $ix_tt)) (local.get $ix_i) %s)"
+               " (br $ixd%d)))\n",
+               iv, n);
+    emit_linef(c, depth + 2, "(br_if $ixs%d (struct.get $LuaTable $akind (local.get $ix_tt)))\n", n);
+    emit_linef(c, depth + 2, "(br_if $ixs%d (ref.is_null %s))\n", n, IX_SLOT);
+    emit_linef(c, depth + 2,
+               "(br_if $ixs%d (i64.gt_u (i64.add %s (i64.const 1073741824)) (i64.const 2147483647)))\n", n, iv);
+    emit_linef(c, depth + 2,
+               "(array.set $TArr (struct.get $LuaTable $arr (local.get $ix_tt)) (local.get $ix_i)"
+               " (ref.i31 (i32.wrap_i64 %s)))\n",
+               iv);
+    emit_linef(c, depth + 2, "(br $ixd%d))\n", n);
+    emit_linef(c, depth + 1, "(call $lua_tabset_ik_i %s %s %s))\n", tb, ki, iv);
 }
 
 /* `#x` into cell `d`, with x on the stack: a table with no metatable and no

@@ -199,3 +199,4 @@ pass	spec_lenient	speculated float reads that take an integer in arithmetic maki
 pass	spec_while	restartable versions of while loops
 pass	floor_quotient	math.floor / math.ceil of an integer over a constant are integers, at the extremes too
 pass	spec_repeat	restartable versions of repeat ... until loops over numeric array elements
+pass	dense_arrays	dense AK_FLOAT and AK_INT array parts, tail-pop, demotion, wide ints, stdlib, metatables

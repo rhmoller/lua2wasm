@@ -620,6 +620,7 @@ void emit_ix_get_close(CG *c, int n, const MCell *cell, int line, int depth);
 void emit_ix_get_cell(CG *c, const MCell *cell, const MCell *d, int line, int depth);
 void emit_ix_set(CG *c, const char *tb, IxKey k, const char *v, int depth);
 void emit_ix_set_f(CG *c, const char *tb, const char *ki, const char *f, int depth);
+void emit_ix_set_i(CG *c, const char *tb, const char *ki, const char *iv, int depth);
 void emit_len_cell(CG *c, const MCell *d, int depth);
 
 /* ----- explain.c ----- */

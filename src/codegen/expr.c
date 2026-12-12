@@ -1437,7 +1437,29 @@ static void emit_table_ctor(CG *c, const Expr *e, int depth) {
         return;
     }
     if (ctor_is_list(e)) {
-        /* `{v1, ..., vn}`: the values in one array, which becomes the array part. */
+        /* `{v1, ..., vn}`: pure-float or pure-int lists start dense; others in $TArr. */
+        if (c->opt_int) {
+            int all_f = 1, all_i = 1;
+            for (int i = 0; i < n && (all_f || all_i); i++) {
+                const Expr *v = e->as.table_ctor.entries[i].value;
+                all_f &= expr_is_float(c, v);
+                all_i &= expr_is_int(c, v);
+            }
+            if (all_f) {
+                emit_line(c, depth, "(call $tab_new_farr\n");
+                emit_linef(c, depth + 1, "(array.new_fixed $FArr %d\n", n);
+                for (int i = 0; i < n; i++) emit_float_expr(c, e->as.table_ctor.entries[i].value, depth + 2);
+                emit_line(c, depth + 1, "))\n");
+                return;
+            }
+            if (all_i) {
+                emit_line(c, depth, "(call $tab_new_iarr\n");
+                emit_linef(c, depth + 1, "(array.new_fixed $I64Arr %d\n", n);
+                for (int i = 0; i < n; i++) emit_int_expr(c, e->as.table_ctor.entries[i].value, depth + 2);
+                emit_line(c, depth + 1, "))\n");
+                return;
+            }
+        }
         emit_line(c, depth, "(call $tab_new_arr\n");
         emit_linef(c, depth + 1, "(array.new_fixed $TArr %d\n", n);
         for (int i = 0; i < n; i++) emit_expr(c, e->as.table_ctor.entries[i].value, depth + 2);

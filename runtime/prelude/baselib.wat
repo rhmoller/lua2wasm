@@ -423,11 +423,9 @@
             ;; the end (its value cleared during this traversal): the array is
             ;; exhausted. Like reference Lua, any key within the array part's
             ;; size is a valid position.
-            (if (i32.eqz (ref.is_null (struct.get $LuaTable $arr (local.get $t))))
-              (then (if (i64.le_s (local.get $val) (i64.extend_i32_s (array.len
-                          (ref.as_non_null (struct.get $LuaTable $arr (local.get $t))))))
-                (then (if (i32.lt_s (call $tab_find (local.get $t) (local.get $k)) (i32.const 0))
-                  (then (local.set $idx (i32.const 0)) (br $hash_phase)))))))))
+            (if (i64.le_s (local.get $val) (i64.extend_i32_s (call $arr_cap (local.get $t))))
+              (then (if (i32.lt_s (call $tab_find (local.get $t) (local.get $k)) (i32.const 0))
+                (then (local.set $idx (i32.const 0)) (br $hash_phase)))))))
         ;; $k is a hash-part key. A key that was never inserted is invalid for
         ;; next() — raise rather than silently restarting iteration from the
         ;; first hash entry (reference luaH_next).
@@ -440,6 +438,10 @@
       (block $array_done
         (loop $scan
           (br_if $array_done (i32.ge_s (local.get $idx) (local.get $alen)))
+          (if (struct.get $LuaTable $akind (local.get $t))
+            (then (return (array.new_fixed $ArgArr 2
+              (call $make_int (i64.add (i64.extend_i32_s (local.get $idx)) (i64.const 1)))
+              (call $arr_get_val (local.get $t) (local.get $idx))))))
           (if (i32.eqz (ref.is_null (array.get $TArr (ref.as_non_null (struct.get $LuaTable $arr (local.get $t)))
                                                    (local.get $idx))))
             (then (return (array.new_fixed $ArgArr 2
@@ -500,6 +502,11 @@
         (local.set $i (i32.wrap_i64 (local.get $pos)))
         (block $array_done (loop $scan
           (br_if $array_done (i32.ge_s (local.get $i) (struct.get $LuaTable $alen (local.get $t))))
+          (if (struct.get $LuaTable $akind (local.get $t))
+            (then (return
+              (i64.extend_i32_u (i32.add (local.get $i) (i32.const 1)))
+              (ref.i31 (i32.add (local.get $i) (i32.const 1)))
+              (call $arr_get_val (local.get $t) (local.get $i)))))
           (local.set $v (array.get $TArr (ref.as_non_null (struct.get $LuaTable $arr (local.get $t))) (local.get $i)))
           (if (i32.eqz (ref.is_null (local.get $v)))
             (then (return

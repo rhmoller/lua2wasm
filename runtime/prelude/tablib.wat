@@ -49,10 +49,11 @@
     ;; overlapping forward shift like memmove. Behaviour is identical to the
     ;; loop below, which here would be pure raw array reads/writes anyway.
     (local.set $alen (struct.get $LuaTable $alen (local.get $t)))
-    (if (i32.and (i32.and
-            (ref.is_null (struct.get $LuaTable $meta (local.get $t)))
-            (i32.eq (local.get $n) (local.get $alen)))
-            (i32.eqz (ref.is_null (local.get $v))))
+    (if (i32.and (i32.eqz (struct.get $LuaTable $akind (local.get $t)))
+                 (i32.and (i32.and
+                   (ref.is_null (struct.get $LuaTable $meta (local.get $t)))
+                   (i32.eq (local.get $n) (local.get $alen)))
+                   (i32.eqz (ref.is_null (local.get $v)))))
       (then
         (call $arr_ensure (local.get $t) (i32.add (local.get $alen) (i32.const 1)))
         (local.set $arr (struct.get $LuaTable $arr (local.get $t)))
@@ -104,11 +105,12 @@
     ;; up last). Identical to the loop below, which here would be pure raw
     ;; array reads/writes.
     (local.set $alen (struct.get $LuaTable $alen (local.get $t)))
-    (if (i32.and (i32.and
-            (ref.is_null (struct.get $LuaTable $meta (local.get $t)))
-            (i32.eq (local.get $n) (local.get $alen)))
-            (i32.and (i32.ge_s (local.get $pos) (i32.const 1))
-                     (i32.le_s (local.get $pos) (local.get $n))))
+    (if (i32.and (i32.eqz (struct.get $LuaTable $akind (local.get $t)))
+                 (i32.and (i32.and
+                   (ref.is_null (struct.get $LuaTable $meta (local.get $t)))
+                   (i32.eq (local.get $n) (local.get $alen)))
+                   (i32.and (i32.ge_s (local.get $pos) (i32.const 1))
+                            (i32.le_s (local.get $pos) (local.get $n)))))
       (then
         (local.set $arr (struct.get $LuaTable $arr (local.get $t)))
         (local.set $removed (call $tval (array.get $TArr (ref.as_non_null (local.get $arr))
@@ -157,6 +159,8 @@
       (then (return (ref.null $LuaString))))
     (if (i32.or (i32.lt_s (local.get $i) (i32.const 1))
                 (i32.gt_s (local.get $j) (struct.get $LuaTable $alen (local.get $t))))
+      (then (return (ref.null $LuaString))))
+    (if (struct.get $LuaTable $akind (local.get $t))
       (then (return (ref.null $LuaString))))
     (local.set $arr (ref.as_non_null (struct.get $LuaTable $arr (local.get $t))))
     (local.set $nsep (array.len (local.get $sep)))
@@ -454,9 +458,12 @@
                          (i32.le_s (i32.add (local.get $t) (i32.sub (local.get $n) (i32.const 1)))
                                    (local.get $alen2))))
                 (i32.and
-                  (i32.eqz (i32.and (ref.eq (local.get $a1) (local.get $a2))
-                                    (i32.eq (local.get $t) (local.get $f))))
-                  (ref.is_null (struct.get $LuaTable $farr (local.get $a1)))))
+                  (i32.and (i32.eqz (struct.get $LuaTable $akind (local.get $a1)))
+                           (i32.eqz (struct.get $LuaTable $akind (local.get $a2))))
+                  (i32.and
+                    (i32.eqz (i32.and (ref.eq (local.get $a1) (local.get $a2))
+                                      (i32.eq (local.get $t) (local.get $f))))
+                    (ref.is_null (struct.get $LuaTable $farr (local.get $a1))))))
           (then
             (array.copy $TArr $TArr
               (ref.as_non_null (struct.get $LuaTable $arr (local.get $a2)))
