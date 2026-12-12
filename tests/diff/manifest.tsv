@@ -198,3 +198,4 @@ pass	and_or_idiom	`c and a or b` in the layout analysis: a or b when a is never 
 pass	spec_lenient	speculated float reads that take an integer in arithmetic making a float anyway
 pass	spec_while	restartable versions of while loops
 pass	floor_quotient	math.floor / math.ceil of an integer over a constant are integers, at the extremes too
+pass	spec_repeat	restartable versions of repeat ... until loops over numeric array elements

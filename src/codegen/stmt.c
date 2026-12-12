@@ -1045,9 +1045,11 @@ static void fv_kill_stmt(const Stmt *s, void *ctx) {
     }
 }
 
-/* The body of a loop a float version is made of (a numeric for or a while). */
+/* The body of a loop a float version is made of (numeric for, while, repeat). */
 static const Block *fv_body(const Stmt *s) {
-    return s->kind == STMT_WHILE ? &s->as.while_stmt.body : &s->as.for_num.body;
+    return s->kind == STMT_WHILE    ? &s->as.while_stmt.body
+           : s->kind == STMT_REPEAT ? &s->as.repeat.body
+                                    : &s->as.for_num.body;
 }
 
 /* ----- restartable float versions: speculated element reads -----
@@ -1090,6 +1092,11 @@ static void spec_effect_stmt(const Stmt *s, SpecEffect *x) {
             if (t->kind != TGT_VAR || t->as.var.kind != VAR_LOCAL || idx < 0 || idx >= x->nl || !x->decl[idx])
                 x->effect = 1;
         }
+        break;
+    case STMT_LOCAL:
+        if (s->as.local.attribs)
+            for (int i = 0; i < s->as.local.n_names; i++)
+                if (s->as.local.attribs[i] == 2) x->effect = 1;
         break;
     case STMT_EXPR:
     case STMT_GLOBAL:
@@ -1340,7 +1347,7 @@ static void spec_count_expr(const Expr *e, void *ctx) {
 }
 static void spec_count_stmt(const Stmt *s, void *ctx) { for_each_own_expr(s, spec_count_expr, ctx); }
 static void spec_pool_stmt(const Stmt *s, void *ctx) {
-    if (s->kind != STMT_FOR_NUM && s->kind != STMT_WHILE) return;
+    if (s->kind != STMT_FOR_NUM && s->kind != STMT_WHILE && s->kind != STMT_REPEAT) return;
     SpecCount n = {0};
     walk_stmts(fv_body(s), spec_count_stmt, &n);
     int *m = ctx;
@@ -1492,8 +1499,9 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
      * integer there), so found again while the view drops a key of one,
      * and left out when some store could break them. */
     SpecLoop sp = {0};
-    int can_spec = s->kind == STMT_WHILE || (s->kind == STMT_FOR_NUM && slot_is_int(c, s->as.for_num.local_idx) &&
-                                             !(codegen_loop_chunk > 0 && ol_nested_candidate(c, s)));
+    int can_spec = s->kind == STMT_WHILE || s->kind == STMT_REPEAT ||
+                   (s->kind == STMT_FOR_NUM && slot_is_int(c, s->as.for_num.local_idx) &&
+                    !(codegen_loop_chunk > 0 && ol_nested_candidate(c, s)));
     int spec = 0;
     unsigned char *view = ref;
     for (int i = 0; i < nl; i++) view[i] = refs[i] ? (layout_local_num(c, i) == 2 ? FV_INT : FV_FLOAT) : FV_NONE;
@@ -1571,8 +1579,9 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
     c->fv_abort = 0;
     /* a numeric for with an integer counter (and no nested outlining) sets
      * up once and can switch versions between iterations (reentry) */
-    int reentry = s->kind == STMT_WHILE || (s->kind == STMT_FOR_NUM && slot_is_int(c, s->as.for_num.local_idx) &&
-                                            !(codegen_loop_chunk > 0 && ol_nested_candidate(c, s)));
+    int reentry = s->kind == STMT_WHILE || s->kind == STMT_REPEAT ||
+                  (s->kind == STMT_FOR_NUM && slot_is_int(c, s->as.for_num.local_idx) &&
+                   !(codegen_loop_chunk > 0 && ol_nested_candidate(c, s)));
     int is_for = s->kind == STMT_FOR_NUM;
     int vl = c->next_label++;
     if (spec) {
@@ -1967,7 +1976,9 @@ static void emit_while(CG *c, const Stmt *s, int depth) {
     emit_while_plain(c, s, depth);
 }
 
-static void emit_repeat(CG *c, const Stmt *s, int depth) {
+static void emit_repeat_plain(CG *c, const Stmt *s, int depth) {
+    int again = c->while_again; /* one iteration, then the version's checks (emit_float_version) */
+    c->while_again = 0;
     int label = c->next_label++;
     if (!push_break_label(c, label)) return;
     emit_linef(c, depth, "(block $brk_%d\n", label);
@@ -1986,10 +1997,16 @@ static void emit_repeat(CG *c, const Stmt *s, int depth) {
     if (c->close_count > rbase)
         emit_close_upto(c, rbase, s->as.repeat.body.end_line, depth + 2);
     c->close_count = rbase;
-    emit_linef(c, depth + 2, "br_if $cont_%d\n", label);
+    if (again) emit_linef(c, depth + 2, "br_if $again_%d\n", again);
+    else emit_linef(c, depth + 2, "br_if $cont_%d\n", label);
     emit_line(c, depth + 1, ")\n");
     emit_line(c, depth, ")\n");
     c->break_depth--;
+}
+
+static void emit_repeat(CG *c, const Stmt *s, int depth) {
+    if (emit_float_version(c, s, depth, emit_repeat_plain)) return;
+    emit_repeat_plain(c, s, depth);
 }
 
 static void emit_break(CG *c, const Stmt *s, int depth) {
