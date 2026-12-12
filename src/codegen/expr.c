@@ -1105,6 +1105,299 @@ static void emit_call_args_array(CG *c, const Expr *e, int depth) {
     else emit_args_array(c, e->as.call.args, e->as.call.nargs, depth);
 }
 
+/* ----- specialized table.sort(t, cmp) for statically known comparators ----- */
+typedef struct {
+    int fid;
+    int is_int; /* 1: AK_INT direct $I64Arr sort; 0: generic table with direct cmp */
+    NumTy ret_ty;
+} TSortSpec;
+static TSortSpec *tsorts;
+static int n_tsorts, cap_tsorts;
+
+const LuaFunc *table_sort_cmp_target(CG *c, const Expr *e) {
+    if (!c->opt_int || e->kind != EXPR_CALL || e->as.call.nargs != 2 || is_multival_tail(e->as.call.args[1]))
+        return NULL;
+    int b = frozen_builtin_of(c, e->as.call.callee);
+    if (b < 0 || builtin_class(b) != BLT_LIB_TABLE || strcmp(builtin_name(b), "sort") != 0) return NULL;
+    const Expr *arg1 = e->as.call.args[1];
+    const LuaFunc *K = NULL;
+    if (arg1->kind == EXPR_FUNCTION) K = arg1->as.func_expr.func;
+    else if (arg1->kind == EXPR_VAR) {
+        if (arg1->as.var.kind == VAR_LOCAL && c->cur_func_slot && arg1->as.var.idx < c->cur_n_locals)
+            K = c->cur_func_slot[arg1->as.var.idx];
+        else if (arg1->as.var.kind == VAR_UPVAL && c->cur_upval_func) K = c->cur_upval_func[arg1->as.var.idx];
+    }
+    if (!K || K->is_vararg || K->n_params != 2) return NULL;
+    return K;
+}
+
+static int tsort_register(int fid, int is_int, NumTy ret_ty) {
+    for (int i = 0; i < n_tsorts; i++)
+        if (tsorts[i].fid == fid && tsorts[i].is_int == is_int) return i;
+    if (n_tsorts == cap_tsorts) {
+        cap_tsorts = cap_tsorts ? cap_tsorts * 2 : 8;
+        tsorts = xrealloc(tsorts, sizeof(TSortSpec) * (size_t)cap_tsorts);
+    }
+    tsorts[n_tsorts] = (TSortSpec){fid, is_int, ret_ty};
+    return n_tsorts++;
+}
+
+static int tsort_plan(CG *c, const Expr *e, const LuaFunc **out_K, int *out_int) {
+    const LuaFunc *K = table_sort_cmp_target(c, e);
+    if (!K) return 0;
+    const FuncSig *sg = target_sig(c, K);
+    if (!sg || !sg->has_site) return 0;
+    int is_int = (sg->param_ty && sg->param_ty[0] == NT_INT && sg->param_ty[1] == NT_INT && layout_fn_readonly(c, K));
+    int is_any = (!sg->param_ty || (sg->param_ty[0] == NT_ANY && sg->param_ty[1] == NT_ANY)) &&
+                 (!sg->cell || (!sg->cell[0] && !sg->cell[1]));
+    if (!is_int && !is_any) return 0;
+    if (out_K) *out_K = K;
+    if (out_int) *out_int = is_int;
+    return 1;
+}
+
+int emit_table_sort_call(CG *c, const Expr *e, int depth) {
+    const LuaFunc *K = NULL;
+    int is_int = 0;
+    if (!tsort_plan(c, e, &K, &is_int)) return 0;
+    const FuncSig *sg = target_sig(c, K);
+    /* Only bypass closure type-check when arg1 is a literal function expression
+     * or a proven closure binding (bound via cur_func_slot/cur_upval_func). */
+    tsort_register(K->func_idx, is_int, sg->ret_ty);
+    ex_call(c, e, CALL_DIRECT);
+    emit_linef(c, depth, "(call $tsort_%c_%d\n", is_int ? 'i' : 'a', K->func_idx);
+    emit_expr(c, e->as.call.args[0], depth + 1);
+    if (c->check) {
+        emit_line(c, depth + 1, "(call $pc_fid\n");
+        emit_line(c, depth + 2, "(ref.cast (ref $LuaClosure)\n");
+        emit_expr(c, e->as.call.args[1], depth + 3);
+        emit_line(c, depth + 2, ")\n");
+        pc_fid_close(c, e->line, K, depth + 2);
+    } else {
+        emit_line(c, depth + 1, "(ref.cast (ref $LuaClosure)\n");
+        emit_expr(c, e->as.call.args[1], depth + 2);
+        emit_line(c, depth + 1, ")\n");
+    }
+    emit_line(c, depth, ")\n");
+    return 1;
+}
+
+static void emit_tsort_cmp(WatBuilder *w, const TSortSpec *ts, const char *a, const char *b) {
+    if (ts->ret_ty == NT_ANY)
+        wat_appendf(w, "(call $lua_truthy (call $user_%d_da1 (local.get $cmp) %s %s))", ts->fid, a, b);
+    else wat_appendf(w, "(block (result i32) (drop (call $user_%d_da1 (local.get $cmp) %s %s)) (i32.const 1))",
+                     ts->fid, a, b);
+}
+
+void tsort_emit_module(CG *c) {
+    WatBuilder *w = c->w;
+    for (int i = 0; i < n_tsorts; i++) {
+        const TSortSpec *ts = &tsorts[i];
+        int f = ts->fid;
+        if (ts->is_int) {
+            wat_appendf(w,
+                        "  (func $tpart_i_%d (param $a (ref $I64Arr)) (param $lo i32) (param $up i32)"
+                        " (param $cmp (ref $LuaClosure)) (result i32)\n"
+                        "    (local $i i32) (local $j i32) (local $upm1 i32) (local $pivot i64) (local $ai i64)"
+                        " (local $aj i64)\n"
+                        "    (local.set $upm1 (i32.sub (local.get $up) (i32.const 1)))\n"
+                        "    (local.set $pivot (array.get $I64Arr (local.get $a) (local.get $upm1)))\n"
+                        "    (local.set $i (local.get $lo))\n"
+                        "    (local.set $j (local.get $upm1))\n"
+                        "    (block $done (loop $main\n"
+                        "      (block $iscan (loop $iloop\n"
+                        "        (local.set $i (i32.add (local.get $i) (i32.const 1)))\n"
+                        "        (local.set $ai (array.get $I64Arr (local.get $a) (local.get $i)))\n"
+                        "        (br_if $iscan (i32.eqz ",
+                        f);
+            emit_tsort_cmp(w, ts, "(local.get $ai)", "(local.get $pivot)");
+            wat_append(w, "))\n"
+                          "        (if (i32.eq (local.get $i) (local.get $upm1))\n"
+                          "          (then (call $throw_lit (i32.const 1044) (i32.const 34))))\n"
+                          "        (br $iloop)))\n"
+                          "      (block $jscan (loop $jloop\n"
+                          "        (local.set $j (i32.sub (local.get $j) (i32.const 1)))\n"
+                          "        (local.set $aj (array.get $I64Arr (local.get $a) (local.get $j)))\n"
+                          "        (br_if $jscan (i32.eqz ");
+            emit_tsort_cmp(w, ts, "(local.get $pivot)", "(local.get $aj)");
+            wat_appendf(w,
+                        "))\n"
+                        "        (if (i32.lt_s (local.get $j) (local.get $i))\n"
+                        "          (then (call $throw_lit (i32.const 1044) (i32.const 34))))\n"
+                        "        (br $jloop)))\n"
+                        "      (br_if $done (i32.ge_s (local.get $i) (local.get $j)))\n"
+                        "      (array.set $I64Arr (local.get $a) (local.get $i) (local.get $aj))\n"
+                        "      (array.set $I64Arr (local.get $a) (local.get $j) (local.get $ai))\n"
+                        "      (br $main)))\n"
+                        "    (array.set $I64Arr (local.get $a) (local.get $upm1)"
+                        " (array.get $I64Arr (local.get $a) (local.get $i)))\n"
+                        "    (array.set $I64Arr (local.get $a) (local.get $i) (local.get $pivot))\n"
+                        "    (local.get $i))\n"
+                        "  (func $tqsort_i_%d (param $a (ref $I64Arr)) (param $lo i32) (param $hi i32)"
+                        " (param $cmp (ref $LuaClosure))\n"
+                        "    (local $up i32) (local $p i32) (local $pi i32) (local $alo i64) (local $aup i64)"
+                        " (local $ap i64)\n"
+                        "    (local.set $up (local.get $hi))\n"
+                        "    (block $exit (loop $top\n"
+                        "      (br_if $exit (i32.ge_s (local.get $lo) (local.get $up)))\n"
+                        "      (local.set $alo (array.get $I64Arr (local.get $a) (local.get $lo)))\n"
+                        "      (local.set $aup (array.get $I64Arr (local.get $a) (local.get $up)))\n"
+                        "      (if ",
+                        f);
+            emit_tsort_cmp(w, ts, "(local.get $aup)", "(local.get $alo)");
+            wat_append(w,
+                       " (then\n"
+                       "        (array.set $I64Arr (local.get $a) (local.get $lo) (local.get $aup))\n"
+                       "        (array.set $I64Arr (local.get $a) (local.get $up) (local.get $alo))))\n"
+                       "      (br_if $exit (i32.eq (i32.sub (local.get $up) (local.get $lo)) (i32.const 1)))\n"
+                       "      (local.set $p (i32.shr_s (i32.add (local.get $lo) (local.get $up)) (i32.const 1)))\n"
+                       "      (local.set $ap (array.get $I64Arr (local.get $a) (local.get $p)))\n"
+                       "      (local.set $alo (array.get $I64Arr (local.get $a) (local.get $lo)))\n"
+                       "      (if ");
+            emit_tsort_cmp(w, ts, "(local.get $ap)", "(local.get $alo)");
+            wat_append(w, " (then\n"
+                          "        (array.set $I64Arr (local.get $a) (local.get $p) (local.get $alo))\n"
+                          "        (array.set $I64Arr (local.get $a) (local.get $lo) (local.get $ap)))\n"
+                          "        (else\n"
+                          "          (local.set $aup (array.get $I64Arr (local.get $a) (local.get $up)))\n"
+                          "          (if ");
+            emit_tsort_cmp(w, ts, "(local.get $aup)", "(local.get $ap)");
+            wat_appendf(w,
+                        " (then\n"
+                        "            (array.set $I64Arr (local.get $a) (local.get $p) (local.get $aup))\n"
+                        "            (array.set $I64Arr (local.get $a) (local.get $up) (local.get $ap))))))\n"
+                        "      (br_if $exit (i32.eq (i32.sub (local.get $up) (local.get $lo)) (i32.const 2)))\n"
+                        "      (local.set $ap (array.get $I64Arr (local.get $a) (local.get $p)))\n"
+                        "      (array.set $I64Arr (local.get $a) (local.get $p)"
+                        " (array.get $I64Arr (local.get $a) (i32.sub (local.get $up) (i32.const 1))))\n"
+                        "      (array.set $I64Arr (local.get $a) (i32.sub (local.get $up) (i32.const 1)) (local.get $ap))\n"
+                        "      (local.set $pi (call $tpart_i_%d (local.get $a) (local.get $lo) (local.get $up)"
+                        " (local.get $cmp)))\n"
+                        "      (if (i32.lt_s (i32.sub (local.get $pi) (local.get $lo))"
+                        " (i32.sub (local.get $up) (local.get $pi)))\n"
+                        "        (then (call $tqsort_i_%d (local.get $a) (local.get $lo)"
+                        " (i32.sub (local.get $pi) (i32.const 1)) (local.get $cmp))\n"
+                        "              (local.set $lo (i32.add (local.get $pi) (i32.const 1))))\n"
+                        "        (else (call $tqsort_i_%d (local.get $a) (i32.add (local.get $pi) (i32.const 1))"
+                        " (local.get $up) (local.get $cmp))\n"
+                        "              (local.set $up (i32.sub (local.get $pi) (i32.const 1)))))\n"
+                        "      (br $top))))\n"
+                        "  (func $tsort_i_%d (param $tv anyref) (param $cmp (ref $LuaClosure))\n"
+                        "    (local $t (ref $LuaTable)) (local $n i32)\n"
+                        "    (local.set $t (call $arg_table (local.get $tv)))\n"
+                        "    (local.set $n (call $tab_len (local.get $t)))\n"
+                        "    (if (i32.le_s (local.get $n) (i32.const 1)) (then (return)))\n"
+                        "    (if (i32.and (i32.eq (struct.get $LuaTable $akind (local.get $t)) (i32.const 2))\n"
+                        "                 (i32.eq (struct.get $LuaTable $alen (local.get $t)) (local.get $n)))\n"
+                        "      (then (call $tqsort_i_%d (ref.as_non_null (struct.get $LuaTable $iarr (local.get $t)))\n"
+                        "              (i32.const 0) (i32.sub (local.get $n) (i32.const 1)) (local.get $cmp))\n"
+                        "            (return)))\n"
+                        "    (call $qsort (local.get $t) (i32.const 1) (local.get $n) (local.get $cmp)))\n",
+                        f, f, f, f, f);
+        } else {
+            wat_appendf(w,
+                        "  (func $tpart_a_%d (param $t (ref $LuaTable)) (param $lo i32) (param $up i32)"
+                        " (param $cmp (ref $LuaClosure)) (result i32)\n"
+                        "    (local $i i32) (local $j i32) (local $upm1 i32) (local $pivot anyref)"
+                        " (local $ai anyref) (local $aj anyref)\n"
+                        "    (local.set $upm1 (i32.sub (local.get $up) (i32.const 1)))\n"
+                        "    (local.set $pivot (call $tab_get_arr_idx (local.get $t) (local.get $upm1)))\n"
+                        "    (local.set $i (local.get $lo))\n"
+                        "    (local.set $j (local.get $upm1))\n"
+                        "    (block $done (loop $main\n"
+                        "      (block $iscan (loop $iloop\n"
+                        "        (local.set $i (i32.add (local.get $i) (i32.const 1)))\n"
+                        "        (local.set $ai (call $tab_get_arr_idx (local.get $t) (local.get $i)))\n"
+                        "        (br_if $iscan (i32.eqz ",
+                        f);
+            emit_tsort_cmp(w, ts, "(local.get $ai)", "(local.get $pivot)");
+            wat_append(w, "))\n"
+                          "        (if (i32.eq (local.get $i) (local.get $upm1))\n"
+                          "          (then (call $throw_lit (i32.const 1044) (i32.const 34))))\n"
+                          "        (br $iloop)))\n"
+                          "      (block $jscan (loop $jloop\n"
+                          "        (local.set $j (i32.sub (local.get $j) (i32.const 1)))\n"
+                          "        (local.set $aj (call $tab_get_arr_idx (local.get $t) (local.get $j)))\n"
+                          "        (br_if $jscan (i32.eqz ");
+            emit_tsort_cmp(w, ts, "(local.get $pivot)", "(local.get $aj)");
+            wat_appendf(w,
+                        "))\n"
+                        "        (if (i32.lt_s (local.get $j) (local.get $i))\n"
+                        "          (then (call $throw_lit (i32.const 1044) (i32.const 34))))\n"
+                        "        (br $jloop)))\n"
+                        "      (br_if $done (i32.ge_s (local.get $i) (local.get $j)))\n"
+                        "      (call $tab_set_arr_idx (local.get $t) (local.get $i) (local.get $aj))\n"
+                        "      (call $tab_set_arr_idx (local.get $t) (local.get $j) (local.get $ai))\n"
+                        "      (br $main)))\n"
+                        "    (call $tab_set_arr_idx (local.get $t) (local.get $upm1)"
+                        " (call $tab_get_arr_idx (local.get $t) (local.get $i)))\n"
+                        "    (call $tab_set_arr_idx (local.get $t) (local.get $i) (local.get $pivot))\n"
+                        "    (local.get $i))\n"
+                        "  (func $tqsort_a_%d (param $t (ref $LuaTable)) (param $lo i32) (param $hi i32)"
+                        " (param $cmp (ref $LuaClosure))\n"
+                        "    (local $up i32) (local $p i32) (local $pi i32) (local $alo anyref)"
+                        " (local $aup anyref) (local $ap anyref)\n"
+                        "    (local.set $up (local.get $hi))\n"
+                        "    (block $exit (loop $top\n"
+                        "      (br_if $exit (i32.ge_s (local.get $lo) (local.get $up)))\n"
+                        "      (local.set $alo (call $tab_get_arr_idx (local.get $t) (local.get $lo)))\n"
+                        "      (local.set $aup (call $tab_get_arr_idx (local.get $t) (local.get $up)))\n"
+                        "      (if ",
+                        f);
+            emit_tsort_cmp(w, ts, "(local.get $aup)", "(local.get $alo)");
+            wat_append(w,
+                       " (then\n"
+                       "        (call $tab_set_arr_idx (local.get $t) (local.get $lo) (local.get $aup))\n"
+                       "        (call $tab_set_arr_idx (local.get $t) (local.get $up) (local.get $alo))))\n"
+                       "      (br_if $exit (i32.eq (i32.sub (local.get $up) (local.get $lo)) (i32.const 1)))\n"
+                       "      (local.set $p (i32.shr_s (i32.add (local.get $lo) (local.get $up)) (i32.const 1)))\n"
+                       "      (local.set $ap (call $tab_get_arr_idx (local.get $t) (local.get $p)))\n"
+                       "      (local.set $alo (call $tab_get_arr_idx (local.get $t) (local.get $lo)))\n"
+                       "      (if ");
+            emit_tsort_cmp(w, ts, "(local.get $ap)", "(local.get $alo)");
+            wat_append(w, " (then\n"
+                          "        (call $tab_set_arr_idx (local.get $t) (local.get $p) (local.get $alo))\n"
+                          "        (call $tab_set_arr_idx (local.get $t) (local.get $lo) (local.get $ap)))\n"
+                          "        (else\n"
+                          "          (local.set $aup (call $tab_get_arr_idx (local.get $t) (local.get $up)))\n"
+                          "          (if ");
+            emit_tsort_cmp(w, ts, "(local.get $aup)", "(local.get $ap)");
+            wat_appendf(w,
+                        " (then\n"
+                        "            (call $tab_set_arr_idx (local.get $t) (local.get $p) (local.get $aup))\n"
+                        "            (call $tab_set_arr_idx (local.get $t) (local.get $up) (local.get $ap))))))\n"
+                        "      (br_if $exit (i32.eq (i32.sub (local.get $up) (local.get $lo)) (i32.const 2)))\n"
+                        "      (local.set $ap (call $tab_get_arr_idx (local.get $t) (local.get $p)))\n"
+                        "      (call $tab_set_arr_idx (local.get $t) (local.get $p)"
+                        " (call $tab_get_arr_idx (local.get $t) (i32.sub (local.get $up) (i32.const 1))))\n"
+                        "      (call $tab_set_arr_idx (local.get $t) (i32.sub (local.get $up) (i32.const 1))"
+                        " (local.get $ap))\n"
+                        "      (local.set $pi (call $tpart_a_%d (local.get $t) (local.get $lo) (local.get $up)"
+                        " (local.get $cmp)))\n"
+                        "      (if (i32.lt_s (i32.sub (local.get $pi) (local.get $lo))"
+                        " (i32.sub (local.get $up) (local.get $pi)))\n"
+                        "        (then (call $tqsort_a_%d (local.get $t) (local.get $lo)"
+                        " (i32.sub (local.get $pi) (i32.const 1)) (local.get $cmp))\n"
+                        "              (local.set $lo (i32.add (local.get $pi) (i32.const 1))))\n"
+                        "        (else (call $tqsort_a_%d (local.get $t) (i32.add (local.get $pi) (i32.const 1))"
+                        " (local.get $up) (local.get $cmp))\n"
+                        "              (local.set $up (i32.sub (local.get $pi) (i32.const 1)))))\n"
+                        "      (br $top))))\n"
+                        "  (func $tsort_a_%d (param $tv anyref) (param $cmp (ref $LuaClosure))\n"
+                        "    (local $t (ref $LuaTable)) (local $n i32)\n"
+                        "    (local.set $t (call $arg_table (local.get $tv)))\n"
+                        "    (local.set $n (call $tab_len (local.get $t)))\n"
+                        "    (if (i32.gt_s (local.get $n) (i32.const 1))\n"
+                        "      (then (call $tqsort_a_%d (local.get $t) (i32.const 1) (local.get $n)"
+                        " (local.get $cmp)))))\n",
+                        f, f, f, f, f);
+        }
+    }
+    free(tsorts);
+    tsorts = NULL;
+    n_tsorts = cap_tsorts = 0;
+}
+
 static int is_setmeta_new(CG *c, const Expr *e);
 static void emit_setmeta_new(CG *c, const Expr *e, int depth);
 
@@ -1114,6 +1407,12 @@ void emit_call_array(CG *c, const Expr *e, int depth) {
         emit_line(c, depth, "(array.new_fixed $ArgArr 1\n");
         emit_setmeta_new(c, e, depth + 1);
         emit_line(c, depth, ")\n");
+        return;
+    }
+    if (tsort_plan(c, e, NULL, NULL)) {
+        emit_line(c, depth, "(block (result (ref $ArgArr))\n");
+        emit_table_sort_call(c, e, depth + 1);
+        emit_line(c, depth + 1, "(global.get $g_empty_args))\n");
         return;
     }
     const LuaFunc *dt = direct_call_target(c, e);
@@ -1176,6 +1475,12 @@ static void emit_setmeta_new(CG *c, const Expr *e, int depth) {
 static void emit_call(CG *c, const Expr *e, int depth) {
     if (is_setmeta_new(c, e)) {
         emit_setmeta_new(c, e, depth);
+        return;
+    }
+    if (tsort_plan(c, e, NULL, NULL)) {
+        emit_line(c, depth, "(block (result anyref)\n");
+        emit_table_sort_call(c, e, depth + 1);
+        emit_line(c, depth + 1, "(ref.null any))\n");
         return;
     }
     const LuaFunc *dt = direct_call_target(c, e);

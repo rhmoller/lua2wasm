@@ -535,6 +535,10 @@ void emit_multival_array(CG *c, const Expr *e, int depth);
 size_t call_argc(const Expr *e);
 const Expr *call_arg(const Expr *e, size_t i);
 const LuaFunc *direct_call_target(CG *c, const Expr *e);
+/* Specialized table.sort(t, cmp) for statically known comparators (note 28). */
+const LuaFunc *table_sort_cmp_target(CG *c, const Expr *e);
+int emit_table_sort_call(CG *c, const Expr *e, int depth);
+void tsort_emit_module(CG *c);
 const FuncSig *target_sig(CG *c, const LuaFunc *K);
 NumTy expr_num_ty(CG *c, const Expr *e);
 int direct_args_typed_ok(CG *c, const Expr *e, const LuaFunc *K);
@@ -747,6 +751,8 @@ int layout_float_func(CG *c, const Block *body, int *global_nums, int max_global
                       int *n_pchecks, const Expr **stores, int max_stores, int *n_stores);
 /* Emit such a read of an int or float field as a raw i64 / f64. */
 void emit_layout_read_typed(CG *c, const Expr *e, int depth);
+/* True if user function `fn` cannot write to any table or call user code. */
+int layout_fn_readonly(const CG *c, const LuaFunc *fn);
 void layout_free(CG *c);
 void emit_layout_ctor(CG *c, const Expr *e, int l, int depth);
 /* A constant-key access whose receiver may be a layout table: the function to

@@ -1,0 +1,7 @@
+int_by_py	true	50	0.25	24.75
+desc	9,9,7,5,5,3,3,2,1,1,0,-4
+small	0	42	9	4	3	2	1
+recs	a	b	c	d
+bad_ord	false	string
+mut	1	2	3	4	99	true
+bad_tab	false

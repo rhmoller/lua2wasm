@@ -969,6 +969,22 @@ static void infer_sites_visit(const Expr *e, void *ctx) {
         return;
     }
     if (e->kind != EXPR_CALL && e->kind != EXPR_METHOD_CALL) return;
+    const LuaFunc *scmp = table_sort_cmp_target(si->c, e);
+    if (scmp && scmp->func_idx >= 0 && scmp->func_idx < si->c->n_sigs) {
+        FuncSig *sg = &si->c->sigs[scmp->func_idx];
+        sg->has_site = 1;
+        NumTy pt = (layout_elems_numeric(si->c, e->as.call.args[0]) == 2 && layout_fn_readonly(si->c, scmp)) ? NT_INT
+                                                                                                             : NT_ANY;
+        for (int i = 0; i < 2 && i < sg->n_params; i++) {
+            if (sg->param_ty[i] == NT_ANY) continue;
+            NumTy nw = num_meet(sg->param_ty[i], pt);
+            if (nw != sg->param_ty[i]) {
+                sg->param_ty[i] = nw;
+                *si->changed = 1;
+            }
+        }
+        return;
+    }
     const LuaFunc *K = direct_call_target(si->c, e);
     if (!K || K->func_idx < 0 || K->func_idx >= si->c->n_sigs) return;
     FuncSig *sg = &si->c->sigs[K->func_idx];

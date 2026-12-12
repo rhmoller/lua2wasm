@@ -203,3 +203,4 @@ pass	dense_arrays	dense AK_FLOAT and AK_INT array parts, tail-pop, demotion, wid
 pass	array_promote_sound	unobservable int-to-float promotion for numeric arrays and soundness boundaries
 pass	hoist_array_bounds	loop-invariant backing-array and bounds hoisting, per-iter hoisting, runtime promotion, aliasing
 pass	float_func_lnum	function-level $lnum == 0 fast path and mixed->float->mixed transitions
+pass	table_sort_spec	specialized table.sort(t, cmp) for statically known comparators

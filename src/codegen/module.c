@@ -1377,6 +1377,7 @@ int codegen_module(const ParseResult *pr, const char *src_name,
     if (c.ok && embed_api) emit_embed_api(&c);
     pc_finish(&c);
     layout_emit_module(&c);
+    tsort_emit_module(&c);
 
     emit_kstr_globals(&c);
     emit_site_globals(&c);

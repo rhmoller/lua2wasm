@@ -2731,6 +2731,74 @@ int layout_float_func(CG *c, const Block *body, int *global_nums, int max_global
     return (ff.fl.ok && (ff.fl.n_nums > 0 || ff.n_pchecks > 0)) ? ff.fl.n_nums : -1;
 }
 
+typedef struct {
+    A *a;
+    int ok;
+} RoWalk;
+
+static void ro_expr(const Expr *e, void *ctx) {
+    RoWalk *r = ctx;
+    if (!r->ok) return;
+    switch (e->kind) {
+    case EXPR_CALL: {
+        int i = pm_get(&r->a->call_map, e);
+        int b = i < 0 ? -1 : r->a->calls_to[i].builtin;
+        if (b < 0 || builtin_class(b) != BLT_LIB_MATH) r->ok = 0;
+        break;
+    }
+    case EXPR_METHOD_CALL: r->ok = 0; break;
+    case EXPR_INDEX:
+        if (lib_class(r->a, e->as.index.table) < 0 && pm_get(&r->a->read_map, e) < 0 &&
+            may_have_meta(r->a, eval(r->a, e->as.index.table)))
+            r->ok = 0;
+        break;
+    case EXPR_BINOP:
+        if (e->as.binop.op != BIN_AND && e->as.binop.op != BIN_OR &&
+            (has_tables(r->a, eval(r->a, e->as.binop.lhs)) || has_tables(r->a, eval(r->a, e->as.binop.rhs))))
+            r->ok = 0;
+        break;
+    case EXPR_UNOP:
+        if (e->as.unop.op != UN_NOT && has_tables(r->a, eval(r->a, e->as.unop.operand))) r->ok = 0;
+        break;
+    default: break;
+    }
+    if (r->ok && e->kind != EXPR_FUNCTION) for_each_subexpr(e, ro_expr, ctx);
+}
+
+static void ro_stmt(const Stmt *s, void *ctx) {
+    RoWalk *r = ctx;
+    if (!r->ok) return;
+    if (s->kind == STMT_FOR_GEN) {
+        r->ok = 0;
+        return;
+    }
+    if (s->kind == STMT_LOCAL && s->as.local.attribs) {
+        r->ok = 0;
+        return;
+    }
+    if (s->kind == STMT_ASSIGN) {
+        for (int i = 0; i < s->as.assign.n_targets; i++)
+            if (s->as.assign.targets[i].kind == TGT_INDEX) {
+                r->ok = 0;
+                return;
+            }
+    }
+    for_each_own_expr(s, ro_expr, ctx);
+}
+
+int layout_fn_readonly(const CG *c, const LuaFunc *fn) {
+    Layouts *L = c->lay;
+    if (!L || !L->analyzed || !fn) return 0;
+    A *a = &L->a;
+    int saved = a->cur_fn;
+    a->cur_fn = fn->func_idx;
+    RoWalk r = {a, 1};
+    walk_stmts(&fn->body, ro_stmt, &r);
+    arena_reset(a);
+    a->cur_fn = saved;
+    return r.ok;
+}
+
 /* ----- unobservable int-to-float promotion for numeric arrays (note 27) -----
  * An unescaped numeric array site holding both exact integers (|v| <= 2^53)
  * and floats can store its integers as f64 (keeping AK_FLOAT dense) when no

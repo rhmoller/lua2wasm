@@ -2457,6 +2457,7 @@ static void emit_local_stmt(CG *c, const Stmt *s, int depth) {
  * otherwise get the result array and drop it. */
 static void emit_call_stmt(CG *c, const Stmt *s, int depth) {
     const Expr *ce = s->as.expr_stmt.expr;
+    if (emit_table_sort_call(c, ce, depth)) return;
     const LuaFunc *dt = direct_call_target(c, ce);
     if (dt && direct_args_typed_ok(c, ce, dt)) emit_typed_direct_call1(c, ce, dt, depth);
     else if (fast_call_nargs(c, ce) >= 0) emit_fast_call(c, ce, depth);
