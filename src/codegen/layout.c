@@ -3251,9 +3251,12 @@ static void emit_access_fn(CG *c, int k) {
             switch (d->kind[s]) {
             case LK_FLOAT: wat_appendf(c->w, "(struct.set $Lay%d $f%d %s (local.get $f))", l, s, r); break;
             case LK_NUM:
-                emit_num_count(c, l, s, r, "(i32.const 1)");
-                wat_appendf(c->w, "(struct.set $Lay%d $f%d %s (i64.reinterpret_f64 (local.get $f)))\n      ", l, s, r);
-                wat_appendf(c->w, "(struct.set $Lay%d $k%d %s (i32.const 1))", l, s, r);
+                wat_appendf(c->w,
+                            "(if (i32.eqz (struct.get $Lay%d $k%d %s)) (then"
+                            " (global.set $lnum%d_%d (i32.sub (global.get $lnum%d_%d) (i32.const 1)))"
+                            " (struct.set $Lay%d $k%d %s (i32.const 1))))\n      ",
+                            l, s, r, l, s, l, s, l, s, r);
+                wat_appendf(c->w, "(struct.set $Lay%d $f%d %s (i64.reinterpret_f64 (local.get $f)))", l, s, r);
                 break;
             default: wat_appendf(c->w, "(struct.set $Lay%d $f%d %s (call $make_float (local.get $f)))", l, s, r); break;
             }
