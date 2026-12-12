@@ -293,6 +293,7 @@ typedef struct {
     int for_setup, for_again;
     int while_again;           /* the next while's back edge goes to $again_<while_again> (one iteration) */
     int n_spec_locals;         /* $svf<k> / $svi<k> declared in the current function (spec_caches) */
+    int n_hoist_locals;        /* $hfa<k> / $hia<k> / $hal<k> declared in the current function */
     unsigned char *float_pure; /* by func_idx: fn_float_pure's answers (1 yes, 2 no, 3 in progress) */
     /* Int boxes (analysis.c, compute_ibox): captured locals held in an $IBox,
      * by slot — ibox_fn[func_idx] for a function, ibox_main for the main
@@ -679,6 +680,22 @@ int layout_elems_numeric(const CG *c, const Expr *t);
 int layout_local_num(const CG *c, int slot);
 /* May `t1` and `t2` be the same table? (1 when the analysis can't tell.) */
 int layout_may_alias(const CG *c, const Expr *t1, const Expr *t2);
+enum { HOIST_MAX = 8 };
+typedef struct {
+    VarKind vkind;      /* VAR_LOCAL or VAR_UPVAL */
+    int vidx;           /* local slot or upval index */
+    int akind;          /* 1 = AK_FLOAT ($FArr), 2 = AK_INT ($I64Arr) */
+    int per_iter;       /* 0 = hoisted at loop entry; 1 = hoisted at top-level STMT_LOCAL in body */
+    const Stmt *decl;   /* for per_iter: the STMT_LOCAL binding vidx */
+    const Expr *sample; /* representative VAR expr for layout_may_alias */
+    int min_alen;       /* > 0 when all accesses use constant keys 1..min_alen */
+    int counter_ok;     /* 1 when numeric for counter with const step and all keys == counter */
+    int counter_sign;   /* +1 or -1 for counter_ok */
+    int has_dyn_store;  /* 1 when a store uses dynamic bounds check + $hal=0 invalidation */
+    int slot;           /* 0..HOIST_MAX-1 ($hfa/$hia/$hal index) */
+    int active;         /* 1 once its hoist guard has been emitted */
+} HoistArr;
+
 /* A restartable float version's speculated element reads (stmt.c). */
 typedef struct SpecLoop {
     const Expr **reads;     /* t[k] read as floats or integers (in the view) */
@@ -689,6 +706,9 @@ typedef struct SpecLoop {
                              * fetched it into (spec_caches), or -1 */
     int *seq;               /* [n_reads]: the statement it is in (preorder) */
     int n_reads;
+    HoistArr hoists[HOIST_MAX];
+    int n_hoists;
+    int counter_slot;     /* for STMT_FOR_NUM: counter local slot, else -1 */
     const Block *body;    /* the loop's body */
     const Stmt *boundary; /* its first statement with an effect (NULL: none) */
     int hoisted;          /* emitting past the boundary */
@@ -705,6 +725,9 @@ int layout_len_raw(const CG *c, const Expr *e);
 /* Unobservable int-to-float promotion for numeric arrays (design note 27). */
 int layout_ctor_promote_float(const CG *c, const Expr *ctor);
 int layout_array_promote_float(const CG *c, const Expr *tab);
+/* Dense array eligibility of `t`'s elements (no nil/holes, unescaped):
+ * 1 pure/promoted float, 2 pure int, 3 unpromoted mixed int+float, 0 else. */
+int layout_elems_dense(const CG *c, const Expr *t);
 /* Local `slot` of function fn (-1: the main chunk) never holds a number or
  * a string, by the layout analysis: tables, functions, booleans, nil. */
 int layout_never_number(const CG *c, int fn, int slot);
@@ -776,6 +799,8 @@ void pc_spec_close(CG *c, int line, const char *fam, int ints, int depth);
 void pc_spec_cached_close(CG *c, int line, const char *fam, int ints, int depth);
 void pc_exact_f64_close(CG *c, int line, int depth);
 const char *pc_exact_f64_expr(CG *c, const char *i64_expr, int line, char *buf, size_t cap);
+void pc_hoist_check(CG *c, int akind, const char *tab_expr, const char *arr_local, const char *idx_i32, int line,
+                    int depth);
 /* A fixed --check-proofs message, as a string constant expression. */
 const char *pc_static_msg(CG *c, const char *text, char *buf, size_t cap);
 const char *pc_helper(CG *c, const char *name, const char *ta, const char *tb, const char *rt, const char *native,

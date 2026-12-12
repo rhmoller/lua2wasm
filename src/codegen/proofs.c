@@ -312,3 +312,31 @@ const char *pc_exact_f64_expr(CG *c, const char *i64_expr, int line, char *buf, 
     snprintf(buf, cap, "(call $pc_exact_f64 %s %s)", i64_expr, mb);
     return buf;
 }
+
+void pc_hoist_check(CG *c, int akind, const char *tab_expr, const char *arr_local, const char *idx_i32, int line,
+                    int depth) {
+    if (!c->check) return;
+    const char *name = akind == 1 ? "$pc_hoist_f" : "$pc_hoist_i";
+    if (!pc_once(c, name)) {
+        const char *aty = akind == 1 ? "$FArr" : "$I64Arr";
+        const char *fld = akind == 1 ? "$farr" : "$iarr";
+        wat_appendf(&c->pc_defs,
+                    "  (func %s (param $tv anyref) (param $a (ref null %s)) (param $i i32) (param $msg anyref)\n"
+                    "    (local $t (ref $LuaTable))\n"
+                    "    (if (i32.eqz (ref.test (ref $LuaTable) (local.get $tv)))\n"
+                    "      (then (call $proof_failed (local.get $msg))))\n"
+                    "    (local.set $t (ref.cast (ref $LuaTable) (local.get $tv)))\n"
+                    "    (if (i32.ne (struct.get $LuaTable $akind (local.get $t)) (i32.const %d))\n"
+                    "      (then (call $proof_failed (local.get $msg))))\n"
+                    "    (if (i32.eqz (ref.eq (struct.get $LuaTable %s (local.get $t)) (local.get $a)))\n"
+                    "      (then (call $proof_failed (local.get $msg))))\n"
+                    "    (if (i32.ge_u (local.get $i) (struct.get $LuaTable $alen (local.get $t)))\n"
+                    "      (then (call $proof_failed (local.get $msg)))))\n",
+                    name, aty, akind, fld);
+    }
+    char what[160], mb[160];
+    snprintf(what, sizeof what, "lua2wasm --check-proofs: %s:%d: hoisted dense array invariant violated\n", c->src_name,
+             line);
+    pc_str(c, what, mb, sizeof mb);
+    emit_linef(c, depth, "(call %s %s %s %s %s)\n", name, tab_expr, arr_local, idx_i32, mb);
+}

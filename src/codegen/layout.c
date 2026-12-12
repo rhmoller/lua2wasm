@@ -70,6 +70,7 @@ typedef struct {
     const char *esc_why;
     int born_meta; /* built as setmetatable(<this constructor>, m): never seen without m */
     int dynstr, dyn_line;
+    int has_nil_store; /* an explicit `t[k] = nil` store may reach this site's array part */
 } Site;
 
 typedef struct {
@@ -1546,6 +1547,9 @@ static void walk_stmt(A *a, const Stmt *s) {
             }
             const Expr *k = t->as.index.key;
             int kc = k->kind == EXPR_STRING ? key_id(a, k->as.s.bytes, k->as.s.len) : -1;
+            if (kc < 0 && (i >= s->as.assign.n_values || s->as.assign.values[i]->kind == EXPR_NIL))
+                for (int si = 0; si < a->ns; si++)
+                    if (bit(&tt[2 * i], si)) a->sites[si].has_nil_store = 1;
             store(a, tt[2 * i], tt[2 * i + 1], kc, v, 0, 0);
         }
         break;
@@ -3315,6 +3319,37 @@ int layout_array_promote_float(const CG *c, const Expr *tab) {
     }
     arena_reset(a);
     return any && ok;
+}
+
+int layout_elems_dense(const CG *c, const Expr *t) {
+    AV v;
+    if (!tables_only(c, t, &v)) return 0;
+    A *a = &c->lay->a;
+    int any = 0, any_float = 0, any_int = 0, any_unprom_int = 0;
+    for (int s = 0; s < a->ns; s++) {
+        if (!bit(&v, s)) continue;
+        const Site *st = &a->sites[s];
+        if (st->escaped || st->has_nil_store) {
+            arena_reset(a);
+            return 0;
+        }
+        AV el = node(a, st->elems);
+        if ((el.prim & ~(P_NUM | P_NIL)) || av_has_bits(a, el)) {
+            arena_reset(a);
+            return 0;
+        }
+        int pf = a->site_promote_f && a->site_promote_f[s];
+        any_float |= (el.prim & P_FLOAT) != 0 || pf;
+        any_int |= (el.prim & P_INT) != 0 && !pf;
+        if ((el.prim & P_INT) && !pf) any_unprom_int = 1;
+        any = 1;
+    }
+    arena_reset(a);
+    if (!any) return 0;
+    if (any_float && !any_unprom_int) return 1;
+    if (any_int && !any_float) return 2;
+    if (any_float && any_unprom_int) return 3;
+    return 0;
 }
 
 int layout_call_builtin(const CG *c, const Expr *call) {
