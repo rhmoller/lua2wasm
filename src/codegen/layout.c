@@ -892,10 +892,24 @@ static void call_builtin(A *a, int b, const Args *g, Res r) {
             if (has_tables(a, a2)) read(a, only_sites(a, a2), tmp(a, P_STR | P_INT), -1, 0, 0);
             Args h = {.n_fixed = 0, .tail = {.kind = M_ALL, .one = tmp(a, P_STR | P_INT | P_NIL)}};
             call_value(a, only_funcs(a, a2), &h, res_tmp(a));
+            res_prim(a, r, 0, P_STR);
+            res_prim(a, r, 1, P_INT);
+            res_n(a, r, 2);
+            return;
         }
         if (name_is(b, "format")) tostring_args(a, g, 1);
         if (name_is(b, "gmatch")) {
             res_prim(a, r, 0, P_UNK);
+        } else if (name_is(b, "upper") || name_is(b, "lower") || name_is(b, "reverse") || name_is(b, "sub") ||
+                   name_is(b, "rep") || name_is(b, "char") || name_is(b, "format") || name_is(b, "pack") ||
+                   name_is(b, "dump")) {
+            res_prim(a, r, 0, P_STR);
+            res_n(a, r, 1);
+        } else if (name_is(b, "len") || name_is(b, "packsize")) {
+            res_prim(a, r, 0, P_INT);
+            res_n(a, r, 1);
+        } else if (name_is(b, "byte")) {
+            for (int p = 0; p <= R; p++) res_prim(a, r, p, P_INT | P_NIL);
         } else {
             for (int p = 0; p <= R; p++) res_prim(a, r, p, P_STR | P_INT | P_FLOAT | P_NIL);
         }
@@ -2242,6 +2256,12 @@ static int raw_lookup(A *a, AV t, int kc, int nil_ok) {
     return any;
 }
 
+static int av_has_bits(const A *a, AV v) {
+    for (int i = 0; i < a->words; i++)
+        if (v.b[i]) return 1;
+    return 0;
+}
+
 /* A call (or method call) whose callee is always the same user function or
  * builtin, or nil. A builtin counts only when the callee expression reads a
  * variable or a library field, which can't have side effects: codegen may
@@ -2254,6 +2274,7 @@ static void prove_call(A *a, const Expr *e) {
         int kc = key_id(a, e->as.method_call.method, e->as.method_call.method_len);
         fn = read(a, recv, tmp(a, P_STR), kc, 0, 0);
         raw = raw_lookup(a, recv, kc, 1);
+        if (recv.prim == P_STR && !av_has_bits(a, recv)) pure = 1;
     } else {
         const Expr *callee = e->as.call.callee;
         int b = frozen_builtin_of(a->c, callee);
@@ -2809,12 +2830,6 @@ static void mark_obs(unsigned char *obs, int n_nodes, int n, int *changed) {
         obs[n] = 1;
         *changed = 1;
     }
-}
-
-static int av_has_bits(const A *a, AV v) {
-    for (int i = 0; i < a->words; i++)
-        if (v.b[i]) return 1;
-    return 0;
 }
 
 static int is_pure_float(const A *a, AV v) { return v.prim == P_FLOAT && !av_has_bits(a, v); }

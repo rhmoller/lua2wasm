@@ -13,7 +13,7 @@ LOOKUP='(call $tab_get (ref.as_non_null (global.get $g_globals))'
 # match, and under pipefail the writer's SIGPIPE would fail the check.
 user_code() { sed -n '/@@SECTION:user-code@@/,$p' "$1" >"$1.user"; }
 
-printf 'local s = 0\nfor i = 1, 9 do s = s + math.max(i, 3) + string.byte("abc", 1 + i %% 3) end\nprint(s)\n' >"$W/frozen.lua"
+printf 'local s = 0\nfor i = 1, 9 do s = s + math.max(i, 3) + string.len("abc") end\nprint(s)\n' >"$W/frozen.lua"
 "$BIN" "$W/frozen.lua" -o "$W/frozen.wat"
 user_code "$W/frozen.wat"
 if grep -qF "$LOOKUP" "$W/frozen.wat.user"; then
@@ -21,7 +21,7 @@ if grep -qF "$LOOKUP" "$W/frozen.wat.user"; then
     grep -F -A1 "$LOOKUP" "$W/frozen.wat.user" >&2
     exit 1
 fi
-for want in math_max string_byte print; do
+for want in math_max string_len print; do
     grep -qF "(global.get \$g_builtin_$want)" "$W/frozen.wat.user" ||
         { echo "FAIL: no closure-global read of $want" >&2; exit 1; }
 done

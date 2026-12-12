@@ -1,0 +1,11 @@
+byte_sum	1083	72	33	nil	nil	76	50
+byte_multi	72	101	108
+   42:   6.000:ok%
+   -7:  -0.333:neg
+1.00 -0.00 nan inf
++00012|12    | 12|0xff|0XFF|0100|42|0007|[]
+nul_len	3
+nul_mod	false
+meta_s	[obj(99)] [obj(99) ]
+10-hi-2.50	a,b,c
+errs	false	false	false

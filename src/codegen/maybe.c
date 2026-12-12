@@ -384,9 +384,21 @@ void emit_maybe_lower(CG *c, const Expr *e, const MCell *d, int depth) {
             return;
         }
         break;
-    case EXPR_CALL: {
+    case EXPR_CALL:
+    case EXPR_METHOD_CALL: {
+        if (is_str_byte_1(c, e)) {
+            ex_call(c, e, CALL_DIRECT);
+            emit_line(c, depth, "(call $str_byte_1_cell\n");
+            emit_str_byte_1_args(c, e, depth + 1);
+            emit_line(c, depth, ")\n");
+            emit_linef(c, depth, "local.set %s\n", d->sb);
+            emit_linef(c, depth, "local.set %s\n", d->sf);
+            emit_linef(c, depth, "local.set %s\n", d->si);
+            emit_linef(c, depth, "local.set %s\n", d->st);
+            return;
+        }
         MathBuiltin mk;
-        if (e->as.call.nargs == 1 && !is_multival_tail(e->as.call.args[0]) &&
+        if (e->kind == EXPR_CALL && e->as.call.nargs == 1 && !is_multival_tail(e->as.call.args[0]) &&
             (mk = callee_math_kind(c, e->as.call.callee)) != MB_NONE) {
             emit_maybe_math_call(c, e, mk, d, depth);
             return;

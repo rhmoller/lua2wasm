@@ -1401,6 +1401,338 @@ void tsort_emit_module(CG *c) {
 static int is_setmeta_new(CG *c, const Expr *e);
 static void emit_setmeta_new(CG *c, const Expr *e, int depth);
 
+/* ----- fast string.byte(s [, i]) / s:byte([i]) ----- */
+
+int is_str_byte_1(CG *c, const Expr *e) {
+    if (!c->opt_int || (e->kind != EXPR_CALL && e->kind != EXPR_METHOD_CALL)) return 0;
+    int b = layout_call_builtin(c, e);
+    if (b < 0 && e->kind == EXPR_CALL) b = frozen_builtin_of(c, e->as.call.callee);
+    if (b < 0 || builtin_class(b) != BLT_LIB_STRING || strcmp(builtin_name(b), "byte") != 0) return 0;
+    size_t na = call_argc(e);
+    if (na < 1 || na > 2) return 0;
+    if (e->kind == EXPR_METHOD_CALL) {
+        if (na == 2 && is_multival_tail(e->as.method_call.args[0])) return 0;
+    } else {
+        if (is_multival_tail(e->as.call.args[na - 1])) return 0;
+    }
+    if (na == 2 && !expr_is_int(c, call_arg(e, 1))) return 0;
+    return 1;
+}
+
+void emit_str_byte_1_args(CG *c, const Expr *e, int depth) {
+    emit_expr(c, call_arg(e, 0), depth);
+    if (call_argc(e) == 2) emit_int_expr(c, call_arg(e, 1), depth);
+    else emit_line(c, depth, "(i64.const 1)\n");
+}
+
+/* ----- compile-time specialized string.format(const_fmt, ...) ----- */
+
+#define SFMT_MAX_PARTS 32
+#define SFMT_MAX_ARGS  16
+
+typedef struct {
+    int is_lit;
+    const char *bytes;
+    size_t len;
+    int conv;
+    int flags;
+    int width;
+    int wnd;
+    int prec;
+    int arg_idx;
+} SFmtPart;
+
+typedef struct {
+    int n_parts;
+    int n_args;
+    NumTy arg_ty[SFMT_MAX_ARGS];
+    SFmtPart parts[SFMT_MAX_PARTS];
+} SFmtSpec;
+
+static SFmtSpec *sfmts;
+static int n_sfmts, cap_sfmts;
+
+static int sfmt_allowed_flags(int conv) {
+    switch (conv) {
+    case 'd':
+    case 'i': return 23;
+    case 'u': return 17;
+    case 'o':
+    case 'x':
+    case 'X': return 25;
+    case 'c':
+    case 'p':
+    case 's': return 1;
+    case 'f':
+    case 'e':
+    case 'E':
+    case 'g':
+    case 'G':
+    case 'a':
+    case 'A': return 31;
+    case 'q': return 0;
+    default: return -1;
+    }
+}
+
+static int sfmt_is_int_conv(int conv) {
+    return conv == 'd' || conv == 'i' || conv == 'u' || conv == 'o' || conv == 'x' || conv == 'X' || conv == 'c';
+}
+
+static int sfmt_is_float_conv(int conv) {
+    return conv == 'f' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G' || conv == 'a' || conv == 'A';
+}
+
+static int sfmt_parse(const char *s, size_t len, SFmtSpec *out) {
+    memset(out, 0, sizeof *out);
+    size_t i = 0;
+    while (i < len) {
+        if (s[i] != '%') {
+            size_t j = i + 1;
+            while (j < len && s[j] != '%') j++;
+            if (out->n_parts >= SFMT_MAX_PARTS) return 0;
+            out->parts[out->n_parts++] = (SFmtPart){.is_lit = 1, .bytes = s + i, .len = j - i};
+            i = j;
+            continue;
+        }
+        size_t j = i + 1;
+        if (j >= len) return 0;
+        if (s[j] == '%') {
+            if (out->n_parts >= SFMT_MAX_PARTS) return 0;
+            out->parts[out->n_parts++] = (SFmtPart){.is_lit = 1, .bytes = s + j, .len = 1};
+            i = j + 1;
+            continue;
+        }
+        int flags = 0;
+        while (j < len) {
+            unsigned char b = (unsigned char)s[j];
+            if (b == '-') flags |= 1;
+            else if (b == '+') flags |= 2;
+            else if (b == ' ') flags |= 4;
+            else if (b == '#') flags |= 8;
+            else if (b == '0') flags |= 16;
+            else break;
+            j++;
+        }
+        int width = 0, wnd = 0;
+        while (j < len && (unsigned char)s[j] >= '0' && (unsigned char)s[j] <= '9') {
+            width = width * 10 + (s[j] - '0');
+            wnd++;
+            j++;
+        }
+        if (wnd > 2) return 0;
+        int prec = -1;
+        if (j < len && s[j] == '.') {
+            j++;
+            prec = 0;
+            int nd = 0;
+            while (j < len && (unsigned char)s[j] >= '0' && (unsigned char)s[j] <= '9') {
+                prec = prec * 10 + (s[j] - '0');
+                nd++;
+                j++;
+            }
+            if (nd > 2) return 0;
+        }
+        if (j >= len) return 0;
+        int conv = (unsigned char)s[j++];
+        int allowed = sfmt_allowed_flags(conv);
+        if (allowed < 0 || (flags & ~allowed) != 0) return 0;
+        if (conv == 'q' && (wnd > 0 || prec >= 0)) return 0;
+        if ((conv == 'c' || conv == 'p') && prec >= 0) return 0;
+        if (out->n_args >= SFMT_MAX_ARGS || out->n_parts >= SFMT_MAX_PARTS) return 0;
+        out->parts[out->n_parts++] = (SFmtPart){.is_lit = 0,
+                                                .conv = conv,
+                                                .flags = flags,
+                                                .width = width,
+                                                .wnd = wnd,
+                                                .prec = prec,
+                                                .arg_idx = out->n_args++};
+        i = j;
+    }
+    return 1;
+}
+
+static int sfmt_spec_eq(const SFmtSpec *a, const SFmtSpec *b) {
+    if (a->n_parts != b->n_parts || a->n_args != b->n_args) return 0;
+    for (int i = 0; i < a->n_args; i++)
+        if (a->arg_ty[i] != b->arg_ty[i]) return 0;
+    for (int i = 0; i < a->n_parts; i++) {
+        const SFmtPart *pa = &a->parts[i], *pb = &b->parts[i];
+        if (pa->is_lit != pb->is_lit) return 0;
+        if (pa->is_lit) {
+            if (pa->len != pb->len || (pa->len && memcmp(pa->bytes, pb->bytes, pa->len) != 0)) return 0;
+        } else {
+            if (pa->conv != pb->conv || pa->flags != pb->flags || pa->width != pb->width || pa->wnd != pb->wnd ||
+                pa->prec != pb->prec || pa->arg_idx != pb->arg_idx)
+                return 0;
+        }
+    }
+    return 1;
+}
+
+static int sfmt_register(const SFmtSpec *sp) {
+    for (int i = 0; i < n_sfmts; i++)
+        if (sfmt_spec_eq(&sfmts[i], sp)) return i;
+    if (n_sfmts == cap_sfmts) {
+        cap_sfmts = cap_sfmts ? cap_sfmts * 2 : 8;
+        sfmts = xrealloc(sfmts, sizeof(SFmtSpec) * (size_t)cap_sfmts);
+    }
+    sfmts[n_sfmts] = *sp;
+    return n_sfmts++;
+}
+
+static int sfmt_plan(CG *c, const Expr *e, SFmtSpec *out) {
+    if (!c->opt_int || e->kind != EXPR_CALL || e->as.call.nargs < 1) return 0;
+    size_t na = e->as.call.nargs;
+    if (is_multival_tail(e->as.call.args[na - 1])) return 0;
+    int b = layout_call_builtin(c, e);
+    if (b < 0) b = frozen_builtin_of(c, e->as.call.callee);
+    if (b < 0 || builtin_class(b) != BLT_LIB_STRING || strcmp(builtin_name(b), "format") != 0) return 0;
+    const Expr *fmt = e->as.call.args[0];
+    if (fmt->kind != EXPR_STRING) return 0;
+    if (!sfmt_parse(fmt->as.s.bytes, fmt->as.s.len, out)) return 0;
+    if (na - 1 != (size_t)out->n_args) return 0;
+    for (int i = 0; i < out->n_parts; i++) {
+        const SFmtPart *p = &out->parts[i];
+        if (p->is_lit) continue;
+        const Expr *arg = e->as.call.args[p->arg_idx + 1];
+        if (sfmt_is_int_conv(p->conv)) out->arg_ty[p->arg_idx] = expr_is_int(c, arg) ? NT_INT : NT_ANY;
+        else if (sfmt_is_float_conv(p->conv))
+            out->arg_ty[p->arg_idx] = (expr_is_float(c, arg) || expr_is_int(c, arg)) ? NT_FLOAT : NT_ANY;
+        else out->arg_ty[p->arg_idx] = NT_ANY;
+    }
+    return 1;
+}
+
+static int emit_const_string_format(CG *c, const Expr *e, int depth) {
+    SFmtSpec sp;
+    if (!sfmt_plan(c, e, &sp)) return 0;
+    int id = sfmt_register(&sp);
+    ex_call(c, e, CALL_DIRECT);
+    emit_linef(c, depth, "(call $sfmt_%d\n", id);
+    for (int k = 0; k < sp.n_args; k++) {
+        const Expr *arg = e->as.call.args[k + 1];
+        if (sp.arg_ty[k] == NT_INT) emit_int_expr(c, arg, depth + 1);
+        else if (sp.arg_ty[k] == NT_FLOAT) emit_num_as_f64(c, arg, depth + 1);
+        else emit_expr(c, arg, depth + 1);
+    }
+    emit_line(c, depth, ")\n");
+    return 1;
+}
+
+void sfmt_emit_module(CG *c) {
+    WatBuilder *w = c->w;
+    for (int id = 0; id < n_sfmts; id++) {
+        const SFmtSpec *sp = &sfmts[id];
+        int has_p = 0;
+        for (int i = 0; i < sp->n_parts; i++)
+            if (!sp->parts[i].is_lit && sp->parts[i].conv == 'p') has_p = 1;
+        wat_appendf(w, "  (func $sfmt_%d", id);
+        for (int k = 0; k < sp->n_args; k++) {
+            const char *ty = sp->arg_ty[k] == NT_INT ? "i64" : sp->arg_ty[k] == NT_FLOAT ? "f64"
+                                                                                         : "anyref";
+            wat_appendf(w, " (param $a%d %s)", k, ty);
+        }
+        wat_append(w, " (result anyref)\n    (local $bld (ref $Builder))");
+        if (has_p) wat_append(w, " (local $s (ref $LuaArr))");
+        wat_append(w, "\n    (local.set $bld (call $builder_take))\n");
+        for (int i = 0; i < sp->n_parts; i++) {
+            const SFmtPart *p = &sp->parts[i];
+            if (p->is_lit) {
+                if (p->len == 1) {
+                    wat_appendf(w, "    (call $builder_append_byte (local.get $bld) (i32.const %u))\n",
+                                (unsigned char)p->bytes[0]);
+                } else {
+                    char eb[160];
+                    wat_appendf(w,
+                                "    (call $builder_append (local.get $bld)"
+                                " (ref.as_non_null (struct.get $LuaString $bytes %s))"
+                                " (i32.const 0) (i32.const %zu))\n",
+                                kstr_expr(c, p->bytes, p->len, eb, sizeof eb), p->len);
+                }
+                continue;
+            }
+            int k = p->arg_idx;
+            char val[64];
+            if (sfmt_is_int_conv(p->conv)) {
+                if (sp->arg_ty[k] == NT_INT) snprintf(val, sizeof val, "(local.get $a%d)", k);
+                else snprintf(val, sizeof val, "(call $as_int_co (local.get $a%d))", k);
+            } else if (sfmt_is_float_conv(p->conv)) {
+                if (sp->arg_ty[k] == NT_FLOAT) snprintf(val, sizeof val, "(local.get $a%d)", k);
+                else snprintf(val, sizeof val, "(call $as_float_co (local.get $a%d))", k);
+            } else {
+                snprintf(val, sizeof val, "(local.get $a%d)", k);
+            }
+            switch (p->conv) {
+            case 'd':
+            case 'i':
+                wat_appendf(w,
+                            "    (call $fmt_int (local.get $bld) %s (i32.const 1) (i32.const 10) (i32.const 0)"
+                            " (i32.const %d) (i32.const %d) (i32.const %d))\n",
+                            val, p->flags, p->width, p->prec);
+                break;
+            case 'u':
+                wat_appendf(w,
+                            "    (call $fmt_int (local.get $bld) %s (i32.const 0) (i32.const 10) (i32.const 0)"
+                            " (i32.const %d) (i32.const %d) (i32.const %d))\n",
+                            val, p->flags, p->width, p->prec);
+                break;
+            case 'o':
+                wat_appendf(w,
+                            "    (call $fmt_int (local.get $bld) %s (i32.const 0) (i32.const 8) (i32.const 0)"
+                            " (i32.const %d) (i32.const %d) (i32.const %d))\n",
+                            val, p->flags, p->width, p->prec);
+                break;
+            case 'x':
+            case 'X':
+                wat_appendf(w,
+                            "    (call $fmt_int (local.get $bld) %s (i32.const 0) (i32.const 16) (i32.const %d)"
+                            " (i32.const %d) (i32.const %d) (i32.const %d))\n",
+                            val, p->conv == 'X' ? 1 : 0, p->flags, p->width, p->prec);
+                break;
+            case 'c':
+                wat_appendf(w, "    (call $fmt_char (local.get $bld) %s (i32.const %d) (i32.const %d))\n", val,
+                            p->flags, p->width);
+                break;
+            case 'f':
+            case 'e':
+            case 'E':
+            case 'g':
+            case 'G':
+            case 'a':
+            case 'A':
+                wat_appendf(w,
+                            "    (call $fmt_f64 (local.get $bld) %s (i32.const %d)"
+                            " (i32.const %d) (i32.const %d) (i32.const %d))\n",
+                            val, p->conv, p->flags, p->width, p->prec);
+                break;
+            case 's':
+                if (p->flags == 0 && p->wnd == 0 && p->prec < 0)
+                    wat_appendf(w, "    (call $fmt_str_plain (local.get $bld) %s)\n", val);
+                else
+                    wat_appendf(w,
+                                "    (call $fmt_str_mod (local.get $bld) %s (i32.const %d) (i32.const %d)"
+                                " (i32.const %d))\n",
+                                val, p->flags, p->width, p->prec);
+                break;
+            case 'q': wat_appendf(w, "    (call $fmt_quote (local.get $bld) %s)\n", val); break;
+            case 'p':
+                wat_appendf(w,
+                            "    (local.set $s (call $str_bytes (call $fmt_ptr %s)))\n"
+                            "    (call $fmt_pad_str (local.get $bld) (local.get $s) (array.len (local.get $s))"
+                            " (i32.const %d) (i32.const %d))\n",
+                            val, p->flags, p->width);
+                break;
+            default: break;
+            }
+        }
+        wat_append(w, "    (call $builder_give (local.get $bld)))\n");
+    }
+    free(sfmts);
+    sfmts = NULL;
+    n_sfmts = cap_sfmts = 0;
+}
+
 /* A call returning (ref $ArgArr) — the full multi-value result. */
 void emit_call_array(CG *c, const Expr *e, int depth) {
     if (is_setmeta_new(c, e)) {
@@ -1414,6 +1746,15 @@ void emit_call_array(CG *c, const Expr *e, int depth) {
         emit_table_sort_call(c, e, depth + 1);
         emit_line(c, depth + 1, "(global.get $g_empty_args))\n");
         return;
+    }
+    {
+        SFmtSpec sp;
+        if (sfmt_plan(c, e, &sp)) {
+            emit_line(c, depth, "(array.new_fixed $ArgArr 1\n");
+            emit_const_string_format(c, e, depth + 1);
+            emit_line(c, depth, ")\n");
+            return;
+        }
     }
     const LuaFunc *dt = direct_call_target(c, e);
     if (dt && direct_args_typed_ok(c, e, dt)) {
@@ -1483,6 +1824,14 @@ static void emit_call(CG *c, const Expr *e, int depth) {
         emit_line(c, depth + 1, "(ref.null any))\n");
         return;
     }
+    if (is_str_byte_1(c, e)) {
+        ex_call(c, e, CALL_DIRECT);
+        emit_line(c, depth, "(call $str_byte_1_val\n");
+        emit_str_byte_1_args(c, e, depth + 1);
+        emit_line(c, depth, ")\n");
+        return;
+    }
+    if (emit_const_string_format(c, e, depth)) return;
     const LuaFunc *dt = direct_call_target(c, e);
     if (dt && direct_args_typed_ok(c, e, dt)) {
         /* Single-value direct call: invoke the $user_N_da1 entry, which returns
@@ -1541,6 +1890,15 @@ void emit_tail_call(CG *c, const Expr *e, int depth) {
         emit_line(c, depth, "))\n");
         return;
     }
+    {
+        SFmtSpec sp;
+        if (sfmt_plan(c, e, &sp)) {
+            emit_line(c, depth, "(return (array.new_fixed $ArgArr 1\n");
+            emit_const_string_format(c, e, depth + 1);
+            emit_line(c, depth, "))\n");
+            return;
+        }
+    }
     ex_call(c, e, CALL_INDIRECT);
     emit_tail_callee(c, e, depth);
     emit_line(c, depth, "(local.set $tmp_args\n");
@@ -1561,6 +1919,15 @@ void emit_tail_call(CG *c, const Expr *e, int depth) {
  * callee's $fast, the arguments evaluated in order into $ta0..$ta3 (a method
  * call's receiver first). */
 void emit_fast_tail_call(CG *c, const Expr *e, int depth) {
+    {
+        SFmtSpec sp;
+        if (sfmt_plan(c, e, &sp)) {
+            emit_line(c, depth, "(return\n");
+            emit_const_string_format(c, e, depth + 1);
+            emit_line(c, depth, ")\n");
+            return;
+        }
+    }
     int n = fast_call_nargs(c, e), k = 0;
     Expr *const *args;
     size_t na;

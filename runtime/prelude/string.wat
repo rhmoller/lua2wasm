@@ -136,6 +136,37 @@
     (if (i32.le_s (local.get $count) (i32.const 0)) (then (return (ref.null any))))
     (ref.i31 (array.get_u $LuaArr (local.get $bytes) (local.get $first))))
 
+  ;; Fast single-byte lookup for string.byte(s, i) / s:byte(i) with i64 index.
+  (func $str_byte_1_val (param $sv anyref) (param $idx i64) (result anyref)
+    (local $b (ref $LuaArr)) (local $first i32) (local $count i32)
+    (if (ref.test (ref $LuaString) (local.get $sv))
+      (then
+        (local.set $b (call $str_bytes (ref.cast (ref $LuaString) (local.get $sv))))
+        (if (i64.lt_u (i64.sub (local.get $idx) (i64.const 1)) (i64.extend_i32_u (array.len (local.get $b))))
+          (then (return (ref.i31 (array.get_u $LuaArr (local.get $b)
+                  (i32.wrap_i64 (i64.sub (local.get $idx) (i64.const 1))))))))))
+    (call $str_byte_range (local.get $sv) (call $make_int (local.get $idx)) (ref.null any))
+    (local.set $count) (local.set $first) (local.set $b)
+    (if (i32.le_s (local.get $count) (i32.const 0)) (then (return (ref.null any))))
+    (ref.i31 (array.get_u $LuaArr (local.get $b) (local.get $first))))
+
+  (func $str_byte_1_cell (param $sv anyref) (param $idx i64) (result i32 i64 f64 anyref)
+    (local $b (ref $LuaArr)) (local $first i32) (local $count i32)
+    (if (ref.test (ref $LuaString) (local.get $sv))
+      (then
+        (local.set $b (call $str_bytes (ref.cast (ref $LuaString) (local.get $sv))))
+        (if (i64.lt_u (i64.sub (local.get $idx) (i64.const 1)) (i64.extend_i32_u (array.len (local.get $b))))
+          (then (return (i32.const 1)
+                        (i64.extend_i32_u (array.get_u $LuaArr (local.get $b)
+                          (i32.wrap_i64 (i64.sub (local.get $idx) (i64.const 1)))))
+                        (f64.const 0) (ref.null any))))))
+    (call $str_byte_range (local.get $sv) (call $make_int (local.get $idx)) (ref.null any))
+    (local.set $count) (local.set $first) (local.set $b)
+    (if (i32.le_s (local.get $count) (i32.const 0))
+      (then (return (i32.const 0) (i64.const 0) (f64.const 0) (ref.null any))))
+    (return (i32.const 1) (i64.extend_i32_u (array.get_u $LuaArr (local.get $b) (local.get $first)))
+            (f64.const 0) (ref.null any)))
+
 ;; string.rep(s, n [, sep]) — n copies of s, joined by sep (default "").
   ;; n <= 0 returns "". The result, n*len(s) + max(0, n-1)*len(sep) bytes, is
   ;; allocated once.
@@ -545,7 +576,7 @@
     (local $s i32) (local $t i32) (local $q i64)
     (local $remhi i64) (local $remlo i64) (local $halfhi i64) (local $halflo i64) (local $up i32)
     (local $tmp (ref $LuaArr)) (local $nd i32) (local $signch i32) (local $dot i32)
-    (local $body i32) (local $pad i32) (local $i i32)
+    (local $body i32) (local $pad i32) (local $i i32) (local $out (ref $LuaArr)) (local $pos i32) (local $p i32)
     (if (i32.gt_u (local.get $prec) (i32.const 13)) (then (return (i32.const 0))))
     (local.set $bits (i64.reinterpret_f64 (local.get $x)))
     (local.set $neg (i64.lt_s (local.get $bits) (i64.const 0)))
@@ -641,25 +672,58 @@
                               (local.get $dot)))
     (local.set $pad (i32.sub (local.get $width) (local.get $body)))
     (if (i32.lt_s (local.get $pad) (i32.const 0)) (then (local.set $pad (i32.const 0))))
+    (call $builder_reserve (local.get $bld) (i32.add (local.get $body) (local.get $pad)))
+    (local.set $out (struct.get $Builder $arr (local.get $bld)))
+    (local.set $pos (struct.get $Builder $len (local.get $bld)))
     (if (i32.eqz (i32.and (local.get $flags) (i32.const 17)))   ;; neither '-' nor '0'
-      (then (call $fmt_fill (local.get $bld) (i32.const 32) (local.get $pad))))
-    (if (local.get $signch) (then (call $builder_append_byte (local.get $bld) (local.get $signch))))
+      (then
+        (local.set $p (local.get $pad))
+        (block $sp1d (loop $sp1
+          (br_if $sp1d (i32.le_s (local.get $p) (i32.const 0)))
+          (array.set $LuaArr (local.get $out) (local.get $pos) (i32.const 32))
+          (local.set $pos (i32.add (local.get $pos) (i32.const 1)))
+          (local.set $p (i32.sub (local.get $p) (i32.const 1)))
+          (br $sp1)))))
+    (if (local.get $signch)
+      (then
+        (array.set $LuaArr (local.get $out) (local.get $pos) (local.get $signch))
+        (local.set $pos (i32.add (local.get $pos) (i32.const 1)))))
     (if (i32.eq (i32.and (local.get $flags) (i32.const 17)) (i32.const 16))   ;; '0' without '-'
-      (then (call $fmt_fill (local.get $bld) (i32.const 48) (local.get $pad))))
+      (then
+        (local.set $p (local.get $pad))
+        (block $zp1d (loop $zp1
+          (br_if $zp1d (i32.le_s (local.get $p) (i32.const 0)))
+          (array.set $LuaArr (local.get $out) (local.get $pos) (i32.const 48))
+          (local.set $pos (i32.add (local.get $pos) (i32.const 1)))
+          (local.set $p (i32.sub (local.get $p) (i32.const 1)))
+          (br $zp1)))))
     (local.set $i (i32.sub (local.get $nd) (i32.const 1)))
     (block $id (loop $il
       (br_if $id (i32.lt_s (local.get $i) (local.get $prec)))
-      (call $builder_append_byte (local.get $bld) (array.get_u $LuaArr (local.get $tmp) (local.get $i)))
+      (array.set $LuaArr (local.get $out) (local.get $pos) (array.get_u $LuaArr (local.get $tmp) (local.get $i)))
+      (local.set $pos (i32.add (local.get $pos) (i32.const 1)))
       (local.set $i (i32.sub (local.get $i) (i32.const 1)))
       (br $il)))
-    (if (local.get $dot) (then (call $builder_append_byte (local.get $bld) (i32.const 46))))
+    (if (local.get $dot)
+      (then
+        (array.set $LuaArr (local.get $out) (local.get $pos) (i32.const 46))
+        (local.set $pos (i32.add (local.get $pos) (i32.const 1)))))
     (block $fd (loop $fl
       (br_if $fd (i32.lt_s (local.get $i) (i32.const 0)))
-      (call $builder_append_byte (local.get $bld) (array.get_u $LuaArr (local.get $tmp) (local.get $i)))
+      (array.set $LuaArr (local.get $out) (local.get $pos) (array.get_u $LuaArr (local.get $tmp) (local.get $i)))
+      (local.set $pos (i32.add (local.get $pos) (i32.const 1)))
       (local.set $i (i32.sub (local.get $i) (i32.const 1)))
       (br $fl)))
     (if (i32.and (local.get $flags) (i32.const 1))
-      (then (call $fmt_fill (local.get $bld) (i32.const 32) (local.get $pad))))
+      (then
+        (local.set $p (local.get $pad))
+        (block $sp2d (loop $sp2
+          (br_if $sp2d (i32.le_s (local.get $p) (i32.const 0)))
+          (array.set $LuaArr (local.get $out) (local.get $pos) (i32.const 32))
+          (local.set $pos (i32.add (local.get $pos) (i32.const 1)))
+          (local.set $p (i32.sub (local.get $p) (i32.const 1)))
+          (br $sp2)))))
+    (struct.set $Builder $len (local.get $bld) (local.get $pos))
     (i32.const 1))
 
   (func $fmt_int (param $bld (ref $Builder)) (param $v i64) (param $signed i32)
@@ -667,7 +731,7 @@
                  (param $flags i32) (param $width i32) (param $prec i32)
     (local $tmp (ref $LuaArr)) (local $ndig i32) (local $d i32) (local $neg i32)
     (local $zeros i32) (local $signch i32) (local $prefix i32) (local $pad i32) (local $body i32)
-    (local $mag i64) (local $i i32) (local $zpad i32)
+    (local $mag i64) (local $i i32) (local $zpad i32) (local $out (ref $LuaArr)) (local $pos i32) (local $p i32)
     (local.set $neg (i32.and (local.get $signed) (i64.lt_s (local.get $v) (i64.const 0))))
     (local.set $mag (if (result i64) (local.get $neg)
       (then (i64.sub (i64.const 0) (local.get $v))) (else (local.get $v))))
@@ -711,24 +775,107 @@
     ;; '0' pads after the sign/prefix, unless '-' or an explicit precision
     (local.set $zpad (i32.and (i32.ne (i32.and (local.get $flags) (i32.const 16)) (i32.const 0))
                               (i32.lt_s (local.get $prec) (i32.const 0))))
+    (call $builder_reserve (local.get $bld) (i32.add (local.get $body) (local.get $pad)))
+    (local.set $out (struct.get $Builder $arr (local.get $bld)))
+    (local.set $pos (struct.get $Builder $len (local.get $bld)))
     (if (i32.and (i32.eqz (i32.and (local.get $flags) (i32.const 1))) (i32.eqz (local.get $zpad)))
-      (then (call $fmt_fill (local.get $bld) (i32.const 32) (local.get $pad))))
-    (if (local.get $signch) (then (call $builder_append_byte (local.get $bld) (local.get $signch))))
+      (then
+        (local.set $p (local.get $pad))
+        (block $sp1d (loop $sp1
+          (br_if $sp1d (i32.le_s (local.get $p) (i32.const 0)))
+          (array.set $LuaArr (local.get $out) (local.get $pos) (i32.const 32))
+          (local.set $pos (i32.add (local.get $pos) (i32.const 1)))
+          (local.set $p (i32.sub (local.get $p) (i32.const 1)))
+          (br $sp1)))))
+    (if (local.get $signch)
+      (then
+        (array.set $LuaArr (local.get $out) (local.get $pos) (local.get $signch))
+        (local.set $pos (i32.add (local.get $pos) (i32.const 1)))))
     (if (local.get $prefix)
-      (then (call $builder_append_byte (local.get $bld) (i32.const 48))
-            (call $builder_append_byte (local.get $bld)
-              (if (result i32) (local.get $upper) (then (i32.const 88)) (else (i32.const 120))))))
+      (then
+        (array.set $LuaArr (local.get $out) (local.get $pos) (i32.const 48))
+        (array.set $LuaArr (local.get $out) (i32.add (local.get $pos) (i32.const 1))
+          (if (result i32) (local.get $upper) (then (i32.const 88)) (else (i32.const 120))))
+        (local.set $pos (i32.add (local.get $pos) (i32.const 2)))))
     (if (i32.and (i32.eqz (i32.and (local.get $flags) (i32.const 1))) (local.get $zpad))
-      (then (call $fmt_fill (local.get $bld) (i32.const 48) (local.get $pad))))
-    (call $fmt_fill (local.get $bld) (i32.const 48) (local.get $zeros))
+      (then
+        (local.set $p (local.get $pad))
+        (block $zp1d (loop $zp1
+          (br_if $zp1d (i32.le_s (local.get $p) (i32.const 0)))
+          (array.set $LuaArr (local.get $out) (local.get $pos) (i32.const 48))
+          (local.set $pos (i32.add (local.get $pos) (i32.const 1)))
+          (local.set $p (i32.sub (local.get $p) (i32.const 1)))
+          (br $zp1)))))
+    (local.set $p (local.get $zeros))
+    (block $z0d (loop $z0
+      (br_if $z0d (i32.le_s (local.get $p) (i32.const 0)))
+      (array.set $LuaArr (local.get $out) (local.get $pos) (i32.const 48))
+      (local.set $pos (i32.add (local.get $pos) (i32.const 1)))
+      (local.set $p (i32.sub (local.get $p) (i32.const 1)))
+      (br $z0)))
     (local.set $i (i32.sub (local.get $ndig) (i32.const 1)))
     (block $cd (loop $cl
       (br_if $cd (i32.lt_s (local.get $i) (i32.const 0)))
-      (call $builder_append_byte (local.get $bld) (array.get_u $LuaArr (local.get $tmp) (local.get $i)))
+      (array.set $LuaArr (local.get $out) (local.get $pos) (array.get_u $LuaArr (local.get $tmp) (local.get $i)))
+      (local.set $pos (i32.add (local.get $pos) (i32.const 1)))
       (local.set $i (i32.sub (local.get $i) (i32.const 1)))
       (br $cl)))
     (if (i32.and (local.get $flags) (i32.const 1))
-      (then (call $fmt_fill (local.get $bld) (i32.const 32) (local.get $pad)))))
+      (then
+        (local.set $p (local.get $pad))
+        (block $sp2d (loop $sp2
+          (br_if $sp2d (i32.le_s (local.get $p) (i32.const 0)))
+          (array.set $LuaArr (local.get $out) (local.get $pos) (i32.const 32))
+          (local.set $pos (i32.add (local.get $pos) (i32.const 1)))
+          (local.set $p (i32.sub (local.get $p) (i32.const 1)))
+          (br $sp2)))))
+    (struct.set $Builder $len (local.get $bld) (local.get $pos)))
+
+  ;; Helpers for compile-time specialized string.format (design note 28).
+  (func $fmt_f64 (param $bld (ref $Builder)) (param $fx f64) (param $conv i32)
+                 (param $flags i32) (param $width i32) (param $prec i32)
+    (local $written i32)
+    (if (i32.eq (local.get $conv) (i32.const 102))
+      (then (if (call $fmt_fixed (local.get $bld) (local.get $fx)
+                  (if (result i32) (i32.lt_s (local.get $prec) (i32.const 0)) (then (i32.const 6)) (else (local.get $prec)))
+                  (local.get $flags) (local.get $width))
+        (then (return)))))
+    (local.set $written (call $host_fmt_float (local.get $conv) (local.get $flags)
+      (local.get $width) (local.get $prec) (local.get $fx)))
+    (if (i32.lt_s (local.get $written) (i32.const 0))
+      (then (call $throw_lit (i32.const 379) (i32.const 14))))
+    (call $builder_append (local.get $bld) (ref.as_non_null (global.get $fmt_buf))
+      (i32.const 0) (local.get $written)))
+
+  (func $fmt_str_plain (param $bld (ref $Builder)) (param $arg anyref)
+    (local $s (ref $LuaArr))
+    (local.set $s
+      (if (result (ref $LuaArr)) (ref.test (ref $LuaString) (local.get $arg))
+        (then (call $str_bytes (ref.cast (ref $LuaString) (local.get $arg))))
+        (else (call $str_bytes (call $lua_tostring (local.get $arg))))))
+    (call $builder_append (local.get $bld) (local.get $s) (i32.const 0) (array.len (local.get $s))))
+
+  (func $fmt_str_mod (param $bld (ref $Builder)) (param $arg anyref)
+                     (param $flags i32) (param $width i32) (param $prec i32)
+    (local $s (ref $LuaArr)) (local $len i32) (local $k i32)
+    (local.set $s (call $str_bytes (call $lua_tostring (local.get $arg))))
+    (local.set $len (array.len (local.get $s)))
+    (block $zd (loop $zl
+      (br_if $zd (i32.ge_s (local.get $k) (local.get $len)))
+      (if (i32.eqz (array.get_u $LuaArr (local.get $s) (local.get $k)))
+        (then (call $throw_lit (i32.const 673) (i32.const 21))))
+      (local.set $k (i32.add (local.get $k) (i32.const 1)))
+      (br $zl)))
+    (if (i32.and (i32.ge_s (local.get $prec) (i32.const 0))
+                 (i32.gt_s (local.get $len) (local.get $prec)))
+      (then (local.set $len (local.get $prec))))
+    (call $fmt_pad_str (local.get $bld) (local.get $s) (local.get $len)
+                       (local.get $flags) (local.get $width)))
+
+  (func $fmt_char (param $bld (ref $Builder)) (param $v i64) (param $flags i32) (param $width i32)
+    (local $s (ref $LuaArr))
+    (local.set $s (array.new $LuaArr (i32.wrap_i64 (i64.and (local.get $v) (i64.const 255))) (i32.const 1)))
+    (call $fmt_pad_str (local.get $bld) (local.get $s) (i32.const 1) (local.get $flags) (local.get $width)))
 
   ;; %q: a literal that reads back as the same value — nil/true/false, a
   ;; decimal integer (mininteger as hex, which has no decimal literal), a

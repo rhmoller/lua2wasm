@@ -539,6 +539,10 @@ const LuaFunc *direct_call_target(CG *c, const Expr *e);
 const LuaFunc *table_sort_cmp_target(CG *c, const Expr *e);
 int emit_table_sort_call(CG *c, const Expr *e, int depth);
 void tsort_emit_module(CG *c);
+/* Fast string.byte(s, i) / s:byte(i) and compiled constant string.format (note 28). */
+int is_str_byte_1(CG *c, const Expr *e);
+void emit_str_byte_1_args(CG *c, const Expr *e, int depth);
+void sfmt_emit_module(CG *c);
 const FuncSig *target_sig(CG *c, const LuaFunc *K);
 NumTy expr_num_ty(CG *c, const Expr *e);
 int direct_args_typed_ok(CG *c, const Expr *e, const LuaFunc *K);

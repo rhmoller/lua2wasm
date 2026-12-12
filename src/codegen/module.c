@@ -1378,6 +1378,7 @@ int codegen_module(const ParseResult *pr, const char *src_name,
     pc_finish(&c);
     layout_emit_module(&c);
     tsort_emit_module(&c);
+    sfmt_emit_module(&c);
 
     emit_kstr_globals(&c);
     emit_site_globals(&c);
