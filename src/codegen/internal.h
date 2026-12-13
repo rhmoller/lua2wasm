@@ -669,12 +669,14 @@ typedef struct {
     const char **key;
     size_t *len;
     LayoutKind *kind;
+    int sealed; /* 1: slim $LuaRecord subtype (no $LuaTable header / hash / array / meta) */
 } LayoutDesc;
 void layout_analyze(CG *c, int closed, const TreeShakeEscape *esc);
 void layout_dump(CG *c);
 int layout_of_ctor(const CG *c, const Expr *ctor); /* the constructor's layout, or -1 */
 int layout_count(const CG *c);
 const LayoutDesc *layout_desc(const CG *c, int l);
+int layout_is_sealed(const CG *c, int l);
 int layout_slot(const LayoutDesc *d, const char *key, size_t len);
 /* A constant-key read whose receiver is always a table of one layout (or
  * nil): its field's kind (and the layout and slot), else -1. */

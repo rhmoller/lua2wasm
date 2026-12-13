@@ -3650,6 +3650,283 @@ static void compute_array_promotes(A *a) {
     free(obs);
 }
 
+/* ----- sealed slim $LuaRecord layouts (design note 29, Step 4.3) -----
+ * A layout whose instances never escape, never gain extra/dynamic/array keys,
+ * never expose a metatable at runtime (no __eq/__tostring/__len/__newindex/...),
+ * and are only ever consumed by statically resolved field accesses, type(),
+ * ==/~=/rawequal, truthiness, or user calls can be emitted as a slim subtype
+ * of $LuaRecord containing only its payload fields (no $LuaTable header, no
+ * $TArr of $LMark, no $g_next_table_id, no $setmeta_new). */
+typedef struct {
+    A *a;
+    unsigned char *sealed;
+    const unsigned char *has_eq;
+} SealAudit;
+
+static void unseal_av(A *a, unsigned char *sealed, AV v) {
+    for (int s = 0; s < a->ns; s++) {
+        if (!bit(&v, s)) continue;
+        int l = a->site_layout[s];
+        if (l >= 0) sealed[l] = 0;
+    }
+}
+
+static void audit_index_table(SealAudit *sa, const Expr *tab, const Expr *key) {
+    A *a = sa->a;
+    AV tv = eval(a, tab);
+    if (key->kind != EXPR_STRING) {
+        unseal_av(a, sa->sealed, tv);
+        return;
+    }
+    int ls[4], n = 0, overflow = 0;
+    for (int s = 0; s < a->ns; s++) {
+        if (!bit(&tv, s)) continue;
+        int l = a->site_layout[s];
+        if (l < 0) continue;
+        if (layout_slot(&a->layouts[l], key->as.s.bytes, key->as.s.len) < 0) {
+            sa->sealed[l] = 0;
+            continue;
+        }
+        int dup = 0;
+        for (int i = 0; i < n; i++) dup |= ls[i] == l;
+        if (!dup) {
+            if (n == 4) overflow = 1;
+            else ls[n++] = l;
+        }
+    }
+    if (overflow) unseal_av(a, sa->sealed, tv);
+}
+
+static void seal_audit_expr(const Expr *e, void *ctx) {
+    SealAudit *sa = ctx;
+    A *a = sa->a;
+    if (!e) return;
+    switch (e->kind) {
+    case EXPR_INDEX:
+        unseal_av(a, sa->sealed, eval(a, e->as.index.key));
+        if (lib_class(a, e->as.index.table) < 0) audit_index_table(sa, e->as.index.table, e->as.index.key);
+        break;
+    case EXPR_TABLE:
+        for (int i = 0; i < e->as.table_ctor.n_entries; i++)
+            if (e->as.table_ctor.entries[i].key) unseal_av(a, sa->sealed, eval(a, e->as.table_ctor.entries[i].key));
+        break;
+    case EXPR_BINOP:
+        if (e->as.binop.op == BIN_EQ || e->as.binop.op == BIN_NEQ) {
+            AV lv = eval(a, e->as.binop.lhs), rv = eval(a, e->as.binop.rhs);
+            for (int s = 0; s < a->ns; s++) {
+                int l = a->site_layout[s];
+                if (l >= 0 && sa->has_eq[l] && (bit(&lv, s) || bit(&rv, s))) sa->sealed[l] = 0;
+            }
+        } else if (e->as.binop.op != BIN_AND && e->as.binop.op != BIN_OR) {
+            int mv = pm_get(&a->mm_map, e);
+            int mf = mv >= 0 ? (mv >> 2) : -1;
+            int pinned = !a->c->check && mf >= 0 && a->c->clo_once && a->c->clo_once[mf] &&
+                         !a->pr->funcs.items[mf]->is_vararg;
+            if (!pinned) {
+                unseal_av(a, sa->sealed, eval(a, e->as.binop.lhs));
+                unseal_av(a, sa->sealed, eval(a, e->as.binop.rhs));
+            }
+        }
+        break;
+    case EXPR_UNOP:
+        if (e->as.unop.op != UN_NOT) {
+            int mv = pm_get(&a->mm_map, e);
+            int mf = mv >= 0 ? (mv >> 2) : -1;
+            int pinned = !a->c->check && mf >= 0 && a->c->clo_once && a->c->clo_once[mf] &&
+                         !a->pr->funcs.items[mf]->is_vararg;
+            if (!pinned) unseal_av(a, sa->sealed, eval(a, e->as.unop.operand));
+        }
+        break;
+    case EXPR_CALL: {
+        unseal_av(a, sa->sealed, eval(a, e->as.call.callee));
+        int fb = frozen_builtin_of(a->c, e->as.call.callee);
+        /* Birth `setmetatable({...}, mt)` handled by emit_setmeta_new. */
+        if (fb >= 0 && builtin_class(fb) == BLT_TOPLEVEL && strcmp(builtin_name(fb), "setmetatable") == 0 &&
+            e->as.call.nargs == 2 && e->as.call.args[0]->kind == EXPR_TABLE && !is_multival_tail(e->as.call.args[1])) {
+            AV mv = eval(a, e->as.call.args[1]);
+            unseal_av(a, sa->sealed, mv); /* metatable itself must stay $LuaTable */
+            int mt_ok = !(mv.prim & ~P_NIL);
+            for (int k = a->ns; k < a->ns + a->nf + a->nb && mt_ok; k++)
+                if (bit(&mv, k)) mt_ok = 0;
+            if (!mt_ok) unseal_av(a, sa->sealed, eval(a, e->as.call.args[0]));
+            break;
+        }
+        int ci = pm_get(&a->call_map, e);
+        int b = ci >= 0 ? a->calls_to[ci].builtin : -1;
+        int f = ci >= 0 ? a->calls_to[ci].func : -1;
+        if (b < 0 && f < 0) b = fb;
+        int args_ok = 0;
+        if (f >= 0 && !a->pr->funcs.items[f]->is_vararg) {
+            args_ok = 1;
+        } else if (b >= 0 && builtin_class(b) == BLT_TOPLEVEL) {
+            const char *bn = builtin_name(b);
+            if (strcmp(bn, "type") == 0 || strcmp(bn, "rawequal") == 0 || strcmp(bn, "select") == 0) args_ok = 1;
+        }
+        if (!args_ok) {
+            for (size_t i = 0; i < e->as.call.nargs; i++) unseal_av(a, sa->sealed, eval(a, e->as.call.args[i]));
+        }
+        break;
+    }
+    case EXPR_METHOD_CALL: {
+        unseal_av(a, sa->sealed, eval(a, e->as.method_call.recv));
+        int ci = pm_get(&a->call_map, e);
+        int f = ci >= 0 ? a->calls_to[ci].func : -1;
+        if (f < 0 || a->pr->funcs.items[f]->is_vararg) {
+            for (size_t i = 0; i < e->as.method_call.nargs; i++)
+                unseal_av(a, sa->sealed, eval(a, e->as.method_call.args[i]));
+        }
+        break;
+    }
+    default: break;
+    }
+    if (e->kind != EXPR_FUNCTION) for_each_subexpr(e, seal_audit_expr, ctx);
+}
+
+static void seal_audit_stmt(const Stmt *s, void *ctx) {
+    SealAudit *sa = ctx;
+    A *a = sa->a;
+    switch (s->kind) {
+    case STMT_ASSIGN:
+        for (int i = 0; i < s->as.assign.n_targets; i++) {
+            const AssignTarget *t = &s->as.assign.targets[i];
+            if (t->kind == TGT_INDEX) {
+                unseal_av(a, sa->sealed, eval(a, t->as.index.key));
+                if (lib_class(a, t->as.index.table) < 0) audit_index_table(sa, t->as.index.table, t->as.index.key);
+            }
+        }
+        break;
+    case STMT_LOCAL:
+        if (s->as.local.attribs) {
+            for (int i = 0; i < s->as.local.n_names; i++)
+                if (s->as.local.attribs[i] == 2 && i < s->as.local.n_values)
+                    unseal_av(a, sa->sealed, eval(a, s->as.local.values[i]));
+        }
+        break;
+    case STMT_FOR_NUM:
+        unseal_av(a, sa->sealed, eval(a, s->as.for_num.start));
+        unseal_av(a, sa->sealed, eval(a, s->as.for_num.stop));
+        if (s->as.for_num.step) unseal_av(a, sa->sealed, eval(a, s->as.for_num.step));
+        break;
+    case STMT_FOR_GEN:
+        for (int i = 0; i < s->as.for_gen.n_exprs; i++) unseal_av(a, sa->sealed, eval(a, s->as.for_gen.exprs[i]));
+        break;
+    default: break;
+    }
+    for_each_own_expr(s, seal_audit_expr, ctx);
+}
+
+static void unseal_meta_chain(A *a, unsigned char *sealed, AV m, int k_idx, int k_ni, int depth) {
+    if (depth > 8) return;
+    unseal_av(a, sealed, m);
+    for (int j = 0; j < a->ns; j++) {
+        if (!bit(&m, j)) continue;
+        for (int f = 0; f < a->sites[j].n_fields; f++) {
+            int fk = a->sites[j].fields[f].key;
+            if (fk == k_idx || fk == k_ni) {
+                AV h = node(a, a->sites[j].fields[f].node);
+                unseal_av(a, sealed, h);
+                for (int k = 0; k < a->ns; k++)
+                    if (bit(&h, k)) unseal_meta_chain(a, sealed, node(a, a->sites[k].meta), k_idx, k_ni, depth + 1);
+            }
+        }
+    }
+}
+
+static void compute_sealed_layouts(A *a) {
+    if (a->n_layouts == 0 || a->debug_meta) return;
+    unsigned char *sealed = xmalloc((size_t)a->n_layouts);
+    unsigned char *has_eq = xcalloc((size_t)a->n_layouts, 1);
+    memset(sealed, 1, (size_t)a->n_layouts);
+
+    int k_idx = key_id(a, "__index", 7);
+    int k_ni = key_id(a, "__newindex", 10);
+    int k_mt = key_id(a, "__metatable", 11);
+    int k_eq = key_id(a, "__eq", 4);
+
+    /* Any table used as a metatable or as an __index / __newindex target of
+     * any site (including non-layout tables like `{}`) must remain $LuaTable
+     * so runtime index/newindex chains can traverse it. */
+    for (int s = 0; s < a->ns; s++) unseal_meta_chain(a, sealed, node(a, a->sites[s].meta), k_idx, k_ni, 0);
+
+    for (int s = 0; s < a->ns; s++) {
+        int l = a->site_layout[s];
+        if (l < 0 || !sealed[l]) continue;
+        const Site *st = &a->sites[s];
+        const LayoutDesc *d = &a->layouts[l];
+        if (st->escaped || st->dynstr || st->expr->kind != EXPR_TABLE) {
+            sealed[l] = 0;
+            continue;
+        }
+        AV dy = node(a, st->dyn), el = node(a, st->elems);
+        if (dy.prim || av_has_bits(a, dy) || el.prim || av_has_bits(a, el)) {
+            sealed[l] = 0;
+            continue;
+        }
+        /* Constructor must contain ONLY the layout's keys (no extra/positional entries). */
+        if (st->expr->as.table_ctor.n_entries != d->n) {
+            sealed[l] = 0;
+            continue;
+        }
+        for (int i = 0; i < st->expr->as.table_ctor.n_entries && sealed[l]; i++) {
+            const TableEntry *en = &st->expr->as.table_ctor.entries[i];
+            if (en->kind == TENT_POSITIONAL || !en->key || en->key->kind != EXPR_STRING ||
+                layout_slot(d, en->key->as.s.bytes, en->key->as.s.len) < 0)
+                sealed[l] = 0;
+        }
+        /* No non-layout fields ever written to this site. */
+        for (int f = 0; f < st->n_fields && sealed[l]; f++) {
+            const Key *k = &a->keys[st->fields[f].key];
+            if (layout_slot(d, k->s, k->n) >= 0) continue;
+            AV fv = node(a, st->fields[f].node);
+            if ((fv.prim & ~P_NIL) || av_has_bits(a, fv)) sealed[l] = 0;
+        }
+        /* Metatable checks. */
+        AV m = node(a, st->meta);
+        if ((m.prim & ~P_NIL) || av_has_bits(a, m)) {
+            if (!st->born_meta || (m.prim & P_UNK)) {
+                sealed[l] = 0;
+                continue;
+            }
+            for (int j = 0; j < a->ns + a->nf + a->nb && sealed[l]; j++) {
+                if (!bit(&m, j)) continue;
+                if (j >= a->ns || a->sites[j].escaped || a->sites[j].dynstr) {
+                    sealed[l] = 0;
+                    break;
+                }
+                if (a->site_layout[j] >= 0) sealed[a->site_layout[j]] = 0;
+                AV mdy = node(a, a->sites[j].dyn);
+                if ((mdy.prim & ~P_NIL) || av_has_bits(a, mdy)) {
+                    sealed[l] = 0;
+                    break;
+                }
+                for (int f = 0; f < a->sites[j].n_fields && sealed[l]; f++) {
+                    int fk = a->sites[j].fields[f].key;
+                    AV mv = node(a, a->sites[j].fields[f].node);
+                    if (!((mv.prim & ~P_NIL) || av_has_bits(a, mv))) continue;
+                    if (fk == k_ni || fk == k_mt) sealed[l] = 0;
+                    else if (fk == k_eq) has_eq[l] = 1;
+                }
+            }
+        }
+    }
+
+    SealAudit sa = {a, sealed, has_eq};
+    int saved = a->cur_fn;
+    a->cur_fn = -1;
+    walk_stmts(&a->pr->main_body, seal_audit_stmt, &sa);
+    arena_reset(a);
+    for (int f = 0; f < a->nf; f++) {
+        a->cur_fn = f;
+        walk_stmts(&a->pr->funcs.items[f]->body, seal_audit_stmt, &sa);
+        arena_reset(a);
+    }
+    a->cur_fn = saved;
+
+    for (int l = 0; l < a->n_layouts; l++) a->layouts[l].sealed = sealed[l];
+    free(has_eq);
+    free(sealed);
+}
+
 void layout_analyze(CG *c, int closed, const TreeShakeEscape *esc) {
     const ParseResult *pr = c->pr;
     Layouts *L = xcalloc(1, sizeof(Layouts));
@@ -3738,6 +4015,7 @@ void layout_analyze(CG *c, int closed, const TreeShakeEscape *esc) {
     compute_layouts(ap);
     prove_reads(ap);
     compute_array_promotes(ap);
+    compute_sealed_layouts(ap);
     L->analyzed = 1;
 }
 
@@ -4062,6 +4340,10 @@ int layout_expr_non_nil(const CG *c, const Expr *e) {
 int layout_count(const CG *c) { return c->lay && c->lay->analyzed ? c->lay->a.n_layouts : 0; }
 
 const LayoutDesc *layout_desc(const CG *c, int l) { return &c->lay->a.layouts[l]; }
+
+int layout_is_sealed(const CG *c, int l) {
+    return c->lay && c->lay->analyzed && l >= 0 && l < c->lay->a.n_layouts && c->lay->a.layouts[l].sealed;
+}
 
 int layout_slot(const LayoutDesc *d, const char *key, size_t len) {
     for (int i = 0; i < d->n; i++)
@@ -4515,14 +4797,21 @@ void layout_emit_module(CG *c) {
     wat_append(c->w, "\n  ;; Table layouts (src/codegen/layout.c; design note 26)\n");
     for (int l = 0; l < nl; l++) {
         const LayoutDesc *d = layout_desc(c, l);
-        if (d->n > max_n) max_n = d->n;
-        wat_appendf(c->w, "  (type $Lay%d (sub final $LuaLayout (struct %s", l, BASE_FIELDS);
+        if (!d->sealed && d->n > max_n) max_n = d->n;
+        if (d->sealed) {
+            wat_appendf(c->w, "  (type $Lay%d (sub final $LuaRecord (struct", l);
+        } else {
+            wat_appendf(c->w, "  (type $Lay%d (sub final $LuaLayout (struct %s", l, BASE_FIELDS);
+        }
         for (int s = 0; s < d->n; s++) {
             static const char *const T[] = {"i64", "f64", "i64", "anyref"};
             wat_appendf(c->w, " (field $f%d (mut %s))", s, T[d->kind[s]]);
             if (d->kind[s] == LK_NUM) wat_appendf(c->w, " (field $k%d (mut i32))", s);
         }
         wat_append(c->w, ")))\n");
+        for (int s = 0; s < d->n; s++)
+            if (d->kind[s] == LK_NUM) wat_appendf(c->w, "  (global $lnum%d_%d (mut i32) (i32.const 0))\n", l, s);
+        if (d->sealed) continue;
         wat_appendf(c->w, "  (func $lget%d (type $LGetFn) (param $t (ref $LuaLayout)) (param $slot i32) (result anyref)\n"
                           "    (local $l (ref $Lay%d))\n"
                           "    (local.set $l (ref.cast (ref $Lay%d) (local.get $t)))\n",
@@ -4535,8 +4824,6 @@ void layout_emit_module(CG *c) {
                     l, l, l);
         emit_slot_switch(c, d->n, setter_case, l, NULL);
         wat_append(c->w, "    unreachable)\n");
-        for (int s = 0; s < d->n; s++)
-            if (d->kind[s] == LK_NUM) wat_appendf(c->w, "  (global $lnum%d_%d (mut i32) (i32.const 0))\n", l, s);
         wat_appendf(c->w, "  (elem declare func $lget%d $lset%d)\n", l, l);
         wat_appendf(c->w, "  (global $ldesc%d (ref $LDesc) (struct.new $LDesc (ref.func $lget%d) (ref.func $lset%d)))\n", l,
                     l, l);
@@ -4545,6 +4832,36 @@ void layout_emit_module(CG *c) {
         const LCtor *lc = &lctors[k];
         const LayoutDesc *d = layout_desc(c, lc->layout);
         const Expr *e = lc->expr;
+        if (d->sealed) {
+            wat_appendf(c->w, "  (func $lnew_%d", k);
+            for (int i = 0; i < lc->n; i++) {
+                LayoutKind fk = lc->slot[i] >= 0 ? d->kind[lc->slot[i]] : LK_ANY;
+                if (fk == LK_INT) wat_appendf(c->w, " (param $p%d i64)", i);
+                else if (fk == LK_FLOAT) wat_appendf(c->w, " (param $p%d f64)", i);
+                else if (fk == LK_NUM) wat_appendf(c->w, " (param $p%d i64) (param $q%d i32)", i, i);
+                else wat_appendf(c->w, " (param $p%d anyref)", i);
+            }
+            wat_append(c->w, " (result anyref)\n");
+            for (int s = 0; s < d->n; s++) {
+                if (d->kind[s] != LK_NUM) continue;
+                int p = lc->n - 1;
+                while (p >= 0 && lc->slot[p] != s) p--;
+                wat_appendf(c->w,
+                            "    (global.set $lnum%d_%d (i32.add (global.get $lnum%d_%d)"
+                            " (i32.eqz (local.get $q%d))))\n",
+                            lc->layout, s, lc->layout, s, p);
+            }
+            wat_appendf(c->w, "    (struct.new $Lay%d", lc->layout);
+            for (int s = 0; s < d->n; s++) {
+                int p = lc->n - 1;
+                while (p >= 0 && lc->slot[p] != s) p--;
+                if (d->kind[s] == LK_NUM) wat_appendf(c->w, " (local.get $p%d) (local.get $q%d)", p, p);
+                else if (d->kind[s] == LK_ANY) wat_appendf(c->w, " (call $layout_any (local.get $p%d))", p);
+                else wat_appendf(c->w, " (local.get $p%d)", p);
+            }
+            wat_append(c->w, "))\n");
+            continue;
+        }
         int nl = 0;
         for (int i = 0; i < lc->n; i++) nl += lc->slot[i] >= 0;
         wat_appendf(c->w, "  (global $lshape%d (mut (ref null $Shape)) (ref.null $Shape))\n", k);

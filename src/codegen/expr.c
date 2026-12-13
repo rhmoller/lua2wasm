@@ -1894,6 +1894,21 @@ static int is_setmeta_new(CG *c, const Expr *e) {
 }
 static void emit_setmeta_new(CG *c, const Expr *e, int depth) {
     ex_call(c, e, CALL_DIRECT);
+    int lay = layout_of_ctor(c, e->as.call.args[0]);
+    if (lay >= 0 && layout_is_sealed(c, lay)) {
+        const Expr *mt = e->as.call.args[1];
+        if (mt->kind == EXPR_VAR || mt->kind == EXPR_NIL) {
+            emit_expr(c, e->as.call.args[0], depth);
+            return;
+        }
+        emit_line(c, depth, "(block (result anyref)\n");
+        emit_expr(c, e->as.call.args[0], depth + 1);
+        emit_line(c, depth + 1, "(drop\n");
+        emit_expr(c, mt, depth + 2);
+        emit_line(c, depth + 1, ")\n");
+        emit_line(c, depth, ")\n");
+        return;
+    }
     emit_line(c, depth, "(call $setmeta_new\n");
     emit_expr(c, e->as.call.args[0], depth + 1);
     emit_expr(c, e->as.call.args[1], depth + 1);

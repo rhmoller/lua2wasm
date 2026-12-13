@@ -1339,7 +1339,10 @@ int codegen_module(const ParseResult *pr, const char *src_name,
     if (c.opt_int) compute_frozen(&c, !escaped && !embed_api);
     /* The table-layout analysis (layout.c) resolves calls through tables and
      * types table fields, which the signature inference below builds on. */
-    if (c.opt_int) layout_analyze(&c, !escaped && !embed_api, &esc);
+    if (c.opt_int) {
+        compute_closure_once(&c, pr);
+        layout_analyze(&c, !escaped && !embed_api, &esc);
+    }
     layout_dump(&c);
     /* Stage 4: AOT AST inlining + scalar replacement (SROA) for layout
      * constructors, methods, and metamethods (design note 29). Up to 3
@@ -1347,7 +1350,6 @@ int codegen_module(const ParseResult *pr, const char *src_name,
      * whenever the AST changed. */
     if (c.opt_int) {
         compute_func_bindings(&c, pr);
-        compute_closure_once(&c, pr);
         for (int r = 0; r < 3; r++) {
             int ch = ast_inline_pass(&c, &opt_pr, &opt_pool);
             ch += ast_sroa_pass(&c, &opt_pr, &opt_pool);
@@ -1356,18 +1358,18 @@ int codegen_module(const ParseResult *pr, const char *src_name,
             free_func_bindings(&c);
             free(c.clo_once);
             c.clo_once = NULL;
+            compute_closure_once(&c, pr);
             layout_analyze(&c, !escaped && !embed_api, &esc);
             compute_func_bindings(&c, pr);
-            compute_closure_once(&c, pr);
         }
         if (ast_sroa_pass(&c, &opt_pr, &opt_pool)) {
             layout_free(&c);
             free_func_bindings(&c);
             free(c.clo_once);
             c.clo_once = NULL;
+            compute_closure_once(&c, pr);
             layout_analyze(&c, !escaped && !embed_api, &esc);
             compute_func_bindings(&c, pr);
-            compute_closure_once(&c, pr);
         }
     }
     ex_begin(&c);

@@ -1,0 +1,9 @@
+sealed_type	table	true	true	true	false
+sealed_eq	true	false	true	true	false
+sealed_ops	1	integer	2.5	float	5.0
+used_eq	true	false	false
+pairs_tos	x=3,y=4	P(3,4)	true
+tabkey	first	second	nil
+raw_remeta	5	99	r2
+bad_mt	false	1
+v2	true	5.0	4.0

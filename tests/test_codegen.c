@@ -643,6 +643,30 @@ static MunitResult test_inline_sroa(const MunitParameter params[], void *fixture
     return MUNIT_OK;
 }
 
+/* Stage 4.3: Sealed layout tables emit slim $LuaRecord subtypes (no $LuaTable
+ * header, no $lget/$ldesc, no $setmeta_new), while tables used with pairs() or
+ * as table keys stay full $LuaLayout subtypes. */
+static MunitResult test_slim_sealed_record(const MunitParameter params[], void *fixture) {
+    (void)params; (void)fixture;
+    char *m = module_wat("local V = {}\n"
+                         "V.__index = V\n"
+                         "local function v(x, y) return setmetatable({x = x, y = y}, V) end\n"
+                         "local a = {v(1.5, 2.5), v(3.5, 4.5)}\n"
+                         "print(type(a[1]) == 'table', a[1].x + a[2].y)\n",
+                         1);
+    munit_assert_not_null(strstr(m, "(sub final $LuaRecord (struct (field $f0 (mut f64)) (field $f1 (mut f64))))"));
+    munit_assert_null(strstr(m, "$lget0"));
+    munit_assert_null(strstr(m, "(call $setmeta_new"));
+    free(m);
+    m = module_wat("local a = {x = 1.5, y = 2.5}\n"
+                   "for k, v in pairs(a) do print(k, v) end\n",
+                   1);
+    munit_assert_not_null(strstr(m, "(sub final $LuaLayout"));
+    munit_assert_null(strstr(m, "(sub final $LuaRecord"));
+    free(m);
+    return MUNIT_OK;
+}
+
 static MunitTest tests[] = {
     { "/emits_expected",       test_emits_expected,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/boxed_fallback_o0",    test_emits_boxed_fallback_o0, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
@@ -664,6 +688,7 @@ static MunitTest tests[] = {
     { "/concat_flatten",       test_concat_flatten,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/run_once_loops",       test_run_once_loops,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/inline_sroa",          test_inline_sroa,            NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
+    { "/slim_sealed_record",   test_slim_sealed_record,     NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { NULL, NULL, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 };
 

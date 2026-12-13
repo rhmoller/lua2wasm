@@ -166,6 +166,10 @@
     (type $LGetFn (func (param (ref $LuaLayout)) (param i32) (result anyref)))
     (type $LSetFn (func (param (ref $LuaLayout)) (param i32) (param anyref))))
 
+  ;; Slim sealed record tables (docs/design/29-stage4-sroa.md): layout tables
+  ;; proven never to need a hash part, array part, or runtime metatable lookup.
+  (type $LuaRecord (sub (struct)))
+
   ;; Inline caches for constant-key access sites (docs/design/23): codegen
   ;; gives every `t.name` read/write site an $IC and every `obj:m(...)` site a
   ;; $MIC, held in an immutable module global. $pos is valid for $shape: a

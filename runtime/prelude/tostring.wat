@@ -87,7 +87,7 @@
       (then (return (call $bytes_of_lit (i32.const 0)))))             ;; number
     (if (ref.test (ref $LuaString) (local.get $v))
       (then (return (call $bytes_of_lit (i32.const 1)))))             ;; string
-    (if (ref.test (ref $LuaTable) (local.get $v))
+    (if (i32.or (ref.test (ref $LuaTable) (local.get $v)) (ref.test (ref $LuaRecord) (local.get $v)))
       (then (return (call $bytes_of_lit (i32.const 2)))))             ;; table
     (call $bytes_of_lit (i32.const 3)))                               ;; function
 
@@ -99,7 +99,8 @@
     (if (i32.or (call $is_int (local.get $v)) (call $is_float (local.get $v)))
       (then (return (global.get $g_tname_number))))
     (if (ref.test (ref $LuaString) (local.get $v)) (then (return (global.get $g_tname_string))))
-    (if (ref.test (ref $LuaTable) (local.get $v)) (then (return (global.get $g_tname_table))))
+    (if (i32.or (ref.test (ref $LuaTable) (local.get $v)) (ref.test (ref $LuaRecord) (local.get $v)))
+      (then (return (global.get $g_tname_table))))
     (global.get $g_tname_function))
 
   ;; `type(v) == name` without the name (src/codegen/expr.c, emit_type_test):
@@ -112,7 +113,7 @@
       (return (ref.test (ref $LuaBool) (local.get $v))))
       (return (i32.or (call $is_int (local.get $v)) (call $is_float (local.get $v)))))
       (return (ref.test (ref $LuaString) (local.get $v))))
-      (return (ref.test (ref $LuaTable) (local.get $v))))
+      (return (i32.or (ref.test (ref $LuaTable) (local.get $v)) (ref.test (ref $LuaRecord) (local.get $v)))))
     (ref.test (ref $LuaClosure) (local.get $v)))
 
   ;; Like $basic_type_bytes, but a table whose metatable carries a string
