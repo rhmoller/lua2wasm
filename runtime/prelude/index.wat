@@ -621,6 +621,9 @@
     (local $dead (ref null $LuaArr)) (local $sk2 (ref $LuaString))
     (local $h i32) (local $tl i32) (local $mask i32) (local $slot i32) (local $e i32) (local $pos i32)
     (local $ftomb i32) (local $iv32 i32) (local $used i32)
+    (if (ref.test (ref i31) (local.get $k))
+      (then (return_call $lua_tabset_ik_i (local.get $tv)
+              (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (local.get $k)))) (local.get $iv))))
     (if (i32.and (ref.test (ref $LuaTable) (local.get $tv)) (ref.test (ref $LuaString) (local.get $k)))
       (then
         (local.set $t (ref.cast (ref $LuaTable) (local.get $tv)))
@@ -692,6 +695,9 @@
     (call $lua_tabset (local.get $tv) (local.get $k) (call $make_int (local.get $iv))))
   (func $lua_tabset_f (param $tv anyref) (param $k anyref) (param $fv f64)
     (local $t (ref $LuaTable)) (local $sk (ref $LuaString))
+    (if (ref.test (ref i31) (local.get $k))
+      (then (return_call $lua_tabset_ik_f (local.get $tv)
+              (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (local.get $k)))) (local.get $fv))))
     (if (i32.and (ref.test (ref $LuaTable) (local.get $tv)) (ref.test (ref $LuaString) (local.get $k)))
       (then
         (local.set $t (ref.cast (ref $LuaTable) (local.get $tv)))
@@ -751,6 +757,9 @@
     (local $sm (ref $SMap)) (local $idx (ref $IArr)) (local $ks (ref $StrCache))
     (local $h i32) (local $tl i32) (local $mask i32) (local $slot i32) (local $e i32) (local $pos i32)
     (local $v anyref)
+    (if (ref.test (ref i31) (local.get $k))
+      (then (return_call $lua_index_ik_cell (local.get $tv)
+        (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (local.get $k)))) (local.get $line))))
     (if (i32.and (ref.test (ref $LuaTable) (local.get $tv)) (ref.test (ref $LuaString) (local.get $k)))
       (then
         (local.set $t (ref.cast (ref $LuaTable) (local.get $tv)))

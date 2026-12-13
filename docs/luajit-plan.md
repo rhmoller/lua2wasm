@@ -243,6 +243,39 @@ Landed:
 
 ---
 
+### Stage 5.5 — WasmGC Polish *(Done)*
+**Targets:** `tilemap`, `nbody_arr`, `nbody`, `spectralnorm`, `particles`
+
+Landed:
+1. **Non-final multivalue direct calls (`expr.c`, `inline.c`, `explain.c`):** Restricted `is_multival_tail` rejection in `direct_call_target`, `inline_target`, and `--explain` to only the *last* argument (`na > first && is_multival_tail(call_arg(e, na - 1))`). Previously, calls like `flood(1 + rnd() % W, math.floor(H / 2), i)` in `tilemap` (and `drive(Vec.new(...), 20000)` in `counted.lua`) were forced indirect because a non-final argument was a call, poisoning `tilemap`'s `flood` stack into `$fv_11` (16.4%).
+2. **Lenient `LK_NUM` layout field reads (`stmt.c`):** Allowed speculated `LK_NUM` reads in comparisons and float-producing arithmetic to accept exact integers (`|v| <= 2^53`) via `f64.convert_i64_s`, eliminating `$fv_9` fallbacks in `tilemap`'s `heap_pop` (6.5%). Together with (1), `tilemap` dropped `0.141s -> 0.112s` (**0.88× LuaJIT**, beating LuaJIT by 12%).
+3. **Pure-leaf AOT inlining & read-only `dense == 3` counter hoisting (`inline.c`, `stmt.c`, `layout.c`, `explain.c`):** Inlined tiny pure leaf functions (`!has_table && !has_call && stmts <= 4 && ret_shape == RET_SINGLE && n_upvalues == 0`, e.g., `A(i, j)` in `spectralnorm`), enabled read-only counter-indexed `dense == 3` array hoisting, and skipped dead fully-inlined closures in `--explain` (`layout_fn_reachable`). `spectralnorm` dropped `0.049s -> 0.042s`.
+4. **Unboxed `i31` fast paths & `AK_MIXED` array hoisting (`index.wat`, `analysis.c`, `layout.c`, `stmt.c`, `proofs.c`):** Added `i31` key fast paths to `$lua_tabset_{i,f}` and `$lua_index_cell` (eliminating ~5.1M `$LuaFloat` allocations in `particles`'s `emit` and `table.sort`), unboxed numeric array comparisons in `expr_numeric_evidence` (`py[a] < py[b]`), and hoisted `AK_MIXED` float-mixed (`akind 3`: `$hta + $hfa`, e.g., `px`/`py`) and int-mixed (`akind 4`: `$hta` for `has_nil_store` tables like `alive`) arrays with `--check-proofs` checks (`$pc_hoist_mf`/`$pc_hoist_mi`). `particles` dropped `0.207s -> 0.172s`.
+5. **Nested float versions & read-only `$TArr` hoisting (`stmt.c`, `expr.c`, `outline.c`, `internal.h`):** Enabled nested `emit_float_version` inside `STMT_FOR_NUM` loops (`for_depth > fv_for_depth`) with inherited hoist slots, nested-loop aliasing safety (`$hal = 0` invalidation on non-hoisted/OOB/fallback paths), and non-failing read-only `$TArr` (`akind 5`) hoisting for table-of-tables loops (`bodies[i]` / `bodies[j]`). `nbody_arr` dropped `0.072s -> 0.045s` (**-37.5%**) and `nbody` dropped `0.035s -> 0.031s` (**0.82× LuaJIT**).
+
+**WasmGC Polish full benchmark results** (`RUNS=3 scripts/bench.sh`, wall clock, vs baseline `53836a8` and Stage 5 `74d7849`):
+
+| bench | lua5.5 | luajit | baseline | Stage 5 | **Polish (wall)** | **wall / luajit** |
+|---|---:|---:|---:|---:|---:|---:|
+| `vectors` | 1.087 | 0.520 | 0.206 | 0.038 | **0.036** | **0.07×** |
+| `oo` | 0.459 | 0.071 | 0.100 | 0.027 | **0.027** | **0.38×** |
+| `binarytrees` | 0.357 | 0.170 | 0.091 | 0.097 | **0.097** | **0.57×** |
+| `entities` | 0.687 | 0.077 | 0.157 | 0.056 | **0.055** | **0.71×** |
+| `nbody` | 0.435 | 0.038 | 0.062 | 0.035 | **0.031** | **0.82×** |
+| `tilemap` | 0.290 | 0.127 | 0.163 | 0.137–0.141 | **0.112** | **0.88×** |
+| `fannkuch` | 0.830 | 0.213 | 0.333 | 0.204 | **0.207** | **0.97×** |
+| `closures` | 0.077 | 0.050 | 0.040 | 0.053 | **0.053** | **1.06×** |
+| `strings` | 0.066 | 0.036 | 0.062 | 0.044 | **0.042** | **1.17×** |
+| `spectralnorm` | 0.941 | 0.033 | 0.104 | 0.049 | **0.042** | **1.27×** |
+| `nbody_arr` | 0.385 | 0.035 | 0.119 | 0.072 | **0.045** | **1.29×** |
+| `particles` | 0.596 | 0.104 | 0.340 | 0.207 | **0.172** | **1.65×** |
+| `hashtab`\* | 0.101 | 0.031\* | 0.075 | 0.067–0.069 | **0.070** | **2.26×\*** |
+
+- `ctest`: 622/622 green (including `wasmgc_polish_spec` across default, `-O0`, `--loop-chunk=1`, `--check-proofs`, and `--spec-fail=1`).
+- **7/13 benchmarks now beat LuaJIT outright** (median `wall / luajit` = **0.97×**); **11/13 are under 1.3× LuaJIT**.
+
+---
+
 ### Stage 6 (Optional, Measurement-Gated) — Selective Linear Memory & PGO
 Only pursue if Stages 1–5 leave meaningful gaps against LuaJIT on specific workloads:
 

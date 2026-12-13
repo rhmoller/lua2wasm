@@ -643,6 +643,8 @@ int emit_outlined_fallback(CG *c, const Stmt *s, int reentry, int vl, void (*pla
     if (rt) wat_appendf(&fn, " %s", rt);
     wat_append(&fn, ")\n");
 
+    int saved_spec_locals = c->n_spec_locals, saved_hoist_locals = c->n_hoist_locals;
+    int saved_mt_max = c->mt_max;
     body_declare_locals_of(c, b, sc.ref, 0, pass_varargs);
     wat_append(&fn, "    (local $ol_budget i32) (local $ol_status i32)\n");
     if (rt) wat_appendf(&fn, "    (local $ol_ret %s)\n", rt);
@@ -684,6 +686,9 @@ int emit_outlined_fallback(CG *c, const Stmt *s, int reentry, int vl, void (*pla
     c->ol_resumed = saved_resumed;
     c->break_depth = saved_bd;
     c->mt_depth = saved_mt;
+    c->mt_max = saved_mt_max;
+    c->n_spec_locals = saved_spec_locals;
+    c->n_hoist_locals = saved_hoist_locals;
 
     if (reentry) {
         wat_appendf(&fn,

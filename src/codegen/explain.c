@@ -595,11 +595,10 @@ static void call_cause(CG *c, const Expr *e, Cause *k) {
         k->n = K->n_params;
         return;
     }
-    for (size_t i = 0; i < e->as.call.nargs; i++)
-        if (is_multival_tail(e->as.call.args[i])) {
-            cause_set(k, CAUSE_CALLEE_SPREAD, e->line, name);
-            return;
-        }
+    if (e->as.call.nargs > 0 && is_multival_tail(e->as.call.args[e->as.call.nargs - 1])) {
+        cause_set(k, CAUSE_CALLEE_SPREAD, e->line, name);
+        return;
+    }
     cause_set(k, CAUSE_CALLEE_ARGS, e->line, name);
 }
 
@@ -625,6 +624,9 @@ static void index_put(Explain *ex, const void *node, int site) {
 /* The site record for `node`, or NULL when an entry at least as specialized
  * as the current one already recorded it. */
 static Site *site_for(CG *c, const void *node) {
+    if (c->cur_func_idx >= 0 && c->inlined_fn && c->inlined_fn[c->cur_func_idx] &&
+        !layout_fn_reachable(c, c->cur_func_idx))
+        return NULL;
     Explain *ex = c->ex;
     int rank = (int)c->entry;
     if (ex->index_cap) {

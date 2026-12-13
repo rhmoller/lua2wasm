@@ -306,6 +306,7 @@ typedef struct {
     size_t if_pos;          /* for RET_IF_ELSE: index of the returning STMT_IF */
     int has_setmeta;        /* body contains frozen setmetatable({..}, mt) */
     int has_table;          /* body contains EXPR_TABLE */
+    int has_call;           /* body contains EXPR_CALL or EXPR_METHOD_CALL */
     int first_indexes_self; /* first evaluated op indexes param 0 (nil-recv raises) */
     int stmts;
     unsigned char param_reassigned[8];
@@ -337,6 +338,7 @@ typedef struct {
     int ret_count;
     int has_setmeta;
     int has_table;
+    int has_call;
     unsigned char param_reassigned[8];
 } CalleeScan;
 
@@ -350,6 +352,7 @@ static void callee_scan_expr(const Expr *e, void *ctx) {
     if (e->kind == EXPR_TABLE) s->has_table = 1;
     if (is_frozen_setmeta_expr(s->c, e) && e->as.call.args[0]->kind == EXPR_TABLE) s->has_setmeta = 1;
     if (e->kind == EXPR_CALL || e->kind == EXPR_METHOD_CALL) {
+        s->has_call = 1;
         /* Reject error/pcall/xpcall/debug/load/require so tracebacks stay exact. */
         if (e->kind == EXPR_CALL) {
             int b = layout_call_builtin(s->c, e);
@@ -477,6 +480,7 @@ static CalleeInfo analyze_callee(CG *c, const LuaFunc *fn) {
     if (s.unfit || s.stmts > 20) return ci;
     ci.has_setmeta = s.has_setmeta;
     ci.has_table = s.has_table;
+    ci.has_call = s.has_call;
     ci.first_indexes_self = fn->n_params >= 1 && body_first_indexes_self(c, &fn->body);
     ci.stmts = s.stmts;
     memcpy(ci.param_reassigned, s.param_reassigned, sizeof ci.param_reassigned);
@@ -548,8 +552,8 @@ static const LuaFunc *inline_target(CG *c, const ParseResult *pr, const CalleeIn
             !infos[K->func_idx].first_indexes_self)
             return NULL;
         if ((int)call_argc(e) != K->n_params) return NULL;
-        for (size_t i = (e->kind == EXPR_METHOD_CALL ? 1 : 0); i < call_argc(e); i++)
-            if (is_multival_tail(call_arg(e, i))) return NULL;
+        size_t na = call_argc(e), first = e->kind == EXPR_METHOD_CALL ? 1 : 0;
+        if (na > first && is_multival_tail(call_arg(e, na - 1))) return NULL;
         /* Surgical trigger: only inline layout-table constructors / methods /
          * super-methods (keeps plain arithmetic helpers & non-metatable ctors
          * intact so V8 inlines them with zero Wasm code bloat). */
@@ -559,6 +563,9 @@ static const LuaFunc *inline_target(CG *c, const ParseResult *pr, const CalleeIn
         else if (e->kind == EXPR_METHOD_CALL && layout_fn_uses_layout(c, K->func_idx)) trigger = 1;
         else if (e->kind == EXPR_CALL && K->n_params >= 1 && layout_expr_is_layout(c, call_arg(e, 0)) &&
                  layout_fn_uses_layout(c, K->func_idx))
+            trigger = 1;
+        else if (!ci->has_table && !ci->has_call && ci->stmts <= 4 && ci->ret_shape == RET_SINGLE &&
+                 K->n_upvalues == 0)
             trigger = 1;
         (void)bound;
         if (!trigger) return NULL;
@@ -917,6 +924,7 @@ static Expr *expand_inline(InlineCtx *ic, const LuaFunc *K, Expr **args, int nar
                         .n_locals = K->n_locals,
                         .n_upvals = K->n_upvalues};
             Expr *rv = remap_expr(&rm, K->body.items[0]->as.return_stmt.values[0]);
+            if (ic->c->inlined_fn) ic->c->inlined_fn[K->func_idx] = 1;
             ic->inlined_count++;
             ic->budget--;
             return rv;
@@ -1036,6 +1044,7 @@ static Expr *expand_inline(InlineCtx *ic, const LuaFunc *K, Expr **args, int nar
     }
 
     if (lmap != lmap_stack) free(lmap);
+    if (ic->c->inlined_fn) ic->c->inlined_fn[K->func_idx] = 1;
     ic->inlined_count++;
     ic->budget--;
     return res_expr;
@@ -1518,6 +1527,7 @@ static int fold_subclass_meta(CG *c, const ParseResult *pr, NodePool *pool, Bloc
 
 int ast_inline_pass(CG *c, ParseResult *pr, NodePool *pool) {
     size_t nf = pr->funcs.count;
+    if (nf && !c->inlined_fn) c->inlined_fn = xcalloc(nf, 1);
     int total = 0;
     /* Run subclass dead-metatable folding first on the already-analyzed AST
      * so newly inlined upvalues are present in c->lay. */

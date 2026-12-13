@@ -372,6 +372,8 @@ static int expr_numeric_evidence(CG *c, const Expr *e) {
         if (!is_cmp_op(e->as.binop.op)) return 0;
         return expr_numeric_evidence(c, e->as.binop.lhs) || expr_numeric_evidence(c, e->as.binop.rhs);
     case EXPR_UNOP: return e->as.unop.op == UN_NEG || e->as.unop.op == UN_LEN;
+    case EXPR_INDEX:
+        return e->as.index.key->kind != EXPR_STRING && layout_elems_dense(c, e->as.index.table) != 0;
     case EXPR_CALL: return expr_is_int(c, e) || expr_is_float(c, e);
     default: return 0;
     }

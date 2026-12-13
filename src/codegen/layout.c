@@ -103,11 +103,12 @@ typedef struct {
     Site *sites;
     int *local_base; /* [nf + 1]: [0] the main chunk, [i + 1] function i */
     int glob_base, blt_base, err_node, sink;
-    int *ret_base; /* [nf]: R + 1 nodes each */
-    int *va_node;  /* [nf] */
-    int *fesc;     /* [nf]: the function escaped */
-    PtrMap calls;  /* call expression -> its result nodes (R + 1) */
-    PtrMap ctors;  /* allocating expression -> site */
+    int *ret_base;          /* [nf]: R + 1 nodes each */
+    int *va_node;           /* [nf] */
+    int *fesc;              /* [nf]: the function escaped */
+    unsigned char *fcalled; /* [nf]: the function is called by some call site */
+    PtrMap calls;           /* call expression -> its result nodes (R + 1) */
+    PtrMap ctors;           /* allocating expression -> site */
     Key *keys;
     int n_keys, cap_keys;
     int changed, line, cur_fn, collect, debug_meta;
@@ -1014,6 +1015,7 @@ static void call_builtin(A *a, int b, const Args *g, Res r) {
 /* ----- calls ----- */
 
 static void call_user(A *a, int f, const Args *g, Res r) {
+    a->fcalled[f] = 1;
     const LuaFunc *F = a->pr->funcs.items[f];
     int base = a->local_base[f + 1];
     for (int p = 0; p < F->n_params; p++) join_node(a, base + p, args_at(a, g, p));
@@ -3976,6 +3978,7 @@ void layout_analyze(CG *c, int closed, const TreeShakeEscape *esc) {
     ap->ret_base = xcalloc((size_t)ap->nf + 1, sizeof(int));
     ap->va_node = xcalloc((size_t)ap->nf + 1, sizeof(int));
     ap->fesc = xcalloc((size_t)ap->nf + 1, sizeof(int));
+    ap->fcalled = xcalloc((size_t)ap->nf + 1, 1);
     for (int f = 0; f < ap->nf; f++) {
         ap->ret_base[f] = ap->n_nodes;
         for (int p = 0; p <= R; p++) new_node(ap);
@@ -4237,11 +4240,11 @@ int layout_elems_dense(const CG *c, const Expr *t) {
     AV v;
     if (!tables_only(c, t, &v)) return 0;
     A *a = &c->lay->a;
-    int any = 0, any_float = 0, any_int = 0, any_unprom_int = 0;
+    int any = 0, any_float = 0, any_int = 0, any_unprom_int = 0, any_nil_store = 0;
     for (int s = 0; s < a->ns; s++) {
         if (!bit(&v, s)) continue;
         const Site *st = &a->sites[s];
-        if (st->escaped || st->has_nil_store) {
+        if (st->escaped) {
             arena_reset(a);
             return 0;
         }
@@ -4254,10 +4257,12 @@ int layout_elems_dense(const CG *c, const Expr *t) {
         any_float |= (el.prim & P_FLOAT) != 0 || pf;
         any_int |= (el.prim & P_INT) != 0 && !pf;
         if ((el.prim & P_INT) && !pf) any_unprom_int = 1;
+        if (st->has_nil_store) any_nil_store = 1;
         any = 1;
     }
     arena_reset(a);
     if (!any) return 0;
+    if (any_nil_store) return (any_int && !any_float) ? 4 : 0;
     if (any_float && !any_unprom_int) return 1;
     if (any_int && !any_float) return 2;
     if (any_float && any_unprom_int) return 3;
@@ -4289,6 +4294,12 @@ int layout_expr_is_layout(const CG *c, const Expr *e) {
         if (bit(&v, s) && a->site_layout[s] >= 0) hit = 1;
     arena_reset(a);
     return hit;
+}
+
+int layout_fn_reachable(const CG *c, int fn_idx) {
+    const Layouts *L = c->lay;
+    if (!L || !L->analyzed || fn_idx < 0 || fn_idx >= L->a.nf) return 1;
+    return L->a.fcalled[fn_idx] || L->a.fesc[fn_idx];
 }
 
 int layout_fn_uses_layout(const CG *c, int fn_idx) {
@@ -4375,6 +4386,7 @@ void layout_free(CG *c) {
     free(a->ret_base);
     free(a->va_node);
     free(a->fesc);
+    free(a->fcalled);
     free(a->calls.slots);
     free(a->ctors.slots);
     free(a->keys);

@@ -1461,6 +1461,7 @@ int codegen_module(const ParseResult *pr, const char *src_name,
     free(c.run_once);
     free(c.clo_once);
     free(c.float_pure);
+    free(c.inlined_fn);
     if (has_opt_pool) node_pool_free(&opt_pool);
     return c.ok;
 }

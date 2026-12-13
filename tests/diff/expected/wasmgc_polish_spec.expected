@@ -1,0 +1,10 @@
+direct_nonfinal	14	7
+lenient_lnum	1
+lenient_lnum_exact	1	true	true
+leaf_inline 5.176733
+mixed_hoist 9 166.500 6.000 integer
+mixed_int_edge	12	true	99	3
+sort_py	2	4	3	10
+nested_fv 0.005140 -0.114373 -0.154614
+nested_fv_alias 1.010000 0.500000
+ro_tarr 7.50

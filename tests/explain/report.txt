@@ -13,7 +13,7 @@ tests/explain/report.lua:16: 3. nil-start: `best` is declared without a value, s
     fix: give it a number where it is declared
 
 operations: 60.0% typed (6 typed, 3 checked, 1 generic)
-calls: 50.0% direct (2 direct, 2 indirect)
+calls: 33.3% direct (1 direct, 2 indirect)
 table reads: 5 by constant key, 1 by integer key, 0 by computed key
 global lookups: 2, 1 in loops
 tree-shaking: on: the program names every builtin it can reach, so 54 of 96 are left out

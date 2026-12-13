@@ -849,9 +849,10 @@ const LuaFunc *direct_call_target(CG *c, const Expr *e) {
     const LuaFunc *K = bound_target(c, e);
     if (!K) K = layout_target(c, e, &maybe_nil);
     if (!K || K->is_vararg || (int)call_argc(e) != K->n_params) return NULL;
-    /* a method call's receiver is one value whatever it is (`a:f():g()`) */
-    for (size_t i = e->kind == EXPR_METHOD_CALL ? 1 : 0; i < call_argc(e); i++)
-        if (is_multival_tail(call_arg(e, i))) return NULL;
+    /* Only the final argument can expand to multiple values in Lua; earlier
+     * arguments are always adjusted to 1 value (and a method receiver is 1). */
+    size_t na = call_argc(e), first = e->kind == EXPR_METHOD_CALL ? 1 : 0;
+    if (na > first && is_multival_tail(call_arg(e, na - 1))) return NULL;
     return K;
 }
 
@@ -2172,6 +2173,7 @@ static void emit_index_expr(CG *c, const Expr *e, int depth) {
     }
     if (c->opt_int && expr_is_int(c, e->as.index.key)) {
         ex_index(c, e, IDX_ARRAY);
+        if (emit_hoist_any_read(c, e, depth)) return;
         int n = emit_ix_get_open(c, depth);
         emit_expr(c, e->as.index.table, depth + 1);
         emit_int_expr(c, e->as.index.key, depth + 1);

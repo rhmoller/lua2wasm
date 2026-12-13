@@ -306,6 +306,7 @@ typedef struct {
     int n_spec_locals;         /* $svf<k> / $svi<k> declared in the current function (spec_caches) */
     int n_hoist_locals;        /* $hfa<k> / $hia<k> / $hal<k> declared in the current function */
     unsigned char *float_pure; /* by func_idx: fn_float_pure's answers (1 yes, 2 no, 3 in progress) */
+    unsigned char *inlined_fn; /* by func_idx: 1 when ast_inline_pass inlined at least one call to it */
     /* Int boxes (analysis.c, compute_ibox): captured locals held in an $IBox,
      * by slot — ibox_fn[func_idx] for a function, ibox_main for the main
      * chunk. NULL until computed (signature inference runs without them). */
@@ -325,6 +326,7 @@ typedef struct {
      * floats; NULL otherwise. fv_abort: something in it couldn't be. */
     const unsigned char *fview;
     int fv_abort;
+    int fv_for_depth;
     SlotWhy *why_target;
     const SlotWhy *cur_why_int, *cur_why_float, *cur_why_maybe;
     /* A forced tree-shake of a program that can reach builtins by name:
@@ -709,16 +711,18 @@ enum { HOIST_MAX = 8 };
 typedef struct {
     VarKind vkind;      /* VAR_LOCAL or VAR_UPVAL */
     int vidx;           /* local slot or upval index */
-    int akind;          /* 1 = AK_FLOAT ($FArr), 2 = AK_INT ($I64Arr) */
+    int akind;          /* 1 = AK_FLOAT ($FArr), 2 = AK_INT ($I64Arr), 3 = AK_MIXED float ($TArr+$FArr), 4 = AK_MIXED int ($TArr), 5 = read-only anyref ($TArr) */
     int per_iter;       /* 0 = hoisted at loop entry; 1 = hoisted at top-level STMT_LOCAL in body */
     const Stmt *decl;   /* for per_iter: the STMT_LOCAL binding vidx */
     const Expr *sample; /* representative VAR expr for layout_may_alias */
     int min_alen;       /* > 0 when all accesses use constant keys 1..min_alen */
     int counter_ok;     /* 1 when numeric for counter with const step and all keys == counter */
+    int counter_slot;   /* counter local slot for counter_ok */
     int counter_sign;   /* +1 or -1 for counter_ok */
     int has_dyn_store;  /* 1 when a store uses dynamic bounds check + $hal=0 invalidation */
-    int slot;           /* 0..HOIST_MAX-1 ($hfa/$hia/$hal index) */
+    int slot;           /* 0..HOIST_MAX-1 ($hfa/$hia/$hta/$hal index) */
     int active;         /* 1 once its hoist guard has been emitted */
+    int inherited;      /* 1 when inherited from an enclosing SpecLoop */
 } HoistArr;
 
 /* A restartable float version's speculated element and LK_NUM field reads (stmt.c). */
@@ -735,6 +739,7 @@ typedef struct SpecLoop {
                               * fetched it into (spec_caches), or -1 */
     int *seq;                /* [n_reads]: the statement it is in (preorder) */
     int n_reads;
+    int n_caches;
     HoistArr hoists[HOIST_MAX];
     int n_hoists;
     int counter_slot;     /* for STMT_FOR_NUM: counter local slot, else -1 */
@@ -747,6 +752,7 @@ int spec_read(const CG *c, const Expr *e); /* its kind (FV_FLOAT / FV_INT), else
 /* A function a float version of a loop may call (analysis.c). */
 int fn_float_pure(CG *c, const LuaFunc *fn);
 void emit_spec_read(CG *c, const Expr *e, int depth);
+int emit_hoist_any_read(CG *c, const Expr *e, int depth);
 const char *binop_event(BinOp op); /* "__add", ...; NULL for and / or */
 /* `#x` that can't call __len (x always a string, or a table that never has
  * a metatable): its result is the raw length, an integer. */
@@ -789,6 +795,7 @@ int layout_fn_readonly(const CG *c, const LuaFunc *fn);
 int layout_is_table_only(const CG *c, const Expr *e);
 int layout_expr_is_layout(const CG *c, const Expr *e);
 int layout_fn_uses_layout(const CG *c, int fn_idx);
+int layout_fn_reachable(const CG *c, int fn_idx);
 int layout_meta_plain(const CG *c, const Expr *mt);
 int layout_expr_non_nil(const CG *c, const Expr *e);
 /* Stage 4 AST optimization passes (inline.c): clone into a private NodePool,

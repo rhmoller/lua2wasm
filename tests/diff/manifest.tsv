@@ -209,3 +209,4 @@ pass	direct_clone_num	numeric direct-entry cloning for mixed int/float calls, me
 pass	inline_sroa_spec	Stage 4 AOT inlining, SROA, subclass ctor folding, 1-hop float func, and speculated LK_NUM reads
 pass	slim_record_spec	Stage 4.3 slim sealed $LuaRecord layouts and unsealing soundness boundaries
 pass	typed_map_spec	Stage 5 specialized $IMap and dense $SMap hash tables and Lua 5.5 semantics
+pass	wasmgc_polish_spec	WasmGC polish: non-final direct calls, lenient LK_NUM, AK_MIXED/RO-TArr hoisting, nested float versions, leaf inlining
