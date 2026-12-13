@@ -245,6 +245,9 @@
       (i32.const 7) (i32.const 0) (i32.const 0)
       (array.new $TArr (ref.null any) (i32.const 64))
       (array.new $ShapeArr (ref.null $Shape) (i32.const 64))))
+  ;; Empty arrays shared by $IMap / $SMap's $Shape header ($n = 0, $mask = 0).
+  (global $g_empty_tarr (ref $TArr) (array.new_fixed $TArr 0))
+  (global $g_empty_iarr (ref $IArr) (array.new $IArr (i32.const 0) (i32.const 1)))
   ;; A table whose hash part reaches this many keys gets a private shape:
   ;; it is a dictionary, not a record.
   (global $shape_share_max i32 (i32.const 32))
@@ -258,6 +261,19 @@
       (ref.null $LuaTable)
       (local.get $id)
       (ref.null $TArr) (i32.const 0)   ;; $arr, $alen
+      (ref.null $FArr) (ref.null $FArr)
+      (i32.const 0) (ref.null $I64Arr)))
+  ;; Empty string-keyed dictionary constructor (birth hint from layout.c):
+  ;; starts directly in $SMap ($own = 3, vkind = VK_EMPTY), skipping 32 shapes.
+  (func $tab_new_smap (result (ref $LuaTable))
+    (local $id i32)
+    (local.set $id (global.get $g_next_table_id))
+    (global.set $g_next_table_id (i32.add (local.get $id) (i32.const 1)))
+    (struct.new $LuaTable
+      (call $smap_new (i32.const 8) (i32.const 4)) (ref.null $TArr) (i32.const 3)
+      (ref.null $LuaTable)
+      (local.get $id)
+      (ref.null $TArr) (i32.const 0)
       (ref.null $FArr) (ref.null $FArr)
       (i32.const 0) (ref.null $I64Arr)))
   ;; Positional list constructors of all-float or all-int values: born dense.
@@ -811,7 +827,25 @@
   ;; Hash-part raw lookup: position in keys[] (>=0) or nil. The array part is
   ;; handled by the $tab_get_raw dispatcher below.
   (func $tab_get_hash (param $t (ref $LuaTable)) (param $k anyref) (result anyref)
-    (local $i i32) (local $vals (ref null $TArr))
+    (local $i i32) (local $hk i32) (local $val i64) (local $ok i32) (local $sk (ref $LuaString))
+    (local.set $hk (struct.get $LuaTable $own (local.get $t)))
+    (if (i32.eq (local.get $hk) (i32.const 2))
+      (then
+        (call $as_arr_key (local.get $k))
+        (local.set $ok)
+        (local.set $val)
+        (if (local.get $ok)
+          (then (return_call $imap_get (ref.cast (ref $IMap) (struct.get $LuaTable $shape (local.get $t)))
+                                       (local.get $val))))
+        (return (ref.null any))))
+    (if (i32.eq (local.get $hk) (i32.const 3))
+      (then
+        (if (ref.test (ref $LuaString) (local.get $k))
+          (then
+            (local.set $sk (ref.cast (ref $LuaString) (local.get $k)))
+            (return_call $smap_get_h (ref.cast (ref $SMap) (struct.get $LuaTable $shape (local.get $t)))
+                                     (local.get $sk) (call $str_hash (local.get $sk)))))
+        (return (ref.null any))))
     (local.set $i (call $tab_find (local.get $t) (local.get $k)))
     (if (i32.lt_s (local.get $i) (i32.const 0)) (then (return (ref.null any))))
     (call $hval (local.get $t) (local.get $i)))
@@ -912,27 +946,48 @@
 
   ;; Raw lookup `t[k]` (no metamethods): array part fast path, else hash part.
   (func $tab_get_raw (param $t (ref $LuaTable)) (param $k anyref) (result anyref)
-    (local $val i64) (local $ok i32) (local $alen i32)
+    (local $val i64) (local $ok i32) (local $alen i32) (local $hk i32) (local $sk (ref $LuaString))
+    (local.set $hk (struct.get $LuaTable $own (local.get $t)))
     ;; String keys (field access, the common case) never live in the array
     ;; part: skip the numeric-key normalization and go straight to the hash.
     (if (ref.test (ref $LuaString) (local.get $k))
-      (then (return (call $tab_get_hash (local.get $t) (local.get $k)))))
+      (then
+        (if (i32.eq (local.get $hk) (i32.const 3))
+          (then
+            (local.set $sk (ref.cast (ref $LuaString) (local.get $k)))
+            (return_call $smap_get_h (ref.cast (ref $SMap) (struct.get $LuaTable $shape (local.get $t)))
+                                     (local.get $sk) (call $str_hash (local.get $sk)))))
+        (if (i32.eq (local.get $hk) (i32.const 2)) (then (return (ref.null any))))
+        (return (call $tab_get_hash (local.get $t) (local.get $k)))))
     (local.set $alen (struct.get $LuaTable $alen (local.get $t)))
-    (call $as_arr_key (local.get $k))
-    (local.set $ok)
-    (local.set $val)
-    (if (i32.and (local.get $ok)
-                 (i32.and (i64.ge_s (local.get $val) (i64.const 1))
-                          (i64.le_s (local.get $val) (i64.extend_i32_s (local.get $alen)))))
-      (then (return (call $arr_get_val (local.get $t)
-        (i32.wrap_i64 (i64.sub (local.get $val) (i64.const 1)))))))
+    (if (i32.or (local.get $alen) (i32.eq (local.get $hk) (i32.const 2)))
+      (then
+        (call $as_arr_key (local.get $k))
+        (local.set $ok)
+        (local.set $val)
+        (if (local.get $ok)
+          (then
+            (if (i32.and (i64.ge_s (local.get $val) (i64.const 1))
+                         (i64.le_s (local.get $val) (i64.extend_i32_s (local.get $alen))))
+              (then (return (call $arr_get_val (local.get $t)
+                (i32.wrap_i64 (i64.sub (local.get $val) (i64.const 1)))))))
+            (if (i32.eq (local.get $hk) (i32.const 2))
+              (then (return_call $imap_get (ref.cast (ref $IMap) (struct.get $LuaTable $shape (local.get $t)))
+                                           (local.get $val))))))
+        (if (i32.eq (local.get $hk) (i32.const 2)) (then (return (ref.null any))))))
+    (if (i32.eq (local.get $hk) (i32.const 3)) (then (return (ref.null any))))
     (call $tab_get_hash (local.get $t) (local.get $k)))
 
   ;; Raw hash-part read of a string key whose hash is $full (no array part —
   ;; strings never live there — and no __index), through the
   ;; string-specialized probe. A deleted entry reads as nil like any miss.
   (func $tab_get_str_h (param $t (ref $LuaTable)) (param $k (ref $LuaString)) (param $full i32) (result anyref)
-    (local $i i32)
+    (local $i i32) (local $hk i32)
+    (local.set $hk (struct.get $LuaTable $own (local.get $t)))
+    (if (i32.eq (local.get $hk) (i32.const 3))
+      (then (return_call $smap_get_h (ref.cast (ref $SMap) (struct.get $LuaTable $shape (local.get $t)))
+                                     (local.get $k) (local.get $full))))
+    (if (i32.eq (local.get $hk) (i32.const 2)) (then (return (ref.null any))))
     (local.set $i (call $tab_find_str (local.get $t) (local.get $k) (local.get $full)))
     (if (i32.lt_s (local.get $i) (i32.const 0)) (then (return (ref.null any))))
     (call $hval (local.get $t) (local.get $i)))
@@ -1017,7 +1072,8 @@
     (if (i64.eq (local.get $val) (i64.add (i64.extend_i32_s (local.get $alen)) (i64.const 1)))
       (then
         (if (i32.and (i32.lt_s (local.get $alen) (global.get $arr_max))
-                     (i32.eqz (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t)))))
+                     (i32.and (i32.eqz (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))))
+                              (i32.ne (struct.get $LuaTable $own (local.get $t)) (i32.const 2))))
           (then
             (if (i32.or (i32.eq (local.get $ak) (i32.const 1))
                         (i32.and (i32.eqz (local.get $alen))
@@ -1054,7 +1110,8 @@
     (if (i64.eq (local.get $val) (i64.add (i64.extend_i32_s (local.get $alen)) (i64.const 1)))
       (then
         (if (i32.and (i32.lt_s (local.get $alen) (global.get $arr_max))
-                     (i32.eqz (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t)))))
+                     (i32.and (i32.eqz (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))))
+                              (i32.ne (struct.get $LuaTable $own (local.get $t)) (i32.const 2))))
           (then
             (if (i32.or (i32.eq (local.get $ak) (i32.const 2))
                         (i32.and (i32.eqz (local.get $alen))
@@ -1084,13 +1141,18 @@
     ;; A key the hash part holds (say, after $tab_demote moved it there) is
     ;; updated in place: moving it would leave a second copy behind, and a
     ;; traversal that updates fields as it goes would lose its place.
+    (if (i32.eq (struct.get $LuaTable $own (local.get $t)) (i32.const 2))
+      (then (if (call $imap_has (ref.cast (ref $IMap) (struct.get $LuaTable $shape (local.get $t)))
+                  (i64.add (i64.extend_i32_s (local.get $alen)) (i64.const 1)))
+        (then (return (i32.const 0))))))
     (if (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t)))
       (then (if (i32.eqz (ref.is_null (call $tab_get_hash (local.get $t)
                   (call $make_int (i64.add (i64.extend_i32_s (local.get $alen)) (i64.const 1))))))
         (then (return (i32.const 0))))))
     (local.set $ak (struct.get $LuaTable $akind (local.get $t)))
-    ;; Dense birth / in-kind append when hash part is empty.
-    (if (i32.eqz (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))))
+    ;; Dense birth / in-kind append when hash part has no integer keys.
+    (if (i32.and (i32.eqz (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))))
+                 (i32.ne (struct.get $LuaTable $own (local.get $t)) (i32.const 2)))
       (then
         (if (i32.or (i32.eq (local.get $ak) (i32.const 1))
                     (i32.and (i32.eqz (local.get $alen))
@@ -1132,8 +1194,9 @@
       (local.get $alen) (local.get $v))
     (local.set $alen (i32.add (local.get $alen) (i32.const 1)))
     (struct.set $LuaTable $alen (local.get $t) (local.get $alen))
-    ;; nothing to absorb when the hash part has no keys
-    (if (i32.eqz (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))))
+    ;; nothing to absorb when the hash part has no integer keys
+    (if (i32.and (i32.eqz (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))))
+                 (i32.ne (struct.get $LuaTable $own (local.get $t)) (i32.const 2)))
       (then (return (i32.const 1))))
     (loop $mig
       (local.set $hv (if (result anyref) (i32.lt_s (local.get $alen) (global.get $arr_max))
@@ -1161,6 +1224,7 @@
     (local $a (ref null $TArr))
     (if (struct.get $LuaTable $akind (local.get $t)) (then (return (i32.const 1))))
     (if (i32.eqz (ref.is_null (struct.get $LuaTable $meta (local.get $t)))) (then (return (i32.const 1))))
+    (if (i32.eq (struct.get $LuaTable $own (local.get $t)) (i32.const 2)) (then (return (i32.const 1))))
     (if (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))) (then (return (i32.const 1))))
     (local.set $a (struct.get $LuaTable $arr (local.get $t)))
     (if (ref.is_null (local.get $a)) (then (return (i32.const 1))))
@@ -1197,13 +1261,17 @@
   ;; `t[k] = v` raw set (no metamethods; that is $lua_tabset): array fast path or
   ;; hash part.
   (func $tab_set (param $t (ref $LuaTable)) (param $k anyref) (param $v anyref)
-    (local $val i64) (local $ok i32)
-    ;; The single raw-set chokepoint: reject a nil or NaN key (Lua §3.4.4),
-    ;; matching rawset, so t[nil]=v / t[0/0]=v and {[nil]=v} all raise rather
-    ;; than silently store. (A nil VALUE — deletion — is fine; this guards $k.)
-    ;; String keys need none of the checks below and never hit the array part.
+    (local $val i64) (local $ok i32) (local $hk i32) (local $sk (ref $LuaString))
     (if (ref.test (ref $LuaString) (local.get $k))
-      (then (call $tab_set_hash (local.get $t) (local.get $k) (local.get $v)) (return)))
+      (then
+        (if (i32.eq (struct.get $LuaTable $own (local.get $t)) (i32.const 3))
+          (then
+            (local.set $sk (ref.cast (ref $LuaString) (local.get $k)))
+            (call $smap_set_h (ref.cast (ref $SMap) (struct.get $LuaTable $shape (local.get $t)))
+                              (local.get $sk) (call $str_hash (local.get $sk)) (local.get $v))
+            (return)))
+        (call $tab_set_hash (local.get $t) (local.get $k) (local.get $v))
+        (return)))
     (if (ref.is_null (local.get $k))
       (then (call $throw_lit (i32.const 224) (i32.const 18))))   ;; "table index is nil"
     (if (call $is_float (local.get $k))
@@ -1212,40 +1280,100 @@
     (call $as_arr_key (local.get $k))
     (local.set $ok)
     (local.set $val)
-    ;; A key with an exact integer value — an integer, or an integral float in
-    ;; i64 range — is normalized to an integer key (Lua §3.4.3): t[3.0] and t[3]
-    ;; address the same entry, and iteration must report the key as an integer.
-    ;; The array part is integer-indexed already; for the hash part re-box the
-    ;; value with $make_int so a stored integral-float key isn't kept as a float.
     (if (local.get $ok)
       (then
         (if (call $tab_set_arr (local.get $t) (local.get $val) (local.get $v))
           (then (return)))
+        (local.set $hk (struct.get $LuaTable $own (local.get $t)))
+        (if (i32.eq (local.get $hk) (i32.const 2))
+          (then
+            (call $imap_set (ref.cast (ref $IMap) (struct.get $LuaTable $shape (local.get $t)))
+                            (local.get $val) (local.get $v))
+            (return)))
+        (if (i32.and (i32.eqz (local.get $hk))
+                     (i32.eqz (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t)))))
+          (then
+            (if (ref.is_null (local.get $v)) (then (return)))
+            (call $imap_set (call $tab_ensure_imap (local.get $t) (i32.const 4)) (local.get $val) (local.get $v))
+            (return)))
+        (if (i32.eq (local.get $hk) (i32.const 3))
+          (then
+            (if (ref.is_null (local.get $v)) (then (return)))
+            (call $smap_demote (local.get $t))))
         (call $tab_set_hash (local.get $t) (call $make_int (local.get $val)) (local.get $v))
         (return)))
     (call $tab_set_hash (local.get $t) (local.get $k) (local.get $v)))
 
   ;; Raw set with an already-unboxed integer key (skips $as_arr_key, and the key
-  ;; make_int unless the value spills to the hash part). Used by codegen.
+  ;; make_int unless the value spills to the $Shape hash part). Used by codegen.
   (func $tab_set_ik (param $t (ref $LuaTable)) (param $k i64) (param $v anyref)
+    (local $hk i32)
     (if (call $tab_set_arr (local.get $t) (local.get $k) (local.get $v))
       (then (return)))
+    (local.set $hk (struct.get $LuaTable $own (local.get $t)))
+    (if (i32.eq (local.get $hk) (i32.const 2))
+      (then
+        (call $imap_set (ref.cast (ref $IMap) (struct.get $LuaTable $shape (local.get $t)))
+                        (local.get $k) (local.get $v))
+        (return)))
+    (if (i32.and (i32.eqz (local.get $hk))
+                 (i32.eqz (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t)))))
+      (then
+        (if (ref.is_null (local.get $v)) (then (return)))
+        (call $imap_set (call $tab_ensure_imap (local.get $t) (i32.const 4)) (local.get $k) (local.get $v))
+        (return)))
+    (if (i32.eq (local.get $hk) (i32.const 3))
+      (then
+        (if (ref.is_null (local.get $v)) (then (return)))
+        (call $smap_demote (local.get $t))))
     (call $tab_set_hash (local.get $t) (call $make_int (local.get $k)) (local.get $v)))
 
   ;; --- unboxed float stores (codegen entry points) ---
   ;; Store f64 under a string key with known hash: present -> mark + fvals;
   ;; absent -> insert the marker, then fill fvals at the new index.
   (func $tab_set_f_hash_str (param $t (ref $LuaTable)) (param $k (ref $LuaString)) (param $full i32) (param $f f64)
-    (local $i i32)
+    (local $i i32) (local $hk i32)
+    (local.set $hk (struct.get $LuaTable $own (local.get $t)))
+    (if (i32.eq (local.get $hk) (i32.const 3))
+      (then
+        (call $smap_set_f_h (ref.cast (ref $SMap) (struct.get $LuaTable $shape (local.get $t)))
+                            (local.get $k) (local.get $full) (local.get $f))
+        (return)))
+    (if (i32.eq (local.get $hk) (i32.const 2)) (then (call $imap_demote (local.get $t))))
     (local.set $i (call $tab_find_str (local.get $t) (local.get $k) (local.get $full)))
     (if (i32.lt_s (local.get $i) (i32.const 0))
       (then
         (call $tab_insert_new (local.get $t) (local.get $k) (global.get $g_fmark) (local.get $full))
+        (if (i32.eq (struct.get $LuaTable $own (local.get $t)) (i32.const 3))
+          (then
+            (call $smap_set_f_h (ref.cast (ref $SMap) (struct.get $LuaTable $shape (local.get $t)))
+                                (local.get $k) (local.get $full) (local.get $f))
+            (return)))
         (local.set $i (i32.sub (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))) (i32.const 1))))
       (else (return_call $hset_f (local.get $t) (local.get $i) (local.get $f))))
     (array.set $FArr (call $fvals_ensure (local.get $t)) (local.get $i) (local.get $f)))
   (func $tab_set_f_hash (param $t (ref $LuaTable)) (param $k anyref) (param $f f64)
-    (local $i i32) (local $full i32)
+    (local $i i32) (local $full i32) (local $hk i32) (local $val i64) (local $ok i32) (local $sk (ref $LuaString))
+    (local.set $hk (struct.get $LuaTable $own (local.get $t)))
+    (if (i32.eq (local.get $hk) (i32.const 2))
+      (then
+        (call $as_arr_key (local.get $k))
+        (local.set $ok) (local.set $val)
+        (if (local.get $ok)
+          (then
+            (call $imap_set_f (ref.cast (ref $IMap) (struct.get $LuaTable $shape (local.get $t)))
+                              (local.get $val) (local.get $f))
+            (return)))
+        (call $imap_demote (local.get $t))))
+    (if (i32.eq (local.get $hk) (i32.const 3))
+      (then
+        (if (ref.test (ref $LuaString) (local.get $k))
+          (then
+            (local.set $sk (ref.cast (ref $LuaString) (local.get $k)))
+            (call $smap_set_f_h (ref.cast (ref $SMap) (struct.get $LuaTable $shape (local.get $t)))
+                                (local.get $sk) (call $str_hash (local.get $sk)) (local.get $f))
+            (return)))
+        (call $smap_demote (local.get $t))))
     (local.set $full (call $lua_hash (local.get $k)))
     (local.set $i (if (result i32) (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t)))
       (then (call $tab_index_lookup_h (local.get $t) (local.get $k) (local.get $full)))
@@ -1253,27 +1381,58 @@
     (if (i32.lt_s (local.get $i) (i32.const 0))
       (then
         (call $tab_insert_new (local.get $t) (local.get $k) (global.get $g_fmark) (local.get $full))
+        (if (i32.eq (struct.get $LuaTable $own (local.get $t)) (i32.const 3))
+          (then
+            (local.set $sk (ref.cast (ref $LuaString) (local.get $k)))
+            (call $smap_set_f_h (ref.cast (ref $SMap) (struct.get $LuaTable $shape (local.get $t)))
+                                (local.get $sk) (local.get $full) (local.get $f))
+            (return)))
         (local.set $i (i32.sub (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))) (i32.const 1))))
       (else (return_call $hset_f (local.get $t) (local.get $i) (local.get $f))))
     (array.set $FArr (call $fvals_ensure (local.get $t)) (local.get $i) (local.get $f)))
 
 
   (func $tab_set_hash (param $t (ref $LuaTable)) (param $k anyref) (param $v anyref)
-    (local $i i32) (local $full i32)
+    (local $i i32) (local $full i32) (local $hk i32) (local $val i64) (local $ok i32) (local $sk (ref $LuaString))
+    (local.set $hk (struct.get $LuaTable $own (local.get $t)))
+    (if (i32.eq (local.get $hk) (i32.const 2))
+      (then
+        (call $as_arr_key (local.get $k))
+        (local.set $ok) (local.set $val)
+        (if (local.get $ok)
+          (then
+            (call $imap_set (ref.cast (ref $IMap) (struct.get $LuaTable $shape (local.get $t)))
+                            (local.get $val) (local.get $v))
+            (return)))
+        (if (ref.is_null (local.get $v)) (then (return)))
+        (call $imap_demote (local.get $t))))
+    (if (i32.eq (local.get $hk) (i32.const 3))
+      (then
+        (if (ref.test (ref $LuaString) (local.get $k))
+          (then
+            (local.set $sk (ref.cast (ref $LuaString) (local.get $k)))
+            (call $smap_set_h (ref.cast (ref $SMap) (struct.get $LuaTable $shape (local.get $t)))
+                              (local.get $sk) (call $str_hash (local.get $sk)) (local.get $v))
+            (return)))
+        (if (ref.is_null (local.get $v)) (then (return)))
+        (call $smap_demote (local.get $t))))
+    (if (i32.and (i32.eqz (local.get $hk))
+                 (i32.and (i32.eqz (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))))
+                          (i32.eqz (ref.test (ref $LuaString) (local.get $k)))))
+      (then
+        (call $as_arr_key (local.get $k))
+        (local.set $ok) (local.set $val)
+        (if (local.get $ok)
+          (then
+            (if (ref.is_null (local.get $v)) (then (return)))
+            (call $imap_set (call $tab_ensure_imap (local.get $t) (i32.const 4)) (local.get $val) (local.get $v))
+            (return)))))
     (local.set $full (call $lua_hash (local.get $k)))
     (local.set $i (if (result i32) (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t)))
       (then (call $tab_index_lookup_h (local.get $t) (local.get $k) (local.get $full)))
       (else (i32.const -1))))
     (if (i32.ge_s (local.get $i) (i32.const 0))
       (then
-        ;; Existing slot: update in place, or *lazily* delete. We keep the
-        ;; key in keys[] and only clear vals[$i] to nil (Lua never stores a
-        ;; nil value, so "vals[i] == nil" is exactly "entry i is deleted").
-        ;; This leaves the entry findable, so next() can resume from a key
-        ;; that was removed mid-traversal — the common `for k in pairs(t) do
-        ;; t[k] = nil end` idiom — instead of seeing it as an invalid key.
-        ;; Dead entries are reclaimed by $tab_index_rebuild on the next
-        ;; index growth, keeping churn bounded.
         (call $hset (local.get $t) (local.get $i) (local.get $v))
         (return)))
     ;; not found: nil value is a no-op; else append a new entry.
@@ -1282,7 +1441,17 @@
 
   ;; String-key store with a known hash: the constant-key setter's path.
   (func $tab_set_hash_str (param $t (ref $LuaTable)) (param $k (ref $LuaString)) (param $full i32) (param $v anyref)
-    (local $i i32)
+    (local $i i32) (local $hk i32)
+    (local.set $hk (struct.get $LuaTable $own (local.get $t)))
+    (if (i32.eq (local.get $hk) (i32.const 3))
+      (then
+        (call $smap_set_h (ref.cast (ref $SMap) (struct.get $LuaTable $shape (local.get $t)))
+                          (local.get $k) (local.get $full) (local.get $v))
+        (return)))
+    (if (i32.eq (local.get $hk) (i32.const 2))
+      (then
+        (if (ref.is_null (local.get $v)) (then (return)))
+        (call $imap_demote (local.get $t))))
     (local.set $i (call $tab_find_str (local.get $t) (local.get $k) (local.get $full)))
     (if (i32.ge_s (local.get $i) (i32.const 0))
       (then
@@ -1300,19 +1469,28 @@
       (then
         ;; Shared shape: move to the child shape that adds $k, keeping the
         ;; layout shareable — unless the table is turning into a dictionary
-        ;; (a non-string key, or too many keys): that gets a private shape.
-        (if (i32.and (ref.test (ref $LuaString) (local.get $k))
-                     (i32.lt_s (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t)))
-                               (global.get $shape_share_max)))
+        ;; (a non-string key, or too many keys): promote non-layout string dicts
+        ;; to $SMap, or give others a private shape.
+        (if (ref.test (ref $LuaString) (local.get $k))
           (then
-            (local.set $sh (call $shape_child (struct.get $LuaTable $shape (local.get $t))
-                             (ref.cast (ref $LuaString) (local.get $k)) (local.get $full)))
-            (local.set $n (struct.get $Shape $n (local.get $sh)))
-            (call $vals_reserve (local.get $t) (local.get $n))
-            (struct.set $LuaTable $shape (local.get $t) (local.get $sh))
-            (array.set $TArr (ref.as_non_null (struct.get $LuaTable $vals (local.get $t)))
-              (i32.sub (local.get $n) (i32.const 1)) (local.get $v))
-            (return)))
+            (if (i32.lt_s (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t)))
+                          (global.get $shape_share_max))
+              (then
+                (local.set $sh (call $shape_child (struct.get $LuaTable $shape (local.get $t))
+                                 (ref.cast (ref $LuaString) (local.get $k)) (local.get $full)))
+                (local.set $n (struct.get $Shape $n (local.get $sh)))
+                (call $vals_reserve (local.get $t) (local.get $n))
+                (struct.set $LuaTable $shape (local.get $t) (local.get $sh))
+                (array.set $TArr (ref.as_non_null (struct.get $LuaTable $vals (local.get $t)))
+                  (i32.sub (local.get $n) (i32.const 1)) (local.get $v))
+                (return)))
+            (if (i32.and (i32.eqz (ref.test (ref $LuaLayout) (local.get $t)))
+                         (i32.eqz (ref.test (ref $FMark) (local.get $v))))
+              (then
+                (call $smap_promote_from_shape (local.get $t))
+                (call $smap_set_h (ref.cast (ref $SMap) (struct.get $LuaTable $shape (local.get $t)))
+                                  (ref.cast (ref $LuaString) (local.get $k)) (local.get $full) (local.get $v))
+                (return)))))
         (call $tab_own (local.get $t))))
     (call $tab_insert_owned (local.get $t) (local.get $k) (local.get $v) (local.get $full)))
 
@@ -1398,8 +1576,9 @@
     (local $i i32) (local $alen i32)
     (local.set $alen (struct.get $LuaTable $alen (local.get $t)))
     ;; Common case: the sequence lives entirely in the array part — always so
-    ;; when the hash part has no keys.
-    (if (i32.eqz (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))))
+    ;; when the hash part has no integer keys.
+    (if (i32.and (i32.eqz (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))))
+                 (i32.ne (struct.get $LuaTable $own (local.get $t)) (i32.const 2)))
       (then (return (local.get $alen))))
     (if (ref.is_null (call $tab_get_hash (local.get $t)
           (call $make_int (i64.extend_i32_s (i32.add (local.get $alen) (i32.const 1))))))

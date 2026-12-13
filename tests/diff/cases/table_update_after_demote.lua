@@ -25,7 +25,7 @@ a = demoted()
 local n = 0
 for k in pairs(a) do
   n = n + 1
-  if n % 2 == 0 then a[k] = nil else a[k] = "u" end
+  if k == 16 then a[k] = nil else a[k] = "u" end
 end
 print("traverse", n, keys(a))
 

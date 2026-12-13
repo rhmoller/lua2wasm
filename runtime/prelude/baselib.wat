@@ -400,11 +400,13 @@
   (func $builtin_next (type $LuaFn)
     (param $self (ref $LuaClosure)) (param $args (ref $ArgArr)) (result (ref $ArgArr))
     (local $t (ref $LuaTable)) (local $k anyref)
-    (local $idx i32) (local $n i32) (local $alen i32)
+    (local $idx i32) (local $n i32) (local $alen i32) (local $hk i32)
     (local $val i64) (local $ok i32) (local $vals (ref null $TArr))
+    (local $im (ref null $IMap)) (local $sm (ref null $SMap)) (local $st (ref null $LuaArr))
     (local.set $t (call $arg_table (call $args_at (local.get $args) (i32.const 0))))
     (local.set $k (call $args_at (local.get $args) (i32.const 1)))
     (local.set $alen (struct.get $LuaTable $alen (local.get $t)))
+    (local.set $hk (struct.get $LuaTable $own (local.get $t)))
     ;; Iterate the array part (keys 1..alen, skipping holes) first, then the
     ;; hash part. Each "go to hash" path sets $idx to the hash start position
     ;; and falls out.
@@ -424,12 +426,32 @@
             ;; exhausted. Like reference Lua, any key within the array part's
             ;; size is a valid position.
             (if (i64.le_s (local.get $val) (i64.extend_i32_s (call $arr_cap (local.get $t))))
-              (then (if (i32.lt_s (call $tab_find (local.get $t) (local.get $k)) (i32.const 0))
-                (then (local.set $idx (i32.const 0)) (br $hash_phase)))))))
+              (then
+                (if (i32.eq (local.get $hk) (i32.const 3))
+                  (then (local.set $idx (i32.const 0)) (br $hash_phase)))
+                (if (i32.eq (local.get $hk) (i32.const 2))
+                  (then (if (i32.lt_s (call $imap_find_for_next
+                          (ref.cast (ref $IMap) (struct.get $LuaTable $shape (local.get $t))) (local.get $val)) (i32.const 0))
+                    (then (local.set $idx (i32.const 0)) (br $hash_phase))))
+                  (else (if (i32.lt_s (call $tab_find (local.get $t) (local.get $k)) (i32.const 0))
+                    (then (local.set $idx (i32.const 0)) (br $hash_phase)))))))))
         ;; $k is a hash-part key. A key that was never inserted is invalid for
         ;; next() — raise rather than silently restarting iteration from the
         ;; first hash entry (reference luaH_next).
-        (local.set $idx (call $tab_find (local.get $t) (local.get $k)))
+        (if (i32.eq (local.get $hk) (i32.const 2))
+          (then
+            (if (i32.eqz (local.get $ok))
+              (then (call $throw_lit (i32.const 947) (i32.const 21))))   ;; "invalid key to 'next'"
+            (local.set $idx (call $imap_find_for_next
+              (ref.cast (ref $IMap) (struct.get $LuaTable $shape (local.get $t))) (local.get $val))))
+          (else (if (i32.eq (local.get $hk) (i32.const 3))
+            (then
+              (if (i32.eqz (ref.test (ref $LuaString) (local.get $k)))
+                (then (call $throw_lit (i32.const 947) (i32.const 21))))
+              (local.set $idx (call $smap_find_for_next
+                (ref.cast (ref $SMap) (struct.get $LuaTable $shape (local.get $t)))
+                (ref.cast (ref $LuaString) (local.get $k)))))
+            (else (local.set $idx (call $tab_find (local.get $t) (local.get $k)))))))
         (if (i32.lt_s (local.get $idx) (i32.const 0))
           (then (call $throw_lit (i32.const 947) (i32.const 21))))   ;; "invalid key to 'next'"
         (local.set $idx (i32.add (local.get $idx) (i32.const 1)))
@@ -452,6 +474,38 @@
           (local.set $idx (i32.add (local.get $idx) (i32.const 1)))
           (br $scan)))
       (local.set $idx (i32.const 0)))
+    (if (i32.eq (local.get $hk) (i32.const 2))
+      (then
+        (local.set $im (ref.cast (ref $IMap) (struct.get $LuaTable $shape (local.get $t))))
+        (local.set $n (i32.add (struct.get $IMap $mmask (ref.as_non_null (local.get $im))) (i32.const 1)))
+        (local.set $st (struct.get $IMap $state (ref.as_non_null (local.get $im))))
+        (block $ifound (loop $iscan
+          (br_if $ifound (i32.ge_u (local.get $idx) (local.get $n)))
+          (br_if $ifound (i32.ge_u (array.get_u $LuaArr (ref.as_non_null (local.get $st)) (local.get $idx)) (i32.const 128)))
+          (local.set $idx (i32.add (local.get $idx) (i32.const 1)))
+          (br $iscan)))
+        (if (i32.ge_u (local.get $idx) (local.get $n))
+          (then (return (array.new_fixed $ArgArr 1 (ref.null any)))))
+        (return (array.new_fixed $ArgArr 2
+          (call $make_int (call $imap_key (ref.as_non_null (local.get $im)) (local.get $idx)))
+          (call $imap_val (ref.as_non_null (local.get $im)) (local.get $idx))))))
+    (if (i32.eq (local.get $hk) (i32.const 3))
+      (then
+        (local.set $sm (ref.cast (ref $SMap) (struct.get $LuaTable $shape (local.get $t))))
+        (local.set $n (struct.get $SMap $sn (ref.as_non_null (local.get $sm))))
+        (local.set $st (struct.get $SMap $dead (ref.as_non_null (local.get $sm))))
+        (if (i32.eqz (ref.is_null (local.get $st)))
+          (then
+            (block $sfound (loop $sscan
+              (br_if $sfound (i32.ge_u (local.get $idx) (local.get $n)))
+              (br_if $sfound (i32.eqz (array.get_u $LuaArr (ref.as_non_null (local.get $st)) (local.get $idx))))
+              (local.set $idx (i32.add (local.get $idx) (i32.const 1)))
+              (br $sscan)))))
+        (if (i32.ge_u (local.get $idx) (local.get $n))
+          (then (return (array.new_fixed $ArgArr 1 (ref.null any)))))
+        (return (array.new_fixed $ArgArr 2
+          (ref.as_non_null (array.get $StrCache (struct.get $SMap $mkeys (ref.as_non_null (local.get $sm))) (local.get $idx)))
+          (call $smap_val (ref.as_non_null (local.get $sm)) (local.get $idx))))))
     (local.set $n (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))))
     (local.set $vals (struct.get $LuaTable $vals (local.get $t)))
     ;; Skip lazily-deleted entries (value cleared to nil), so a key removed
@@ -496,7 +550,9 @@
   ;; (whose key lookup finds the position this carries): deleting fields
   ;; keeps positions, and adding one during a traversal is undefined in Lua.
   (func $next_step (param $t (ref $LuaTable)) (param $pos i64) (result i64 anyref anyref)
-    (local $i i32) (local $n i32) (local $vals (ref null $TArr)) (local $v anyref)
+    (local $i i32) (local $n i32) (local $vals (ref null $TArr)) (local $v anyref) (local $hk i32)
+    (local $im (ref null $IMap)) (local $sm (ref null $SMap)) (local $st (ref null $LuaArr))
+    (local $k32 i32) (local $v32 i32)
     (if (i64.ge_s (local.get $pos) (i64.const 0))
       (then
         (local.set $i (i32.wrap_i64 (local.get $pos)))
@@ -517,6 +573,60 @@
           (br $scan)))
         (local.set $pos (i64.const -1))))
     (local.set $i (i32.wrap_i64 (i64.sub (i64.const -1) (local.get $pos))))
+    (local.set $hk (struct.get $LuaTable $own (local.get $t)))
+    (if (i32.eq (local.get $hk) (i32.const 2))
+      (then
+        (local.set $im (ref.cast (ref $IMap) (struct.get $LuaTable $shape (local.get $t))))
+        (local.set $n (i32.add (struct.get $IMap $mmask (ref.as_non_null (local.get $im))) (i32.const 1)))
+        (local.set $st (struct.get $IMap $state (ref.as_non_null (local.get $im))))
+        (if (i32.and (i32.eqz (struct.get $IMap $k64 (ref.as_non_null (local.get $im))))
+                     (i32.eq (struct.get $IMap $vkind (ref.as_non_null (local.get $im))) (i32.const 5)))
+          (then
+            (block $idone32 (loop $iscan32
+              (br_if $idone32 (i32.ge_u (local.get $i) (local.get $n)))
+              (if (i32.ge_u (array.get_u $LuaArr (ref.as_non_null (local.get $st)) (local.get $i)) (i32.const 128))
+                (then
+                  (local.set $k32 (array.get $IArr (ref.as_non_null (struct.get $IMap $k32 (ref.as_non_null (local.get $im)))) (local.get $i)))
+                  (local.set $v32 (array.get $IArr (ref.as_non_null (struct.get $IMap $i32vals (ref.as_non_null (local.get $im)))) (local.get $i)))
+                  (return
+                    (i64.sub (i64.const -2) (i64.extend_i32_u (local.get $i)))
+                    (if (result anyref) (i32.le_u (i32.add (local.get $k32) (i32.const 1073741824)) (i32.const 2147483647))
+                      (then (ref.i31 (local.get $k32)))
+                      (else (struct.new $LuaInt (i64.extend_i32_s (local.get $k32)))))
+                    (if (result anyref) (i32.le_u (i32.add (local.get $v32) (i32.const 1073741824)) (i32.const 2147483647))
+                      (then (ref.i31 (local.get $v32)))
+                      (else (struct.new $LuaInt (i64.extend_i32_s (local.get $v32))))))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $iscan32)))
+            (return (i64.const 0) (ref.null any) (ref.null any))))
+        (block $idone (loop $iscan
+          (br_if $idone (i32.ge_u (local.get $i) (local.get $n)))
+          (if (i32.ge_u (array.get_u $LuaArr (ref.as_non_null (local.get $st)) (local.get $i)) (i32.const 128))
+            (then (return
+              (i64.sub (i64.const -2) (i64.extend_i32_u (local.get $i)))
+              (call $make_int (call $imap_key (ref.as_non_null (local.get $im)) (local.get $i)))
+              (call $imap_val (ref.as_non_null (local.get $im)) (local.get $i)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $iscan)))
+        (return (i64.const 0) (ref.null any) (ref.null any))))
+    (if (i32.eq (local.get $hk) (i32.const 3))
+      (then
+        (local.set $sm (ref.cast (ref $SMap) (struct.get $LuaTable $shape (local.get $t))))
+        (local.set $n (struct.get $SMap $sn (ref.as_non_null (local.get $sm))))
+        (local.set $st (struct.get $SMap $dead (ref.as_non_null (local.get $sm))))
+        (if (i32.eqz (ref.is_null (local.get $st)))
+          (then
+            (block $sdone (loop $sscan
+              (br_if $sdone (i32.ge_u (local.get $i) (local.get $n)))
+              (br_if $sdone (i32.eqz (array.get_u $LuaArr (ref.as_non_null (local.get $st)) (local.get $i))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $sscan)))))
+        (if (i32.lt_u (local.get $i) (local.get $n))
+          (then (return
+            (i64.sub (i64.const -2) (i64.extend_i32_u (local.get $i)))
+            (ref.as_non_null (array.get $StrCache (struct.get $SMap $mkeys (ref.as_non_null (local.get $sm))) (local.get $i)))
+            (call $smap_val (ref.as_non_null (local.get $sm)) (local.get $i)))))
+        (return (i64.const 0) (ref.null any) (ref.null any))))
     (local.set $n (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))))
     (local.set $vals (struct.get $LuaTable $vals (local.get $t)))
     (block $done (loop $scan

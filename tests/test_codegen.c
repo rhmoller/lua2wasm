@@ -667,6 +667,27 @@ static MunitResult test_slim_sealed_record(const MunitParameter params[], void *
     return MUNIT_OK;
 }
 
+/* Stage 5: Specialized $IMap and dense $SMap codegen hints and unboxed ops. */
+static MunitResult test_typed_maps(const MunitParameter params[], void *fixture) {
+    (void)params; (void)fixture;
+    char *m = main_func_wat("local s = {}\n"
+                            "for i = 1, 10 do s['k' .. i] = i end\n"
+                            "local sum = 0\n"
+                            "for i = 1, 10 do if s['k' .. i] then sum = sum + s['k' .. i] end end\n"
+                            "local t = {}\n"
+                            "for i = 1, 10 do t[i * 100] = i end\n"
+                            "for i = 1, 10 do if t[i * 100] then t[i * 100] = nil end end\n"
+                            "print(sum)\n");
+    munit_assert_not_null(strstr(m, "(call $tab_new_smap)"));
+    munit_assert_not_null(strstr(m, "(call $lua_tabset_i"));
+    munit_assert_not_null(strstr(m, "(call $lua_index_truthy"));
+    munit_assert_not_null(strstr(m, "(call $lua_index_cell"));
+    munit_assert_not_null(strstr(m, "(call $lua_index_ik_truthy"));
+    munit_assert_not_null(strstr(m, "(call $lua_tabset_ik_nil"));
+    free(m);
+    return MUNIT_OK;
+}
+
 static MunitTest tests[] = {
     { "/emits_expected",       test_emits_expected,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/boxed_fallback_o0",    test_emits_boxed_fallback_o0, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
@@ -689,6 +710,7 @@ static MunitTest tests[] = {
     { "/run_once_loops",       test_run_once_loops,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/inline_sroa",          test_inline_sroa,            NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/slim_sealed_record",   test_slim_sealed_record,     NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
+    { "/typed_maps",           test_typed_maps,             NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { NULL, NULL, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 };
 

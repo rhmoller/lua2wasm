@@ -404,7 +404,23 @@ static void emit_index_store_from(CG *c, const AssignTarget *tgt, const char *tb
         break;
     default: snprintf(store, sizeof store, "(call $lua_tabset %s %s %s)", tb, kc->b, box); break;
     }
-    if (!vc || kkind == SK_ANY) {
+    if (kkind == SK_ANY) {
+        if (!vc) {
+            emit_linef(c, depth, "%s\n", store);
+        } else if (vc->static_tag == TAG_INT) {
+            emit_linef(c, depth, "(call $lua_tabset_i %s %s %s)\n", tb, kc->b, vc->i);
+        } else if (vc->static_tag == TAG_FLOAT) {
+            emit_linef(c, depth, "(call $lua_tabset_f %s %s %s)\n", tb, kc->b, vc->f);
+        } else {
+            emit_linef(c, depth, "(if (i32.eq %s (i32.const 1))\n", vc->t);
+            emit_linef(c, depth + 1, "(then (call $lua_tabset_i %s %s %s))\n", tb, kc->b, vc->i);
+            emit_linef(c, depth + 1, "(else (if (i32.eq %s (i32.const 2))\n", vc->t);
+            emit_linef(c, depth + 2, "(then (call $lua_tabset_f %s %s %s))\n", tb, kc->b, vc->f);
+            emit_linef(c, depth + 2, "(else %s))))\n", store);
+        }
+        return;
+    }
+    if (!vc) {
         emit_linef(c, depth, "%s\n", store);
         return;
     }
@@ -497,8 +513,8 @@ static int emit_unboxed_index_store(CG *c, const AssignTarget *t, const Expr *v,
                  slot_is_maybe(c, key->as.var.idx);
     int klow = !kstr && !kint && !kmaybe && key->kind == EXPR_BINOP && maybe_arith_op(key->as.binop.op) &&
                expr_involves_maybe(c, key);
-    int lowers = store_value_lowers(c, v, kint || kmaybe || klow);
-    if (!(kstr || kint || kmaybe || klow)) return 0;
+    int kany = !(kstr || kint || kmaybe || klow);
+    int lowers = store_value_lowers(c, v, kint || kmaybe || klow || kany);
     if (!lowers && !klow) return 0;
     int k = mt_alloc(c, 3);
     MCell tc = mcell_tmp(k), kl = mcell_tmp(k + 1), vc = mcell_tmp(k + 2);
@@ -511,6 +527,10 @@ static int emit_unboxed_index_store(CG *c, const AssignTarget *t, const Expr *v,
         emit_line(c, depth, ")\n");
     } else if (klow) {
         emit_maybe_lower(c, key, &kl, depth);
+    } else if (kany) {
+        emit_linef(c, depth, "(local.set %s\n", kl.sb);
+        emit_expr(c, key, depth + 1);
+        emit_line(c, depth, ")\n");
     }
     if (lowers) {
         emit_store_value_cell(c, v, &vc, depth);
@@ -521,9 +541,10 @@ static int emit_unboxed_index_store(CG *c, const AssignTarget *t, const Expr *v,
     }
     char kb[160] = "";
     if (kstr) kstr_expr(c, key->as.s.bytes, key->as.s.len, kb, sizeof kb);
-    MCell kc = kmaybe ? mcell_slot(key->as.var.idx) : klow ? kl
-                                                           : tc;
+    MCell kc = kmaybe ? mcell_slot(key->as.var.idx) : (klow || kany) ? kl
+                                                                     : tc;
     emit_index_store_from(c, t, tc.b, kstr ? SK_STR : kint ? SK_INT
+                                                  : kany   ? SK_ANY
                                                            : SK_MAYBE,
                           kb, &kc, lowers ? &vc : NULL, vc.b, klow && key_is_append(key), depth);
     c->mt_depth = k;
@@ -639,6 +660,14 @@ static void emit_assign(CG *c, const Stmt *s, int depth) {
             emit_typed_slot_store(c, t->as.var.idx, s->as.assign.values[0], depth))
             return;
         if (t->kind == TGT_INDEX && emit_unboxed_index_store(c, t, s->as.assign.values[0], depth)) return;
+        if (t->kind == TGT_INDEX && c->opt_int && s->as.assign.values[0]->kind == EXPR_NIL &&
+            expr_is_int(c, t->as.index.key)) {
+            emit_line(c, depth, "(call $lua_tabset_ik_nil\n");
+            emit_expr(c, t->as.index.table, depth + 1);
+            emit_int_expr(c, t->as.index.key, depth + 1);
+            emit_line(c, depth, ")\n");
+            return;
+        }
         /* A lone call / `...` value supplies its first value (emit_expr takes
          * the call's single-value entry). */
         emit_target_open(c, t, depth);

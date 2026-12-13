@@ -266,6 +266,8 @@ void emit_len_cell(CG *c, const MCell *d, int depth) {
     emit_line(c, depth + 2, "(local.set $ix_tt (ref.cast (ref $LuaTable) (local.get $ix_t)))\n");
     emit_linef(c, depth + 2, "(br_if $ixs%d (i32.eqz (ref.is_null (struct.get $LuaTable $meta (local.get $ix_tt)))))\n",
                n);
+    emit_linef(c, depth + 2, "(br_if $ixs%d (i32.eq (struct.get $LuaTable $own (local.get $ix_tt)) (i32.const 2)))\n",
+               n);
     emit_linef(c, depth + 2, "(br_if $ixs%d (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $ix_tt))))\n",
                n);
     emit_linef(c, depth + 2, "(local.set %s (i64.extend_i32_u (struct.get $LuaTable $alen (local.get $ix_tt))))\n",

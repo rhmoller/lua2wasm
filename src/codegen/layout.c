@@ -4069,6 +4069,15 @@ int layout_of_ctor(const CG *c, const Expr *ctor) {
     return s < 0 ? -1 : L->a.site_layout[s];
 }
 
+int layout_is_smap_ctor(const CG *c, const Expr *ctor) {
+    const Layouts *L = c->lay;
+    if (!L || !L->analyzed || !ctor || ctor->as.table_ctor.n_entries != 0) return 0;
+    int s = pm_get(&L->a.ctors, ctor);
+    if (s < 0) return 0;
+    const Site *st = &L->a.sites[s];
+    return st->dynstr && st->n_fields == 0;
+}
+
 int layout_read(const CG *c, const Expr *e, int *lay, int *slot) {
     const Layouts *L = c->lay;
     if (!L || !L->analyzed || e->kind != EXPR_INDEX) return -1;

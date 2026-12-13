@@ -673,7 +673,8 @@ typedef struct {
 } LayoutDesc;
 void layout_analyze(CG *c, int closed, const TreeShakeEscape *esc);
 void layout_dump(CG *c);
-int layout_of_ctor(const CG *c, const Expr *ctor); /* the constructor's layout, or -1 */
+int layout_of_ctor(const CG *c, const Expr *ctor);      /* the constructor's layout, or -1 */
+int layout_is_smap_ctor(const CG *c, const Expr *ctor); /* empty {} with computed string keys -> $tab_new_smap */
 int layout_count(const CG *c);
 const LayoutDesc *layout_desc(const CG *c, int l);
 int layout_is_sealed(const CG *c, int l);

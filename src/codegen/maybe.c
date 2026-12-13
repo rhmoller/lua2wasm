@@ -440,6 +440,17 @@ void emit_maybe_lower(CG *c, const Expr *e, const MCell *d, int depth) {
             emit_linef(c, depth, "local.set %s\n", d->st);
             return;
         }
+        if (c->opt_int) {
+            emit_line(c, depth, "(call $lua_index_cell\n");
+            emit_expr(c, e->as.index.table, depth + 1);
+            emit_expr(c, key, depth + 1);
+            emit_linef(c, depth + 1, "(i32.const %d))\n", e->line);
+            emit_linef(c, depth, "local.set %s\n", d->sb);
+            emit_linef(c, depth, "local.set %s\n", d->sf);
+            emit_linef(c, depth, "local.set %s\n", d->si);
+            emit_linef(c, depth, "local.set %s\n", d->st);
+            return;
+        }
         break;
     }
     case EXPR_UNOP:

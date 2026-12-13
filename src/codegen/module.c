@@ -31,6 +31,8 @@ static const char PRELUDE[] = {
     ,
 #embed "prelude/tables.wat"
     ,
+#embed "prelude/maps.wat"
+    ,
 #embed "prelude/index.wat"
     ,
 #embed "prelude/control.wat"

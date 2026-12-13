@@ -509,6 +509,26 @@ void emit_truthy(CG *c, const Expr *e, int depth) {
         emit_cmp_i32(c, e, depth, k);
         return;
     }
+    if (c->opt_int && e->kind == EXPR_INDEX && frozen_builtin_of(c, e) < 0 &&
+        !(e->as.index.key->kind == EXPR_STRING && e->as.index.key->as.s.len <= KSTR_MAX)) {
+        const Expr *key = e->as.index.key;
+        if (expr_is_int(c, key)) {
+            ex_index(c, e, IDX_ARRAY);
+            emit_line(c, depth, "(call $lua_index_ik_truthy\n");
+            emit_expr(c, e->as.index.table, depth + 1);
+            emit_int_expr(c, key, depth + 1);
+            emit_linef(c, depth + 1, "(i32.const %d))\n", e->line);
+            return;
+        }
+        if (!(key->kind == EXPR_VAR && key->as.var.kind == VAR_LOCAL && slot_is_maybe(c, key->as.var.idx))) {
+            ex_index(c, e, IDX_KEY);
+            emit_line(c, depth, "(call $lua_index_truthy\n");
+            emit_expr(c, e->as.index.table, depth + 1);
+            emit_expr(c, key, depth + 1);
+            emit_linef(c, depth + 1, "(i32.const %d))\n", e->line);
+            return;
+        }
+    }
     emit_expr(c, e, depth);
     emit_line(c, depth, "(call $lua_truthy)\n");
 }
@@ -2279,6 +2299,8 @@ static void emit_table_ctor(CG *c, const Expr *e, int depth) {
         }
         wat_append(c->w, ")))))\n");
         emit_linef(c, depth + 1, "(call $tab_new_shaped (ref.as_non_null (global.get $cshape_%d)))\n", site);
+    } else if (n == 0 && c->opt_int && layout_is_smap_ctor(c, e)) {
+        emit_line(c, depth + 1, "(call $tab_new_smap)\n");
     } else {
         emit_line(c, depth + 1, "(call $tab_new)\n");
     }
