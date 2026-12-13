@@ -351,8 +351,9 @@ static MunitResult test_inline_caches(const MunitParameter params[], void *fixtu
     munit_assert_null(strstr(m, "$lacc"));
     free(m);
     m = main_func_wat("local o = {x = 1}\n"
+                      "local hold = {o}\n"
                       "o.x = o.x + 1\n"
-                      "print(o.x)\n");
+                      "print(hold[1].x)\n");
     munit_assert_not_null(strstr(m, "$lnew_"));
     munit_assert_not_null(strstr(m, "$lacc"));
     munit_assert_null(strstr(m, "$lua_index_sk"));
@@ -368,7 +369,7 @@ static MunitResult test_direct_method_calls(const MunitParameter params[], void 
     (void)params; (void)fixture;
     char *m = main_func_wat("local V = {}\n"
                             "V.__index = V\n"
-                            "function V:get() return self.x end\n"
+                            "function V:get() local s = 0 for i = 1, 2 do s = s + self.x end return s end\n"
                             "local v = setmetatable({x = 1}, V)\n"
                             "local sqrt = math.sqrt\n"
                             "local r = sqrt(2.0)\n"
@@ -388,7 +389,7 @@ static MunitResult test_direct_method_calls(const MunitParameter params[], void 
 static MunitResult test_table_locals_not_maybe(const MunitParameter params[], void *fixture) {
     (void)params; (void)fixture;
     char *m = main_func_wat("local V = {}\n"
-                            "V.__add = function(a, b) return setmetatable({x = a.x + b.x}, V) end\n"
+                            "V.__add = function(a, b) local s = a.x for i = 1, 1 do s = s + b.x end return setmetatable({x = s}, V) end\n"
                             "local function v(x) return setmetatable({x = x}, V) end\n"
                             "local c = v(0)\n"
                             "c = c + v(1)\n"
@@ -494,7 +495,7 @@ static MunitResult test_super_call_direct(const MunitParameter params[], void *f
     char *m = module_wat("local Base = {}\n"
                          "Base.__index = Base\n"
                          "function Base.new() return setmetatable({age = 0}, Base) end\n"
-                         "function Base:update(dt) self.age = self.age + dt end\n"
+                         "function Base:update(dt) for i = 1, 1 do self.age = self.age + dt end end\n"
                          "local Sub = setmetatable({}, {__index = Base})\n"
                          "Sub.__index = Sub\n"
                          "function Sub.new() local o = Base.new(); return setmetatable(o, Sub) end\n"
@@ -623,6 +624,25 @@ static MunitResult test_run_once_loops(const MunitParameter params[], void *fixt
     return MUNIT_OK;
 }
 
+/* Stage 4: AOT inlining of small layout constructors/methods/metamethods plus
+ * intra-procedural SROA eliminates temporary vector allocations completely. */
+static MunitResult test_inline_sroa(const MunitParameter params[], void *fixture) {
+    (void)params; (void)fixture;
+    char *m = main_func_wat("local V = {}\n"
+                            "V.__index = V\n"
+                            "local function v(x, y) return setmetatable({x = x, y = y}, V) end\n"
+                            "V.__add = function(a, b) return v(a.x + b.x, a.y + b.y) end\n"
+                            "local c = v(0.0, 0.0)\n"
+                            "for i = 1, 10 do c = c + v(1.5, 2.5) end\n"
+                            "print(c.x, c.y)\n");
+    munit_assert_null(strstr(m, "(call $user_"));
+    munit_assert_null(strstr(m, "$lnew_"));
+    munit_assert_null(strstr(m, "$lacc"));
+    munit_assert_not_null(strstr(m, "f64.add"));
+    free(m);
+    return MUNIT_OK;
+}
+
 static MunitTest tests[] = {
     { "/emits_expected",       test_emits_expected,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/boxed_fallback_o0",    test_emits_boxed_fallback_o0, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
@@ -643,6 +663,7 @@ static MunitTest tests[] = {
     { "/type_names_shared",    test_type_names_shared,      NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/concat_flatten",       test_concat_flatten,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/run_once_loops",       test_run_once_loops,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
+    { "/inline_sroa",          test_inline_sroa,            NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { NULL, NULL, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 };
 

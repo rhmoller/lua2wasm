@@ -718,15 +718,19 @@ typedef struct {
     int active;         /* 1 once its hoist guard has been emitted */
 } HoistArr;
 
-/* A restartable float version's speculated element reads (stmt.c). */
+/* A restartable float version's speculated element and LK_NUM field reads (stmt.c). */
 typedef struct SpecLoop {
-    const Expr **reads;     /* t[k] read as floats or integers (in the view) */
-    unsigned char *hoist;   /* [n_reads]: past the boundary, checked at it */
-    unsigned char *kind;    /* [n_reads]: FV_FLOAT or FV_INT */
-    unsigned char *lenient; /* [n_reads]: a float read taking an integer too (spec_expr) */
-    int *cache;             /* [n_reads]: past the boundary, the $svf/$svi local its check
-                             * fetched it into (spec_caches), or -1 */
-    int *seq;               /* [n_reads]: the statement it is in (preorder) */
+    const Expr **reads;      /* t[k] or t.f read as floats or integers (in the view) */
+    unsigned char *hoist;    /* [n_reads]: past the boundary, checked at it */
+    unsigned char *kind;     /* [n_reads]: FV_FLOAT or FV_INT */
+    unsigned char *lenient;  /* [n_reads]: a float read taking an integer too (spec_expr) */
+    unsigned char *is_field; /* [n_reads]: 1 for LK_NUM layout field read, 0 for array element */
+    const Expr **check_tab;  /* [n_reads]: table expr to check at boundary when is_field && hoist */
+    int *flay;               /* [n_reads]: layout index when is_field[i] */
+    int *fslot;              /* [n_reads]: field slot when is_field[i] */
+    int *cache;              /* [n_reads]: past the boundary, the $svf/$svi local its check
+                              * fetched it into (spec_caches), or -1 */
+    int *seq;                /* [n_reads]: the statement it is in (preorder) */
     int n_reads;
     HoistArr hoists[HOIST_MAX];
     int n_hoists;
@@ -761,16 +765,35 @@ int layout_call_builtin(const CG *c, const Expr *call);
  * nums (layout << 8 | slot), and the values it stores into them. */
 int layout_float_loop(CG *c, const Stmt *loop, int *nums, int max_nums, const Expr **stores, int max_stores,
                       int *n_stores);
-/* Same for a small straight-line function body reading LK_NUM fields.
- * param_checks[i] = (param_slot << 16) | (layout << 8) | field_slot for reads
- * directly on an unmodified parameter (checked via the object's own $k bit,
- * immune to GC'd int-initialized instances); global_nums[] holds any others. */
-int layout_float_func(CG *c, const Block *body, int *global_nums, int max_global, int *param_checks, int max_pchecks,
-                      int *n_pchecks, const Expr **stores, int max_stores, int *n_stores);
+/* Per-parameter 0-hop or 1-hop LK_NUM field check for emit_float_func:
+ * checks param.<inner_f> (outer_l < 0) or (param.<outer_f>).<inner_f> (outer_l >= 0). */
+typedef struct {
+    int param;
+    int outer_l, outer_f;
+    int inner_l, inner_f;
+} ParamCheck;
+
+/* Same for a straight-line function body reading LK_NUM fields.
+ * param_checks[] holds 0-hop/1-hop checks on unmodified parameters (checked via
+ * each object's own $k bit, immune to GC'd int-initialized instances);
+ * global_nums[] holds any others. */
+int layout_float_func(CG *c, const Block *body, int *global_nums, int max_global, ParamCheck *param_checks,
+                      int max_pchecks, int *n_pchecks, const Expr **stores, int max_stores, int *n_stores);
 /* Emit such a read of an int or float field as a raw i64 / f64. */
 void emit_layout_read_typed(CG *c, const Expr *e, int depth);
 /* True if user function `fn` cannot write to any table or call user code. */
 int layout_fn_readonly(const CG *c, const LuaFunc *fn);
+int layout_is_table_only(const CG *c, const Expr *e);
+int layout_expr_is_layout(const CG *c, const Expr *e);
+int layout_fn_uses_layout(const CG *c, int fn_idx);
+int layout_meta_plain(const CG *c, const Expr *mt);
+int layout_expr_non_nil(const CG *c, const Expr *e);
+/* Stage 4 AST optimization passes (inline.c): clone into a private NodePool,
+ * inline small layout-table constructors/methods/metamethods, and scalar-replace
+ * non-escaping table locals. */
+void ast_clone_program(const ParseResult *src, ParseResult *dst, NodePool *pool);
+int ast_inline_pass(CG *c, ParseResult *pr, NodePool *pool);
+int ast_sroa_pass(CG *c, ParseResult *pr, NodePool *pool);
 void layout_free(CG *c);
 void emit_layout_ctor(CG *c, const Expr *e, int l, int depth);
 /* A constant-key access whose receiver may be a layout table: the function to

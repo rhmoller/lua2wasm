@@ -1276,12 +1276,21 @@ int codegen_module(const ParseResult *pr, const char *src_name,
     wat_init(&c.pc_defs);
     c.check = codegen_check_proofs;
     c.src_name = src_name ? src_name : "";
-    ex_begin(&c);
     count_begin(&c);
     /* Numeric/call specialization is on by default (opt >= 1); -O0 selects the
      * boxed fallback. Behaviour is identical either way — only code shape and
      * speed differ — so goldens are shared across levels. */
     c.opt_int = opt >= 1;
+    NodePool opt_pool;
+    ParseResult opt_pr;
+    int has_opt_pool = 0;
+    if (c.opt_int) {
+        node_pool_init(&opt_pool);
+        ast_clone_program(pr, &opt_pr, &opt_pool);
+        pr = &opt_pr;
+        c.pr = &opt_pr;
+        has_opt_pool = 1;
+    }
     strpool_add(&c.strs, LITERAL_PREFIX, LITERAL_PREFIX_LEN);
 
     wat_append(out, "(module\n");
@@ -1332,13 +1341,40 @@ int codegen_module(const ParseResult *pr, const char *src_name,
      * types table fields, which the signature inference below builds on. */
     if (c.opt_int) layout_analyze(&c, !escaped && !embed_api, &esc);
     layout_dump(&c);
-    /* Whole-program pre-passes (opt_int): resolve direct-call targets (incl.
-     * self-recursive/captured local functions, and calls the layout analysis
-     * pins to one function), then infer per-function param/return numeric
-     * types used to unbox the typed direct-call entries. */
+    /* Stage 4: AOT AST inlining + scalar replacement (SROA) for layout
+     * constructors, methods, and metamethods (design note 29). Up to 3
+     * bottom-up inline rounds followed by SROA, refreshing layout analysis
+     * whenever the AST changed. */
+    if (c.opt_int) {
+        compute_func_bindings(&c, pr);
+        compute_closure_once(&c, pr);
+        for (int r = 0; r < 3; r++) {
+            int ch = ast_inline_pass(&c, &opt_pr, &opt_pool);
+            ch += ast_sroa_pass(&c, &opt_pr, &opt_pool);
+            if (!ch) break;
+            layout_free(&c);
+            free_func_bindings(&c);
+            free(c.clo_once);
+            c.clo_once = NULL;
+            layout_analyze(&c, !escaped && !embed_api, &esc);
+            compute_func_bindings(&c, pr);
+            compute_closure_once(&c, pr);
+        }
+        if (ast_sroa_pass(&c, &opt_pr, &opt_pool)) {
+            layout_free(&c);
+            free_func_bindings(&c);
+            free(c.clo_once);
+            c.clo_once = NULL;
+            layout_analyze(&c, !escaped && !embed_api, &esc);
+            compute_func_bindings(&c, pr);
+            compute_closure_once(&c, pr);
+        }
+    }
+    ex_begin(&c);
+    /* Whole-program pre-passes (opt_int): infer per-function param/return
+     * numeric types used to unbox the typed direct-call entries. */
     if (c.opt_int) {
         c.n_sigs = (int)pr->funcs.count;
-        compute_func_bindings(&c, pr);
         /* Signatures and int boxes depend on each other (analysis.c, "Int
          * boxes"): infer, settle, and infer again until settling drops none. */
         int ibox = ibox_init(&c, pr);
@@ -1349,7 +1385,6 @@ int codegen_module(const ParseResult *pr, const char *src_name,
         }
     }
     if (c.opt_int) compute_run_once(&c, pr, !escaped && !embed_api);
-    if (c.opt_int) compute_closure_once(&c, pr);
     int effective_tree_shake = tree_shake || !escaped;
     int ts_removed = 0, ts_total = 0; /* for --explain: what a tree-shake leaves out */
     for (int i = 0; i < nb; i++) {
@@ -1422,5 +1457,6 @@ int codegen_module(const ParseResult *pr, const char *src_name,
     free(c.run_once);
     free(c.clo_once);
     free(c.float_pure);
+    if (has_opt_pool) node_pool_free(&opt_pool);
     return c.ok;
 }

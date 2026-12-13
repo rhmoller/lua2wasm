@@ -2222,8 +2222,8 @@ static void prove_read(A *a, const Expr *e) {
  * or lacks it for good (never stored, no dynamic string keys, not escaped)
  * with a metatable it never lacks whose __index is present and holds only
  * tables that hold k. */
-static int raw_lookup(A *a, AV t, int kc, int nil_ok) {
-    if (kc < 0 || (t.prim & ~(nil_ok ? P_NIL : 0))) return 0;
+static int raw_lookup(A *a, AV t, int kc, int nil_ok, int depth) {
+    if (kc < 0 || depth > 4 || (t.prim & ~(nil_ok ? P_NIL : 0))) return 0;
     int any = 0, idx = key_lit(a, "__index");
     for (int i = 0; i < a->ns + a->nf + a->nb; i++) {
         if (!bit(&t, i)) continue;
@@ -2241,17 +2241,16 @@ static int raw_lookup(A *a, AV t, int kc, int nil_ok) {
         }
         AV m = node(a, st->meta);
         if (m.prim) return 0;
+        int any_m = 0;
         for (int j = 0; j < a->ns + a->nf + a->nb; j++) {
             if (!bit(&m, j)) continue;
             if (j >= a->ns || a->sites[j].escaped || !present(a, j, idx)) return 0;
+            any_m = 1;
             AV h = copy(a, node(a, site_field(a, j, idx)));
             join(a, &h, node(a, a->sites[j].dyn), 0);
-            if (h.prim) return 0;
-            for (int k = 0; k < a->ns + a->nf + a->nb; k++) {
-                if (!bit(&h, k)) continue;
-                if (k >= a->ns || a->sites[k].escaped || !present(a, k, kc)) return 0;
-            }
+            if (!raw_lookup(a, h, kc, 0, depth + 1)) return 0;
         }
+        if (!any_m) return 0;
     }
     return any;
 }
@@ -2273,7 +2272,7 @@ static void prove_call(A *a, const Expr *e) {
         AV recv = eval(a, e->as.method_call.recv);
         int kc = key_id(a, e->as.method_call.method, e->as.method_call.method_len);
         fn = read(a, recv, tmp(a, P_STR), kc, 0, 0);
-        raw = raw_lookup(a, recv, kc, 1);
+        raw = raw_lookup(a, recv, kc, 1, 0);
         if (recv.prim == P_STR && !av_has_bits(a, recv)) pure = 1;
     } else {
         const Expr *callee = e->as.call.callee;
@@ -2294,7 +2293,7 @@ static void prove_call(A *a, const Expr *e) {
                     callee->as.index.table->as.var.kind == VAR_UPVAL)) {
             AV tv = eval(a, callee->as.index.table);
             int kc = key_id(a, callee->as.index.key->as.s.bytes, callee->as.index.key->as.s.len);
-            raw = raw_lookup(a, tv, kc, 0);
+            raw = raw_lookup(a, tv, kc, 0, 0);
         }
     }
     if ((fn.prim & ~P_NIL) != 0) return;
@@ -2361,6 +2360,10 @@ static void prove_metamethod(A *a, const Expr *e) {
         AV l = eval(a, e->as.binop.lhs), r = eval(a, e->as.binop.rhs);
         f = handler_of(a, l, ev, 1);
         tab = l;
+        if (f >= 0 && (tab.prim & P_NIL) && handler_of(a, r, ev, 0) == f) {
+            tab = r;
+            rhs = 1;
+        }
         if (f < 0 && l.prim && (l.prim & ~P_NUM) == 0 && !has_tables(a, l)) {
             int other = 0;
             for (int i = a->ns; i < a->ns + a->nf + a->nb; i++) other |= bit(&l, i);
@@ -2456,12 +2459,70 @@ static void fl_num(FloatLoop *x, int l, int s) {
     else x->nums[x->n_nums++] = v;
 }
 
+/* True if reading a string key from `t` may invoke a Lua `__index` function.
+ * Plain table `__index` chains (e.g. class inheritance `Enemy -> Entity`) never
+ * execute user code and return 0. */
+static int index_may_run_code(A *a, AV t, int depth) {
+    if (depth > 4 || (t.prim & P_UNK)) return 1;
+    int idx = key_lit(a, "__index");
+    for (int s = 0; s < a->ns; s++) {
+        if (!bit(&t, s)) continue;
+        if (a->sites[s].escaped) return 1;
+        AV m = node(a, a->sites[s].meta);
+        if (m.prim & P_UNK) return 1;
+        for (int j = 0; j < a->ns; j++) {
+            if (!bit(&m, j)) continue;
+            if (a->sites[j].escaped || a->sites[j].dynstr) return 1;
+            AV dy = node(a, a->sites[j].dyn);
+            if ((dy.prim & ~P_NIL) || av_has_bits(a, dy)) return 1;
+            int fni = -1;
+            for (int f = 0; f < a->sites[j].n_fields; f++)
+                if (a->sites[j].fields[f].key == idx) {
+                    fni = a->sites[j].fields[f].node;
+                    break;
+                }
+            if (fni < 0) continue;
+            AV h = node(a, fni);
+            if ((h.prim & ~P_NIL) != 0) return 1;
+            for (int k = a->ns; k < a->ns + a->nf + a->nb; k++)
+                if (bit(&h, k)) return 1; /* __index is a function/builtin */
+            if (has_tables(a, h) && index_may_run_code(a, h, depth + 1)) return 1;
+        }
+    }
+    return 0;
+}
+
+static int fl_is_born_setmeta(CG *c, const Expr *e) {
+    if (!e || e->kind != EXPR_CALL || e->as.call.nargs != 2 || e->as.call.args[0]->kind != EXPR_TABLE) return 0;
+    int b = frozen_builtin_of(c, e->as.call.callee);
+    return b >= 0 && builtin_class(b) == BLT_TOPLEVEL && strcmp(builtin_name(b), "setmetatable") == 0;
+}
+
+/* Record every LK_NUM field initializer of layout table constructor `e` into
+ * x->stores[] so the float version verifies each stores a float. */
+static void fl_check_ctor(FloatLoop *x, const Expr *e) {
+    A *a = x->a;
+    int s = pm_get(&a->ctors, e);
+    int l = s < 0 ? -1 : a->site_layout[s];
+    if (l < 0) return;
+    const LayoutDesc *d = &a->layouts[l];
+    for (int i = 0; i < e->as.table_ctor.n_entries && x->ok; i++) {
+        const TableEntry *en = &e->as.table_ctor.entries[i];
+        if (en->kind == TENT_POSITIONAL || !en->key || en->key->kind != EXPR_STRING) continue;
+        int slot = layout_slot(d, en->key->as.s.bytes, en->key->as.s.len);
+        if (slot < 0 || d->kind[slot] != LK_NUM) continue;
+        if (!en->value || x->n_stores == x->max_stores) x->ok = 0;
+        else x->stores[x->n_stores++] = en->value;
+    }
+}
+
 static void fl_expr(const Expr *e, void *ctx) {
     FloatLoop *x = ctx;
     A *a = x->a;
     if (!x->ok) return;
     switch (e->kind) {
     case EXPR_CALL: {
+        if (fl_is_born_setmeta(x->c, e)) break;
         int i = pm_get(&a->call_map, e);
         int b = i < 0 ? -1 : a->calls_to[i].builtin;
         int f = i < 0 || a->calls_to[i].maybe_nil ? -1 : a->calls_to[i].func;
@@ -2472,17 +2533,11 @@ static void fl_expr(const Expr *e, void *ctx) {
         break;
     }
     case EXPR_METHOD_CALL: x->ok = 0; break;
-    case EXPR_TABLE: {
-        /* a constructor stores into its layout's fields and keeps their
-         * counters: one with an int-or-float field may raise a counter the
-         * version relies on */
-        int s = pm_get(&a->ctors, e);
-        int l = s < 0 ? -1 : a->site_layout[s];
-        if (l >= 0)
-            for (int i = 0; i < a->layouts[l].n; i++)
-                if (a->layouts[l].kind[i] == LK_NUM) x->ok = 0;
+    case EXPR_TABLE:
+        /* a constructor stores into its layout's fields: check each LK_NUM
+         * initializer is a float in the version's view (stores[]). */
+        fl_check_ctor(x, e);
         break;
-    }
     case EXPR_INDEX: {
         if (lib_class(a, e->as.index.table) >= 0) break;
         int r = pm_get(&a->read_map, e);
@@ -2490,7 +2545,9 @@ static void fl_expr(const Expr *e, void *ctx) {
             if (a->reads[r].kind == LK_NUM) fl_num(x, a->reads[r].layout, a->reads[r].slot);
             break;
         }
-        if (may_have_meta(a, eval(a, e->as.index.table))) x->ok = 0;
+        if (e->as.index.key->kind == EXPR_STRING ? index_may_run_code(a, eval(a, e->as.index.table), 0)
+                                                 : may_have_meta(a, eval(a, e->as.index.table)))
+            x->ok = 0;
         break;
     }
     case EXPR_BINOP:
@@ -2590,17 +2647,128 @@ int layout_float_loop(CG *c, const Stmt *loop, int *nums, int max_nums, const Ex
 }
 
 typedef struct {
+    int valid;
+    int param, outer_l, outer_f;
+} FfAlias;
+
+typedef struct {
     FloatLoop fl;
-    int *pchecks, n_pchecks, max_pchecks;
+    ParamCheck *pchecks;
+    int n_pchecks, max_pchecks;
     unsigned char *reassigned;
+    FfAlias *alias;      /* [cur_n_locals]: local alias of param.<outer_f> */
+    int *fresh_ctor_lay; /* [cur_n_locals]: layout of fresh ctor local, else -1 */
+    int stmts;
+    int seq;
+    /* Track last preorder seq of any 1-hop read per (outer_l, outer_f) */
+    int hop_ol[32], hop_of[32], hop_last_seq[32], n_hops;
+    /* Ctors already validated (or dead-store ctors whose layout must not be in global_nums) */
+    const Expr *handled_ctors[32];
+    int n_handled_ctors;
+    int untracked_lays[32];
+    int n_untracked_lays;
+    /* Known user functions called inside body: verified at the end not to
+     * write any checked (layout, field) pair. */
+    int called_fns[16];
+    int n_called_fns;
 } FloatFunc;
 
-static void ff_pcheck(FloatFunc *ff, int slot, int l, int f) {
-    int v = (slot << 16) | (l << 8) | f;
-    for (int i = 0; i < ff->n_pchecks; i++)
-        if (ff->pchecks[i] == v) return;
+static void ff_pcheck(FloatFunc *ff, int param, int ol, int of, int il, int if_) {
+    for (int i = 0; i < ff->n_pchecks; i++) {
+        ParamCheck *p = &ff->pchecks[i];
+        if (p->param == param && p->outer_l == ol && p->outer_f == of && p->inner_l == il && p->inner_f == if_) return;
+    }
     if (ff->n_pchecks == ff->max_pchecks) ff->fl.ok = 0;
-    else ff->pchecks[ff->n_pchecks++] = v;
+    else ff->pchecks[ff->n_pchecks++] = (ParamCheck){param, ol, of, il, if_};
+}
+
+static int ff_resolve_1hop(const FloatFunc *ff, const Expr *t, int *param, int *ol, int *of) {
+    if (!t) return 0;
+    if (t->kind == EXPR_VAR && t->as.var.kind == VAR_LOCAL) {
+        int s = t->as.var.idx;
+        if (s >= 0 && s < ff->fl.c->cur_n_locals && ff->alias[s].valid) {
+            *param = ff->alias[s].param;
+            *ol = ff->alias[s].outer_l;
+            *of = ff->alias[s].outer_f;
+            return 1;
+        }
+        return 0;
+    }
+    if (t->kind == EXPR_INDEX && lib_class(ff->fl.a, t->as.index.table) < 0) {
+        const Expr *base = t->as.index.table;
+        if (base->kind == EXPR_VAR && base->as.var.kind == VAR_LOCAL && base->as.var.idx < ff->fl.c->cur_n_params &&
+            !ff->reassigned[base->as.var.idx] && !slot_is_boxed(ff->fl.c, base->as.var.idx)) {
+            int r = pm_get(&ff->fl.a->read_map, t);
+            if (r >= 0 && ff->fl.a->reads[r].kind == LK_ANY) {
+                *param = base->as.var.idx;
+                *ol = ff->fl.a->reads[r].layout;
+                *of = ff->fl.a->reads[r].slot;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int ff_hop_last_seq(const FloatFunc *ff, int ol, int of) {
+    for (int i = 0; i < ff->n_hops; i++)
+        if (ff->hop_ol[i] == ol && ff->hop_of[i] == of) return ff->hop_last_seq[i];
+    return 0;
+}
+
+static void ff_record_hop_read(FloatFunc *ff, int ol, int of, int seq) {
+    for (int i = 0; i < ff->n_hops; i++)
+        if (ff->hop_ol[i] == ol && ff->hop_of[i] == of) {
+            if (seq > ff->hop_last_seq[i]) ff->hop_last_seq[i] = seq;
+            return;
+        }
+    if (ff->n_hops < 32) {
+        ff->hop_ol[ff->n_hops] = ol;
+        ff->hop_of[ff->n_hops] = of;
+        ff->hop_last_seq[ff->n_hops++] = seq;
+    }
+}
+
+static const Expr *ff_unwrap_ctor(CG *c, const Expr *e) {
+    if (!e) return NULL;
+    if (e->kind == EXPR_TABLE) return e;
+    if (fl_is_born_setmeta(c, e)) return e->as.call.args[0];
+    return NULL;
+}
+
+static void ff_prescan_expr(const Expr *e, void *ctx) {
+    FloatFunc *ff = ctx;
+    if (e->kind == EXPR_INDEX && lib_class(ff->fl.a, e->as.index.table) < 0) {
+        int r = pm_get(&ff->fl.a->read_map, e);
+        if (r >= 0 && ff->fl.a->reads[r].kind == LK_NUM) {
+            int p, ol, of;
+            if (ff_resolve_1hop(ff, e->as.index.table, &p, &ol, &of)) ff_record_hop_read(ff, ol, of, ff->seq);
+        }
+    }
+    if (e->kind != EXPR_FUNCTION) for_each_subexpr(e, ff_prescan_expr, ctx);
+}
+
+static void ff_prescan_stmt(const Stmt *s, void *ctx) {
+    FloatFunc *ff = ctx;
+    ff->seq++;
+    if (s->kind == STMT_LOCAL && s->as.local.n_names == 1 && s->as.local.n_values == 1 && !s->as.local.attribs) {
+        int slot = s->as.local.local_idxs[0];
+        const Expr *rhs = s->as.local.values[0];
+        if (slot >= ff->fl.c->cur_n_params && slot < ff->fl.c->cur_n_locals && !ff->reassigned[slot] &&
+            !slot_is_boxed(ff->fl.c, slot)) {
+            int p, ol, of;
+            if (ff_resolve_1hop(ff, rhs, &p, &ol, &of)) {
+                /* Only alias top-level or pre-store param.<f>; still verified at stores. */
+                ff->alias[slot] = (FfAlias){1, p, ol, of};
+            }
+            const Expr *ct = ff_unwrap_ctor(ff->fl.c, rhs);
+            if (ct) {
+                int site = pm_get(&ff->fl.a->ctors, ct);
+                if (site >= 0 && ff->fl.a->site_layout[site] >= 0) ff->fresh_ctor_lay[slot] = ff->fl.a->site_layout[site];
+            }
+        }
+    }
+    for_each_own_expr(s, ff_prescan_expr, ctx);
 }
 
 static void ff_expr(const Expr *e, void *ctx) {
@@ -2614,28 +2782,47 @@ static void ff_expr(const Expr *e, void *ctx) {
             const Expr *t = e->as.index.table;
             if (t->kind == EXPR_VAR && t->as.var.kind == VAR_LOCAL && t->as.var.idx < x->c->cur_n_params &&
                 !ff->reassigned[t->as.var.idx] && !slot_is_boxed(x->c, t->as.var.idx)) {
-                ff_pcheck(ff, t->as.var.idx, a->reads[r].layout, a->reads[r].slot);
+                ff_pcheck(ff, t->as.var.idx, -1, -1, a->reads[r].layout, a->reads[r].slot);
+                return;
+            }
+            int p, ol, of;
+            if (ff_resolve_1hop(ff, t, &p, &ol, &of)) {
+                ff_pcheck(ff, p, ol, of, a->reads[r].layout, a->reads[r].slot);
                 return;
             }
         }
     }
-    /* Reuse fl_expr for this node, then walk subexprs with ff_expr */
     switch (e->kind) {
     case EXPR_CALL: {
+        if (fl_is_born_setmeta(x->c, e)) break;
         int i = pm_get(&a->call_map, e);
         int b = i < 0 ? -1 : a->calls_to[i].builtin;
-        int f = i < 0 || a->calls_to[i].maybe_nil ? -1 : a->calls_to[i].func;
-        if (b < 0 && f >= 0 && !direct_call_target(x->c, e)) f = -1;
-        if (b >= 0 ? builtin_class(b) != BLT_LIB_MATH : f < 0 || !fn_float_pure(x->c, a->pr->funcs.items[f])) x->ok = 0;
+        int f = i < 0 ? -1 : a->calls_to[i].func;
+        if (b >= 0) {
+            if (builtin_class(b) != BLT_LIB_MATH) x->ok = 0;
+        } else if (f >= 0) {
+            if (direct_call_target(x->c, e) && fn_float_pure(x->c, a->pr->funcs.items[f])) break;
+            /* Defer safety check until we know the exact checked (layout, slot) set. */
+            int dup = 0;
+            for (int k = 0; k < ff->n_called_fns; k++)
+                if (ff->called_fns[k] == f) dup = 1;
+            if (!dup) {
+                if (ff->n_called_fns >= 16) x->ok = 0;
+                else ff->called_fns[ff->n_called_fns++] = f;
+            }
+        } else {
+            /* Calling a value proven to be strictly nil always raises and never returns. */
+            AV cv = eval(a, e->as.call.callee);
+            if (!(cv.prim == P_NIL && !av_has_bits(a, cv))) x->ok = 0;
+        }
         break;
     }
     case EXPR_METHOD_CALL: x->ok = 0; break;
     case EXPR_TABLE: {
-        int s = pm_get(&a->ctors, e);
-        int l = s < 0 ? -1 : a->site_layout[s];
-        if (l >= 0)
-            for (int i = 0; i < a->layouts[l].n; i++)
-                if (a->layouts[l].kind[i] == LK_NUM) x->ok = 0;
+        int handled = 0;
+        for (int k = 0; k < ff->n_handled_ctors; k++)
+            if (ff->handled_ctors[k] == e) handled = 1;
+        if (!handled) fl_check_ctor(x, e);
         break;
     }
     case EXPR_INDEX: {
@@ -2645,7 +2832,9 @@ static void ff_expr(const Expr *e, void *ctx) {
             if (a->reads[r].kind == LK_NUM) fl_num(x, a->reads[r].layout, a->reads[r].slot);
             break;
         }
-        if (may_have_meta(a, eval(a, e->as.index.table))) x->ok = 0;
+        if (e->as.index.key->kind == EXPR_STRING ? index_may_run_code(a, eval(a, e->as.index.table), 0)
+                                                 : may_have_meta(a, eval(a, e->as.index.table)))
+            x->ok = 0;
         break;
     }
     case EXPR_BINOP:
@@ -2676,6 +2865,11 @@ static void fl_func_stmt(const Stmt *s, void *ctx) {
     FloatFunc *ff = ctx;
     FloatLoop *x = &ff->fl;
     if (!x->ok) return;
+    if (++ff->stmts > 80) {
+        x->ok = 0;
+        return;
+    }
+    ff->seq++;
     x->a->line = s->line;
     switch (s->kind) {
     case STMT_FOR_NUM:
@@ -2699,13 +2893,54 @@ static void fl_func_stmt(const Stmt *s, void *ctx) {
                 const Expr *val = single ? s->as.assign.values[i] : NULL;
                 int before = x->n_nums;
                 fl_store(x, t, val);
-                /* If the store targets an unmodified parameter's layout field,
-                 * we don't need the global $lnum counter for it (only the store
-                 * value check in stores[], which fl_store already recorded). */
-                if (x->ok && t->as.index.table->kind == EXPR_VAR && t->as.index.table->as.var.kind == VAR_LOCAL &&
-                    t->as.index.table->as.var.idx < x->c->cur_n_params &&
-                    !ff->reassigned[t->as.index.table->as.var.idx])
+                /* If the store targets a 0-hop or 1-hop checked parameter field,
+                 * we don't need the global $lnum counter for it. */
+                int p, ol, of;
+                if (x->ok &&
+                    ((t->as.index.table->kind == EXPR_VAR && t->as.index.table->as.var.kind == VAR_LOCAL &&
+                      t->as.index.table->as.var.idx < x->c->cur_n_params &&
+                      !ff->reassigned[t->as.index.table->as.var.idx]) ||
+                     ff_resolve_1hop(ff, t->as.index.table, &p, &ol, &of)))
                     x->n_nums = before;
+                /* If storing into a 1-hop parent field (e.g. self.pos = vec(...)),
+                 * check whether that (outer_l, outer_f) is read again later. */
+                if (x->ok && t->as.index.key->kind == EXPR_STRING) {
+                    AV tv = eval(x->a, t->as.index.table);
+                    int kc = key_id(x->a, t->as.index.key->as.s.bytes, t->as.index.key->as.s.len);
+                    for (int site = 0; site < x->a->ns && x->ok; site++) {
+                        if (!bit(&tv, site)) continue;
+                        int sl = x->a->site_layout[site];
+                        if (sl < 0) continue;
+                        int sf = layout_slot(&x->a->layouts[sl], x->a->keys[kc].s, x->a->keys[kc].n);
+                        if (sf < 0 || x->a->layouts[sl].kind[sf] != LK_ANY) continue;
+                        int last = ff_hop_last_seq(ff, sl, sf);
+                        if (last == 0) continue; /* not a 1-hop checked field */
+                        const Expr *ct = ff_unwrap_ctor(x->c, val);
+                        if (last <= ff->seq) {
+                            /* Never read again in this straight-line function:
+                             * a fresh ctor here needn't have float-only fields
+                             * (unless its layout also ends up in global_nums). */
+                            if (ct && ff->n_handled_ctors < 32 && ff->n_untracked_lays < 32) {
+                                int cs = pm_get(&x->a->ctors, ct);
+                                int cl = cs < 0 ? -1 : x->a->site_layout[cs];
+                                if (cl >= 0) {
+                                    ff->handled_ctors[ff->n_handled_ctors++] = ct;
+                                    ff->untracked_lays[ff->n_untracked_lays++] = cl;
+                                }
+                            }
+                        } else {
+                            /* Read again later: RHS must be a fresh float-checked ctor
+                             * or a 1-hop checked alias/fresh ctor local! */
+                            int ok_rhs = 0;
+                            if (ct) ok_rhs = 1; /* ff_expr will check ct's LK_NUM fields via stores[] */
+                            else if (val && val->kind == EXPR_VAR && val->as.var.kind == VAR_LOCAL &&
+                                     val->as.var.idx < x->c->cur_n_locals &&
+                                     (ff->fresh_ctor_lay[val->as.var.idx] >= 0 || ff->alias[val->as.var.idx].valid))
+                                ok_rhs = 1;
+                            if (!ok_rhs) x->ok = 0;
+                        }
+                    }
+                }
             }
         break;
     }
@@ -2728,23 +2963,167 @@ static void fl_func_stmt(const Stmt *s, void *ctx) {
     if (x->ok) for_each_own_expr(s, ff_expr, ctx);
 }
 
-int layout_float_func(CG *c, const Block *body, int *global_nums, int max_global, int *param_checks, int max_pchecks,
-                      int *n_pchecks, const Expr **stores, int max_stores, int *n_stores) {
+/* Verify that called user function `fn_idx` (and anything it calls) cannot
+ * modify any (layout, slot) checked by `ff` (neither an LK_NUM slot nor a
+ * 1-hop parent slot) and cannot run unknown code. */
+typedef struct {
+    A *a;
+    const FloatFunc *ff;
+    unsigned char *vis;
+    int ok;
+} FfSafe;
+
+static int ff_touches_field(const FloatFunc *ff, int l, int slot) {
+    for (int i = 0; i < ff->n_pchecks; i++) {
+        const ParamCheck *p = &ff->pchecks[i];
+        if (p->inner_l == l && (slot < 0 || p->inner_f == slot)) return 1;
+        if (p->outer_l >= 0 && p->outer_l == l && (slot < 0 || p->outer_f == slot)) return 1;
+    }
+    for (int i = 0; i < ff->fl.n_nums; i++) {
+        int nl = ff->fl.nums[i] >> 8, ns = ff->fl.nums[i] & 255;
+        if (nl == l && (slot < 0 || ns == slot)) return 1;
+    }
+    return 0;
+}
+
+static void ff_safe_fn(FfSafe *sf, int fn_idx);
+
+static void ff_safe_expr(const Expr *e, void *ctx) {
+    FfSafe *sf = ctx;
+    A *a = sf->a;
+    if (!sf->ok) return;
+    switch (e->kind) {
+    case EXPR_CALL: {
+        int i = pm_get(&a->call_map, e);
+        int b = i < 0 ? -1 : a->calls_to[i].builtin;
+        int f = i < 0 ? -1 : a->calls_to[i].func;
+        if (b >= 0) {
+            if (builtin_class(b) != BLT_LIB_MATH) sf->ok = 0;
+        } else if (f >= 0) {
+            ff_safe_fn(sf, f);
+        } else {
+            sf->ok = 0;
+        }
+        break;
+    }
+    case EXPR_METHOD_CALL: sf->ok = 0; break;
+    case EXPR_INDEX:
+        if (lib_class(a, e->as.index.table) < 0 && pm_get(&a->read_map, e) < 0 &&
+            may_have_meta(a, eval(a, e->as.index.table)))
+            sf->ok = 0;
+        break;
+    case EXPR_BINOP:
+        if (e->as.binop.op != BIN_AND && e->as.binop.op != BIN_OR &&
+            (has_tables(a, eval(a, e->as.binop.lhs)) || has_tables(a, eval(a, e->as.binop.rhs))))
+            sf->ok = 0;
+        break;
+    case EXPR_UNOP:
+        if (e->as.unop.op != UN_NOT && has_tables(a, eval(a, e->as.unop.operand))) sf->ok = 0;
+        break;
+    case EXPR_TABLE: {
+        int s = pm_get(&a->ctors, e);
+        int l = s < 0 ? -1 : a->site_layout[s];
+        if (l >= 0)
+            for (int k = 0; k < sf->ff->fl.n_nums; k++)
+                if ((sf->ff->fl.nums[k] >> 8) == l) sf->ok = 0;
+        break;
+    }
+    default: break;
+    }
+    if (sf->ok && e->kind != EXPR_FUNCTION) for_each_subexpr(e, ff_safe_expr, ctx);
+}
+
+static void ff_safe_stmt(const Stmt *s, void *ctx) {
+    FfSafe *sf = ctx;
+    A *a = sf->a;
+    if (!sf->ok) return;
+    if (s->kind == STMT_FOR_GEN || (s->kind == STMT_LOCAL && s->as.local.attribs)) {
+        sf->ok = 0;
+        return;
+    }
+    if (s->kind == STMT_ASSIGN) {
+        for (int i = 0; i < s->as.assign.n_targets && sf->ok; i++) {
+            const AssignTarget *t = &s->as.assign.targets[i];
+            if (t->kind != TGT_INDEX) continue;
+            if (lib_class(a, t->as.index.table) >= 0) {
+                sf->ok = 0;
+                return;
+            }
+            AV tv = eval(a, t->as.index.table);
+            if (tv.prim & P_UNK) {
+                sf->ok = 0;
+                return;
+            }
+            const Expr *k = t->as.index.key;
+            int kc = k->kind == EXPR_STRING ? key_id(a, k->as.s.bytes, k->as.s.len) : -1;
+            for (int site = 0; site < a->ns && sf->ok; site++) {
+                if (!bit(&tv, site)) continue;
+                if (has_tables(a, node(a, a->sites[site].meta)) && (kc < 0 || !present(a, site, kc))) {
+                    sf->ok = 0;
+                    return;
+                }
+                int l = a->site_layout[site];
+                if (l < 0) continue;
+                if (kc < 0) {
+                    if (ff_touches_field(sf->ff, l, -1)) sf->ok = 0;
+                } else {
+                    int slot = layout_slot(&a->layouts[l], a->keys[kc].s, a->keys[kc].n);
+                    if (slot >= 0 && ff_touches_field(sf->ff, l, slot)) sf->ok = 0;
+                }
+            }
+        }
+    }
+    if (sf->ok) for_each_own_expr(s, ff_safe_expr, ctx);
+}
+
+static void ff_safe_fn(FfSafe *sf, int fn_idx) {
+    if (!sf->ok || fn_idx < 0 || fn_idx >= sf->a->nf || sf->vis[fn_idx]) return;
+    sf->vis[fn_idx] = 1;
+    int saved = sf->a->cur_fn;
+    sf->a->cur_fn = fn_idx;
+    walk_stmts(&sf->a->pr->funcs.items[fn_idx]->body, ff_safe_stmt, sf);
+    sf->a->cur_fn = saved;
+}
+
+int layout_float_func(CG *c, const Block *body, int *global_nums, int max_global, ParamCheck *param_checks,
+                      int max_pchecks, int *n_pchecks, const Expr **stores, int max_stores, int *n_stores) {
     Layouts *L = c->lay;
-    if (!L || !L->analyzed || !body || body->count == 0 || body->count > 8) return -1;
+    if (!L || !L->analyzed || !body || body->count == 0 || body->count > 64) return -1;
     A *a = &L->a;
     int saved = a->cur_fn;
     a->cur_fn = c->cur_func_idx;
-    unsigned char *ra = xcalloc((size_t)c->cur_n_locals + 1, 1);
+    int nl = c->cur_n_locals;
+    unsigned char *ra = xcalloc((size_t)nl + 1, 1);
     walk_stmts(body, ff_mark_assigned, ra);
+    FfAlias *alias = xcalloc((size_t)nl + 1, sizeof(FfAlias));
+    int *fcl = xmalloc(sizeof(int) * (size_t)(nl + 1));
+    for (int i = 0; i <= nl; i++) fcl[i] = -1;
     FloatFunc ff = {
         .fl = {.a = a, .c = c, .ok = 1, .nums = global_nums, .max_nums = max_global, .stores = stores, .max_stores = max_stores},
         .pchecks = param_checks,
         .max_pchecks = max_pchecks,
         .reassigned = ra,
+        .alias = alias,
+        .fresh_ctor_lay = fcl,
     };
+    walk_stmts(body, ff_prescan_stmt, &ff);
+    ff.seq = 0;
     walk_stmts(body, fl_func_stmt, &ff);
+    /* Untracked dead-store ctors must not belong to any global_nums layout. */
+    for (int i = 0; i < ff.n_untracked_lays && ff.fl.ok; i++)
+        for (int j = 0; j < ff.fl.n_nums && ff.fl.ok; j++)
+            if ((ff.fl.nums[j] >> 8) == ff.untracked_lays[i]) ff.fl.ok = 0;
+    /* Verify all called user functions cannot modify any checked field. */
+    if (ff.fl.ok && ff.n_called_fns > 0) {
+        unsigned char *vis = xcalloc((size_t)a->nf + 1, 1);
+        FfSafe sf = {.a = a, .ff = &ff, .vis = vis, .ok = 1};
+        for (int i = 0; i < ff.n_called_fns && sf.ok; i++) ff_safe_fn(&sf, ff.called_fns[i]);
+        free(vis);
+        if (!sf.ok) ff.fl.ok = 0;
+    }
     free(ra);
+    free(alias);
+    free(fcl);
     arena_reset(a);
     a->cur_fn = saved;
     *n_pchecks = ff.n_pchecks;
@@ -3603,6 +3982,81 @@ int layout_call_builtin(const CG *c, const Expr *call) {
     if (!L || !L->analyzed) return -1;
     int i = pm_get(&L->a.call_map, call);
     return i < 0 ? -1 : L->a.calls_to[i].builtin;
+}
+
+int layout_is_table_only(const CG *c, const Expr *e) {
+    AV v;
+    if (!tables_only(c, e, &v)) return 0;
+    arena_reset(&c->lay->a);
+    return 1;
+}
+
+int layout_expr_is_layout(const CG *c, const Expr *e) {
+    const Layouts *L = c->lay;
+    if (!L || !L->analyzed || !L->a.site_layout) return 0;
+    A *a = &c->lay->a;
+    a->cur_fn = c->cur_func_idx;
+    AV v = eval(a, e);
+    int hit = 0;
+    for (int s = 0; s < a->ns && !hit; s++)
+        if (bit(&v, s) && a->site_layout[s] >= 0) hit = 1;
+    arena_reset(a);
+    return hit;
+}
+
+int layout_fn_uses_layout(const CG *c, int fn_idx) {
+    const Layouts *L = c->lay;
+    if (!L || !L->analyzed || !L->a.site_layout || fn_idx < 0 || fn_idx >= L->a.nf) return 0;
+    A *a = &c->lay->a;
+    const LuaFunc *fn = a->pr->funcs.items[fn_idx];
+    for (int p = 0; p < fn->n_params; p++) {
+        AV v = node(a, a->local_base[fn_idx + 1] + p);
+        for (int s = 0; s < a->ns; s++)
+            if (bit(&v, s) && a->site_layout[s] >= 0) return 1;
+    }
+    AV rv = node(a, a->ret_base[fn_idx]);
+    for (int s = 0; s < a->ns; s++)
+        if (bit(&rv, s) && a->site_layout[s] >= 0) return 1;
+    return 0;
+}
+
+int layout_meta_plain(const CG *c, const Expr *mt) {
+    AV v;
+    if (!tables_only(c, mt, &v)) return 0;
+    A *a = &c->lay->a;
+    int kni = key_id(a, "__newindex", 10);
+    int kmt = key_id(a, "__metatable", 11);
+    int ok = 1;
+    for (int s = 0; s < a->ns && ok; s++) {
+        if (!bit(&v, s)) continue;
+        const Site *st = &a->sites[s];
+        if (st->escaped || st->dynstr) {
+            ok = 0;
+            break;
+        }
+        AV dy = node(a, st->dyn);
+        if ((dy.prim & ~P_NIL) || av_has_bits(a, dy)) {
+            ok = 0;
+            break;
+        }
+        int fni = site_field_find(a, s, kni);
+        if (fni >= 0 && ((node(a, fni).prim & ~P_NIL) || av_has_bits(a, node(a, fni)))) ok = 0;
+        int fmt = site_field_find(a, s, kmt);
+        if (fmt >= 0 && ((node(a, fmt).prim & ~P_NIL) || av_has_bits(a, node(a, fmt)))) ok = 0;
+    }
+    arena_reset(a);
+    return ok;
+}
+
+int layout_expr_non_nil(const CG *c, const Expr *e) {
+    const Layouts *L = c->lay;
+    if (!L || !L->analyzed) return 0;
+    A *a = &c->lay->a;
+    a->cur_fn = c->cur_func_idx;
+    AV v = eval(a, e);
+    int ok = !(v.prim & (P_NIL | P_UNK)) && (v.prim != 0 || av_has_bits(a, v));
+    arena_reset(a);
+    return ok;
 }
 
 int layout_count(const CG *c) { return c->lay && c->lay->analyzed ? c->lay->a.n_layouts : 0; }

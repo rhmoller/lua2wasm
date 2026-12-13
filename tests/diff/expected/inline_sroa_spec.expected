@@ -1,0 +1,13 @@
+order	661	a,b1,b2,b3,b4,c
+short	false	true	true	
+mul	8	12	integer	8	12	-1.5	2.5
+sroa	15	integer	7.5	float	0.600 0.800	0	integer
+ident	true	false	true
+fallback	1	99
+dyn	7
+pairs	x=10,y=20
+sub	5.00 -1.00 8.50 2.50
+newindex	1	1	2
+prot	false	true
+nilrecv	false	true
+spec_num	74.0	float	84.0	float	10.25	float

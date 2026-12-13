@@ -400,6 +400,7 @@ int expr_involves_maybe(CG *c, const Expr *e) {
  * part unboxed through $lua_index_mk / $lua_tabset_mk, and a non-number one
  * just stays boxed --- */
 typedef struct {
+    CG *c;
     unsigned char *use;
     unsigned char *key;
     int n;
@@ -438,12 +439,21 @@ static void numuse_expr(const Expr *e, NumUse *u, int in_arith) {
             u->key[e->as.index.key->as.var.idx] = 1;
         else numuse_child(e->as.index.key, u);
         return;
-    case EXPR_TABLE:
+    case EXPR_TABLE: {
+        int l = u->c ? layout_of_ctor(u->c, e) : -1;
+        const LayoutDesc *d = l >= 0 ? layout_desc(u->c, l) : NULL;
         for (int i = 0; i < e->as.table_ctor.n_entries; i++) {
-            if (e->as.table_ctor.entries[i].key) numuse_child(e->as.table_ctor.entries[i].key, u);
-            numuse_child(e->as.table_ctor.entries[i].value, u);
+            const TableEntry *en = &e->as.table_ctor.entries[i];
+            if (en->key) numuse_child(en->key, u);
+            int num_field = 0;
+            if (d && en->kind != TENT_POSITIONAL && en->key && en->key->kind == EXPR_STRING) {
+                int s = layout_slot(d, en->key->as.s.bytes, en->key->as.s.len);
+                if (s >= 0 && d->kind[s] != LK_ANY) num_field = 1;
+            }
+            numuse_expr(en->value, u, num_field);
         }
         return;
+    }
     default: return;
     }
 }
@@ -660,10 +670,46 @@ static void maybe_kill_stmt(const Stmt *s, void *ctx) {
  * float analyses (both bitmaps live on c). Candidates: non-parameter,
  * non-captured, not already typed, read at least once in a numeric position;
  * then the kill fixpoint over stores. */
+typedef struct {
+    unsigned char *use;
+    int n, changed;
+} NumUseProp;
+static void numuse_prop_stmt(const Stmt *s, void *ctx) {
+    NumUseProp *p = ctx;
+    if (s->kind == STMT_LOCAL) {
+        int nn = s->as.local.n_names, nv = s->as.local.n_values;
+        for (int j = 0; j < nn && j < nv; j++) {
+            int dst = s->as.local.local_idxs[j];
+            const Expr *v = s->as.local.values[j];
+            if (dst >= 0 && dst < p->n && p->use[dst] && v->kind == EXPR_VAR && v->as.var.kind == VAR_LOCAL &&
+                v->as.var.idx >= 0 && v->as.var.idx < p->n && !p->use[v->as.var.idx]) {
+                p->use[v->as.var.idx] = 1;
+                p->changed = 1;
+            }
+        }
+    } else if (s->kind == STMT_ASSIGN && s->as.assign.n_targets == s->as.assign.n_values) {
+        for (int j = 0; j < s->as.assign.n_targets; j++) {
+            const AssignTarget *t = &s->as.assign.targets[j];
+            const Expr *v = s->as.assign.values[j];
+            if (t->kind == TGT_VAR && t->as.var.kind == VAR_LOCAL && t->as.var.idx >= 0 && t->as.var.idx < p->n &&
+                p->use[t->as.var.idx] && v->kind == EXPR_VAR && v->as.var.kind == VAR_LOCAL && v->as.var.idx >= 0 &&
+                v->as.var.idx < p->n && !p->use[v->as.var.idx]) {
+                p->use[v->as.var.idx] = 1;
+                p->changed = 1;
+            }
+        }
+    }
+}
+
 void compute_maybe_slots(CG *c, const Block *body, int n_locals, int n_params,
                          const unsigned char *captured, unsigned char *out) {
-    NumUse u = {.use = xcalloc(n_locals, 1), .key = xcalloc(n_locals, 1), .n = n_locals};
+    NumUse u = {.c = c, .use = xcalloc(n_locals, 1), .key = xcalloc(n_locals, 1), .n = n_locals};
     walk_block_exprs(body, numuse_visit, &u);
+    NumUseProp prop = {.use = u.use, .n = n_locals, .changed = 1};
+    while (prop.changed) {
+        prop.changed = 0;
+        walk_stmts(body, numuse_prop_stmt, &prop);
+    }
     /* Parameters are candidates too (classified at entry), but not on key use
      * alone: classifying on every call doesn't pay for a single unboxed key
      * (e.g. a sort comparator's `py[a] < py[b]`). A local's store is the
