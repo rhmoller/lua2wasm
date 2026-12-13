@@ -178,14 +178,35 @@ Landed:
 
 ---
 
-### Stage 4 — AOT Inlining & Scalar Replacement (Note 26 Phase 4)
-**Effort:** L (write design note first) · **Targets:** `entities` (0.110 -> ~0.075s), `oo` (0.075 -> ~0.060s), `vectors` (0.206 -> ~0.120s)
+### Stage 4 — AOT Inlining, Scalar Replacement & Slim Sealed Layouts *(Done: `f9701b3`, `ad3150e`, `19b3544`)*
+**Effort:** L (Design Note 29: `docs/design/29-stage4-sroa.md`) · **Targets:** `entities`, `oo`, `vectors`
 
-1. **AOT inlining of small direct callees:** Inline small, non-recursive direct user functions/methods/metamethods (`vec`, `Vec.__add`, `Vec.__sub`, `Vec.__mul`, `Vec:len`, `Vec:normalized`, `Entity:aabb`) before codegen (respecting error line numbers / frame semantics where observable).
-2. **Intra-procedural escape analysis & scalar replacement:** After inlining, any layout table constructor whose reference never escapes (no store into a heap object/upvalue/global, no return, no passing to an unknown call, no identity comparison/table-key use) is replaced by raw `f64`/`i64`/`anyref` locals — zero `struct.new`, zero GC pressure.
-3. **Slimmer `$LuaLayout` base (measure after scalar replacement):** For surviving layout sites that never use an array part or dynamic keys, split the 7 unused `$LuaTable` fields behind a lazy overflow struct to cut heap size and scavenge cost.
+Landed:
+1. **AOT AST inlining + intra-procedural SROA (`ad3150e`):** Added `src/codegen/inline.c` cloning `ParseResult` into a private `NodePool` and running up to 3 bottom-up rounds of targeted AST inlining (layout constructors, methods, super-methods, arithmetic metamethods, preserving exact left-to-right evaluation order, short-circuit `and`/`or`, and nil-receiver errors), subclass dead-metatable & field-init merging (`fold_subclass_meta` giving `Enemy` and `Bullet` distinct layouts with raw `f64` `cooldown`/`ttl` and eliminating dead base `vec(0, 0)`), and intra-procedural scalar replacement (`ast_sroa_pass` eliminating non-escaping temporaries, reassigned loop accumulators, and definite-init `if`/`else` records).
+2. **Per-object float fast paths & recursive `raw_lookup` (`ad3150e`):** Extended `raw_lookup` to multi-level `__index` inheritance (inlining `b:aabb(e)` into `entities`'s collision loop), extended `layout_float_func` / `emit_float_func` with 1-hop parameter field checks (`self.pos`, `self.vel`, `player.pos`), layout-safe callee auditing (`frand`, `self.timer`), and `$user_N_f` cold delegation (keeping `$user_12_da1` compact), added per-iteration speculated `LK_NUM` field checks in `SpecLoop` (freeing `oo` and `entities` loops from polluted global `$lnum` counters), and propagated numeric uses in `compute_maybe_slots` across layout constructors and local copies (`inline_sroa_spec` diff fixture, `/codegen/inline_sroa`).
+3. **Slim sealed `$LuaRecord` layouts (`19b3544`):** Added 0-field `(type $LuaRecord (sub (struct)))` in `runtime/prelude/types.wat` (recognized as `"table"` in `$basic_type_bytes`/`$basic_type_name`/`$type_is`), whole-program sealing audit (`compute_sealed_layouts` in `layout.c`, keeping metatables and `__index`/`__newindex` targets unsealed), slim payload-only `$Lay<l>` structs without `$LuaTable` header, `$TArr` of `$LMark`, `$g_next_table_id`, or `$setmeta_new` (`slim_record_spec` diff fixture, `/codegen/slim_sealed_record`).
 
-*Gate:* `--trace-gc` confirms drastic GC-event drop on `entities`, `oo`, `vectors`; diff tests for `rawequal` / table-key identity / `setmetatable` / `__gc`-less aliasing edge cases; `--check-proofs` green.
+**Stage 4 full benchmark results** (`RUNS=3 scripts/bench.sh`, wall clock, vs baseline `53836a8` and Stage 3 `b040f1e`):
+
+| bench | lua5.5 | luajit | baseline | Stage 3 | **Stage 4 (wall)** | **wall / luajit** |
+|---|---:|---:|---:|---:|---:|---:|
+| `vectors` | 1.072 | 0.519 | 0.206 | 0.187 | **0.039** | **0.08×** |
+| `oo` | 0.453 | 0.070 | 0.100 | 0.080 | **0.026** | **0.37×** |
+| `binarytrees` | 0.358 | 0.169 | 0.091 | 0.092 | **0.092** | **0.54×** |
+| `entities` | 0.685 | 0.078 | 0.157 | 0.129 | **0.052** | **0.67×** |
+| `nbody` | 0.433 | 0.038 | 0.062 | 0.033 | **0.034** | **0.89×** |
+| `closures` | 0.076 | 0.051 | 0.040 | 0.050 | **0.047** | **0.92×** |
+| `fannkuch` | 0.826 | 0.209 | 0.333 | 0.202 | **0.203** | **0.97×** |
+| `tilemap` | 0.289 | 0.124 | 0.163 | 0.147 | **0.141** | **1.14×** |
+| `strings` | 0.066 | 0.037 | 0.062 | 0.048 | **0.046** | **1.24×** |
+| `spectralnorm` | 0.940 | 0.033 | 0.104 | 0.050 | **0.050** | **1.52×** |
+| `particles` | 0.599 | 0.102 | 0.340 | 0.212 | **0.210** | **2.06×** |
+| `nbody_arr` | 0.383 | 0.034 | 0.119 | 0.070 | **0.071** | **2.09×** |
+| `hashtab` | 0.101 | 0.030 | 0.075 | 0.077 | **0.073** | **2.43×** |
+
+- GC events (`--trace-gc`): `entities` **115 -> 33** (-71%), `vectors` **75 -> 30** (-60%), `oo` **69 -> 41** (-41%).
+- `ctest`: 622/622 green (default, `-O0`, `--loop-chunk=1`, `--check-proofs`, `--spec-fail`, `test_freestanding`, `test_count`, `test_explain`, `test_layouts`).
+- **7/13 benchmarks now beat LuaJIT** (median `wall / luajit` = **0.97×**); **9/13 are at or under ~1.25× LuaJIT**; remaining primary targets are hash-table lookups (`hashtab`, `tilemap`, `strings` -> Stage 5) and dense numeric array/struct inner loops (`particles`, `nbody_arr`, `spectralnorm`).
 
 ---
 
