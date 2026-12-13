@@ -30,12 +30,13 @@ jobs:
       - uses: actions/checkout@v4
 
       # The playground is built with plain clang + wasm-ld (no Emscripten).
-      # Pin LLVM 19 (clang >= 19 needed for C23 #embed; lld ships wasm-ld).
-      - name: Install LLVM 19 (clang + lld/wasm-ld)
+      # Pin LLVM 23 (clang >= 19 needed for C23 #embed; lld ships wasm-ld).
+      # apt.llvm.org only publishes 21+ for ubuntu-latest (26.04, resolute).
+      - name: Install LLVM 23 (clang + lld/wasm-ld)
         run: |
-          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 19
-          sudo apt-get install -y lld-19
-          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 23
+          sudo apt-get install -y lld-23
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
 
       - name: Build compiler-as-wasm (freestanding)
         run: |
