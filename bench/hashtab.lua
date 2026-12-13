@@ -4,7 +4,9 @@ local t0 = os.clock()
 -- hash tables with int keys (sparse), string keys, table keys; insert/lookup/delete
 local t = {}
 local seed = 1
-local function rnd() seed = (seed * 1103515245 + 12345) % 2147483648 return seed end
+-- Numerical Recipes LCG mod 2^32: seed * a + c stays below 2^53, so LuaJIT's
+-- doubles generate the same keys as Lua 5.5's integers.
+local function rnd() seed = (seed * 1664525 + 1013904223) % 4294967296 return seed end
 for i = 1, 300000 do t[rnd() % 1000003] = i end
 local hits = 0
 for i = 1, 600000 do if t[rnd() % 1000003] then hits = hits + 1 end end
