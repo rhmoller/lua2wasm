@@ -210,13 +210,36 @@ Landed:
 
 ---
 
-### Stage 5 — Specialized Primitive-Keyed Hash Tables (WasmGC)
-**Effort:** M–L · **Targets:** `hashtab` (0.075 -> ~0.045s), `tilemap` (0.163 -> ~0.130s), `strings` (`freq[w]`)
+### Stage 5 — Specialized Primitive-Keyed Hash Tables (WasmGC) *(Done: `010d9f0`, `74d7849`)*
+**Effort:** M–L (Design Note 30: `docs/design/30-stage5-typed-maps.md`) · **Targets:** `hashtab`, `tilemap`, `strings`
 
-1. **Homogeneous dictionary specialization in `layout.c`:** When a table site is used as a dictionary with uniform key/value types (`int -> int` in `hashtab`, `string -> int` in `strings`'s `freq` and `tilemap`'s `g`, `string -> bool` in `tilemap`'s `closed`), represent its hash part directly with typed arrays (`(array (mut i64))` keys + `(array (mut i64))` / `(array (mut i32))` values + state/meta byte array) instead of `$Shape -> $idx -> $keys -> $vals`.
-2. **Eliminate boxing & write barriers:** No `i31ref` boxing for int keys/values, no `$Shape` indirection, fewer cache misses per probe, and zero GC write barriers on primitive stores.
+Landed:
+1. **Zero-bloat `$Shape`-subtype storage (`$own = 2 / 3`, `74d7849`):** Opened `$Shape` as `(sub (struct ...))` and stored `$IMap` (`$own = 2`) and `$SMap` (`$own = 3`) directly in `$LuaTable.$shape` with `$Shape.$n = 0, $mask = 0, $idx = [0]` (0 extra fields on `$LuaTable`/`$LuaLayout`, never cached by `$IC`/`$XIC`/`$MIC`, avoiding the `+11.4 ms` `flood` / `+3.6 ms` `obj_ins` allocation regressions seen when adding fields to `$LuaTable`).
+2. **Compact 32-bit-first `$IMap` (`runtime/prelude/maps.wat`):** Flat open-addressed integer-keyed map starting with `$k32 : $IArr` + `VK_I32` (`$i32vals : $IArr`) and widening in place (`$imap_widen_keys`, `$imap_i32_to_i64`) while preserving exact `lowbias32` hash/slot invariance. Zero pointer arrays in primitive value kinds (zero write barriers, ~0.03 ms V8 Scavenge at 524,288 slots), 75% load factor, one-way demotion on mismatched non-nil key writes, and full `#t` / `$arr_append` / `$tab_demote` / `next` tombstone compatibility. Cut `hashtab`'s sparse-int phase (`int_ins + int_get + int_del + pairs`) from **44.7 ms -> 35.7 ms** (-20%).
+3. **Dense compact `$SMap` (`runtime/prelude/maps.wat`):** Python-3.6-style compact string-keyed map combining a primitive `$sidx : $IArr` index table (0=empty, bit 31=live + 6-bit hash tag + `pos+1`, `>0`=tombstone preserving `next` resumption) with dense `$mkeys : $StrCache` and typed value arrays (`VK_I32`/`VK_I64`/`VK_FLOAT`/`VK_TRUE`/`VK_ANY`) grown via bulk `array.copy`. Rehashing without deletions writes zero pointers (cutting `hashtab` `str_ins` Scavenge pauses from 7.5 ms to 1.8 ms). Static empty-dict hint (`layout_is_smap_ctor` -> `$tab_new_smap`) skips 32 `$shape_child` allocations in `tilemap` A* (`astar` 101.1 ms -> ~91–93 ms); runtime promotion handles tables crossing 32 string keys (`$smap_promote_from_shape`).
+4. **Inlined unboxed codegen access paths (`index.wat`, `expr.c`, `maybe.c`, `stmt.c`):** Added leaf-inlined `$lua_index_ik_truthy`, `$lua_index_truthy`, `$lua_tabset_ik_nil`, `$lua_index_cell`, and `$lua_tabset_{i,f}` to eliminate boxing and reduce Liftoff tier-up call depth (`typed_map_spec` diff fixture, `/codegen/typed_maps`).
 
-*Gate:* Diff tests covering `pairs`/`next`, key deletion/tombstones, resize under churn (`tests/fixtures/hash_churn.lua`, `hash_key_spread.lua`), and generic fallback if a table escapes.
+**Stage 5 full benchmark results** (`RUNS=3 scripts/bench.sh`, wall clock, vs baseline `53836a8` and Stage 4 `c9cfa6b`):
+
+| bench | lua5.5 | luajit | baseline | Stage 4 | **Stage 5 (wall)** | **wall / luajit** |
+|---|---:|---:|---:|---:|---:|---:|
+| `vectors` | 1.079 | 0.523 | 0.206 | 0.039 | **0.038** | **0.07×** |
+| `oo` | 0.458 | 0.072 | 0.100 | 0.026 | **0.027** | **0.38×** |
+| `binarytrees` | 0.358 | 0.172 | 0.091 | 0.092 | **0.097** | **0.56×** |
+| `entities` | 0.678 | 0.076 | 0.157 | 0.052 | **0.056** | **0.74×** |
+| `nbody` | 0.441 | 0.038 | 0.062 | 0.034 | **0.035** | **0.92×** |
+| `fannkuch` | 0.822 | 0.210 | 0.333 | 0.203 | **0.204** | **0.97×** |
+| `closures` | 0.075 | 0.050 | 0.040 | 0.047 | **0.053** | **1.06×** |
+| `tilemap` | 0.293 | 0.128 | 0.163 | 0.141 *(0.149)* | **0.137–0.141** | **1.10×** |
+| `strings` | 0.067 | 0.037 | 0.062 | 0.046 | **0.044** | **1.19×** |
+| `spectralnorm` | 0.945 | 0.033 | 0.104 | 0.050 | **0.049** | **1.48×** |
+| `particles` | 0.591 | 0.103 | 0.340 | 0.210 | **0.207** | **2.01×** |
+| `nbody_arr` | 0.385 | 0.035 | 0.119 | 0.071 | **0.072** | **2.06×** |
+| `hashtab`\* | 0.100 | 0.029\* | 0.075 | 0.073 *(0.077)* | **0.067–0.069** | **2.38×\*** |
+
+- \* **Important `hashtab` caveat vs LuaJIT:** LuaJIT is Lua 5.1 (53-bit IEEE-754 doubles, no 64-bit ints). In `bench/hashtab.lua`, `(seed * 1103515245 + 12345) % 2147483648` loses precision above 53 bits in LuaJIT and collapses into a tiny cycle (`luajit` prints `600000 685` — ~685 live keys, 100% L1-resident), whereas `lua5.5` and `lua2wasm` compute exact 64-bit Lua 5.5 integers (`154954 192149` — 259,182 distinct keys across 524,288 DRAM slots). Against `lua5.5` doing the same exact workload, Stage 5 `lua2wasm` runs at **0.69× wall clock** (**1.45× faster** than `lua5.5`).
+- `ctest`: 622/622 green (default, `-O0`, `--loop-chunk=1`, `--check-proofs`, `--spec-fail`, `test_freestanding`, `test_count`, `test_explain`, `test_layouts`, `test_codegen`).
+- **9/13 benchmarks are now at or under ~1.2× LuaJIT** (6–7 beating LuaJIT outright, median `wall / luajit` = **1.06×**). Remaining pure-WasmGC opportunities before Stage 6: `tilemap`'s fallback loops (`$fv_11` in `flood` and `$fv_9` in `heap_pop`) and dense numeric loop overhead on `particles`, `nbody_arr`, and `spectralnorm`.
 
 ---
 
