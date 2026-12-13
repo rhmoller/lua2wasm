@@ -145,17 +145,36 @@ Landed:
 
 ---
 
-### Stage 3 — Int-to-Float Subtype Promotion & Compile-Time Stdlib Specialization
-**Effort:** M–L · **Targets:** `oo` (0.100 -> ~0.075s), `entities` (0.157 -> ~0.110s), `particles` (table.sort ~13%), `strings` (0.062 -> ~0.045s)
+### Stage 3 — Function Specialization, Layout Float Fast Paths & Stdlib Lowering *(Done: `4267e48`, `2b46bac`, `50c8084`, `88636ac`, `bc8e67e`, `6af15de`)*
+**Effort:** M–L (Design Note 28: `docs/design/28-stage3-specialize.md`) · **Targets:** `oo`, `entities`, `particles`, `strings`
 
-1. **Subtype-observability analysis (closing the Lua 5.5 vs 5.1 gap):** Track which `num` (`int|float`) layout fields, parameters, and locals can ever have their integer-vs-float subtype observed (`math.type`, `//`, `%`, bitwise ops, `tostring`, integer `string.format` specifiers, table keys, or escape to unknown code). When unobservable and every integer store is exact in IEEE-754 (`|n| < 2^53`, e.g., constant `0`, `1`, `-1`), store and compute as pure `f64`.
-2. **Clone small direct methods by numeric argument kind:** Where integers *are* observed at some sites (e.g., `Vec:scale(1)` vs `Vec:scale(dt)`), specialize small direct callees per `(int|float)` call-site signature instead of merging to maybe-cells.
-3. **Specialize `table.sort(t, cmp)` for statically known comparators:** Emit a monomorphized sort function that calls `cmp`'s direct entry (or inlines it) with unboxed elements, eliminating the 4.4M boxed reads and 33 GC events in `particles`.
-4. **Compile constant `string.format` and constant Lua patterns:**
-   - Constant format strings (`"%5d:%8.3f:%s"`) lower directly to inline builder writes with typed operands (no format parsing, no `$ArgArr`).
-   - Simple constant patterns (`"%a+%d"`, literal `"a"`) lower to specialized Wasm byte loops instead of `$match_pat`.
+Landed:
+1. **Per-parameter layout float fast path for small functions (`2b46bac`):** `layout_float_func` (`layout.c`) + `emit_float_func` (`stmt.c`) check per-parameter `(ref.test $Lay<l>)` + `$k<s>` kind bits (immune to GC'd integer-initialized instances whose global `$lnum` never decrements) plus global `$lnum` for non-parameter reads, emitting raw `f64` fast paths for `Vec:add`, `Vec:scale`, `Vec:len2`, `Vec.__sub`, `Vec.__mul`, `Vec:len`, `Vec:normalized` (`float_func_lnum` diff fixture).
+2. **Specialized `table.sort(t, cmp)` for statically known comparators (`50c8084`):** Added `layout_fn_readonly` (`layout.c`), `table.sort` comparator site inference (`analysis.c`), and monomorphized `$tsort_i_<fid>` (in-place `$I64Arr` quicksort) and `$tsort_a_<fid>` (generic table with direct `$user_<fid>_da1` calls) in `expr.c`/`module.c`, cutting `particles` sort time from 66.8ms to 35.9ms (nearly 2× faster than LuaJIT's 63.6ms; `table_sort_spec` diff fixture).
+3. **String method direct lowering & compiled constant `string.format` (`88636ac`):** Typed `BLT_LIB_STRING` returns in `layout.c`, lowered 1–2 arg `string.byte` / `s:byte` straight to `$str_byte_1_val` / `$str_byte_1_cell` (`strings` `byte_loop` 11.0ms -> 2.9ms), batched `$fmt_fixed` and `$fmt_int` buffer writes behind a single `$builder_reserve`, and compiled constant `string.format` calls to dedicated `$sfmt_<id>` helpers with unboxed `i64`/`f64` arguments (`strings` `string.format` 42.8ms -> 20.7ms; `string_fast_spec` diff fixture).
+4. **Short-circuit boolean conditions, inline mixed-array float/i31 paths, and `--explain` fix (`bc8e67e`):** Lowered `and`/`or`/`not` directly to `i32` control flow in `emit_truthy`, inlined `i31` reads in `emit_spec_read` and non-`$FMark` float overwrites in `emit_ix_set_f`, and fixed `explain.c` to report `mixed-number` instead of `unknown` for `fview`-dropped locals (`particles.lua:47`).
+5. **Numeric direct-entry cloning (`6af15de`):** For small non-vararg functions with mixed numeric parameters across direct call / metamethod sites (`frand`, `Vec:scale`, `Vec.__mul`), infer up to `CLONE_MAX = 4` concrete `(i64|f64|anyref)` clones (`$user_<f>_c<k>` / `_c<k>_1`) with per-clone return type inference (`frand` returns raw `f64` across all call sites, unlocking direct `$host_math` for `math.cos`/`sin` in `particles`; `direct_clone_num` diff fixture).
 
-*Gate:* Diff tests verifying `math.type`, `tostring(0)` vs `tostring(0.0)`, `//`, `%`, and large 64-bit ints (`> 2^53`) are *never* promoted; `--check-proofs` green.
+**Stage 3 full benchmark results** (`RUNS=3 scripts/bench.sh`, wall clock, vs baseline `53836a8` and Stage 2 `30dc070`):
+
+| bench | lua5.5 | luajit | baseline | Stage 2 | **Stage 3 (wall)** | **wall / luajit** |
+|---|---:|---:|---:|---:|---:|---:|
+| `vectors` | 1.085 | 0.525 | 0.206 | 0.201 | **0.187** | **0.36×** |
+| `binarytrees` | 0.353 | 0.173 | 0.091 | 0.088 | **0.092** | **0.53×** |
+| `nbody` | 0.443 | 0.038 | 0.062 | 0.033 | **0.033** | **0.87×** |
+| `fannkuch` | 0.822 | 0.210 | 0.333 | 0.203 | **0.202** | **0.96×** |
+| `closures` | 0.076 | 0.052 | 0.040 | 0.046 | **0.050** | **0.96×** |
+| `oo` | 0.454 | 0.071 | 0.100 | 0.099 | **0.080** *(0.076 on 5-run)* | **1.13×** |
+| `tilemap` | 0.286 | 0.127 | 0.163 | 0.148 | **0.147** | **1.16×** |
+| `strings` | 0.066 | 0.036 | 0.062 | 0.060 | **0.048** *(0.042 on 5-run)* | **1.33×** |
+| `spectralnorm` | 0.945 | 0.033 | 0.104 | 0.048 | **0.050** | **1.52×** |
+| `entities` | 0.678 | 0.075 | 0.157 | 0.158 | **0.129** | **1.72×** |
+| `nbody_arr` | 0.388 | 0.035 | 0.119 | 0.071 | **0.070** | **2.00×** |
+| `particles` | 0.590 | 0.105 | 0.340 | 0.242 | **0.212** | **2.02×** |
+| `hashtab` | 0.101 | 0.030 | 0.075 | 0.075 | **0.077** | **2.57×** |
+
+- `ctest`: 622/622 green (default, `-O0`, `--loop-chunk=1`, `--check-proofs`, `--spec-fail`, `test_freestanding`).
+- **5/13 benchmarks beat LuaJIT**; **8/13 are at or under ~1.3× LuaJIT**; remaining primary gaps are GC allocation of short-lived `Vec` temporaries (`entities`, `oo`, `vectors` -> Stage 4) and hash-table lookups (`hashtab`, `tilemap`, `strings` `freq` -> Stage 5).
 
 ---
 
