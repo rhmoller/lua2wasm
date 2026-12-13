@@ -68,11 +68,10 @@ int expr_is_int(CG *c, const Expr *e) {
         if (math_call_type(c, e) == NT_INT) return 1;
         /* fall through */
     case EXPR_METHOD_CALL: {
-        /* A direct call to an int-returning function, callable with typed args
-         * from here, yields a raw i64 (its $user_N_da1 returns i64). */
+        /* A direct call (or specialized clone) to an int-returning function
+         * yields a raw i64. */
         const LuaFunc *K = direct_call_target(c, e);
-        const FuncSig *sg = target_sig(c, K);
-        return sg && sg->ret_ty == NT_INT && direct_args_typed_ok(c, e, K);
+        return K && direct_call_ret_ty(c, e, K) == NT_INT;
     }
     case EXPR_INDEX: /* an int field (note 26), or a speculated integer element */
         return layout_read(c, e, NULL, NULL) == LK_INT || (c->fview && spec_read(c, e) == FV_INT);
@@ -116,11 +115,10 @@ int expr_is_float(CG *c, const Expr *e) {
         if (math_call_type(c, e) == NT_FLOAT) return 1;
         /* fall through */
     case EXPR_METHOD_CALL: {
-        /* A direct call to a float-returning function (its $user_N_da1 returns
-         * f64), callable with typed args from here. */
+        /* A direct call (or specialized clone) to a float-returning function
+         * yields a raw f64. */
         const LuaFunc *K = direct_call_target(c, e);
-        const FuncSig *sg = target_sig(c, K);
-        return sg && sg->ret_ty == NT_FLOAT && direct_args_typed_ok(c, e, K);
+        return K && direct_call_ret_ty(c, e, K) == NT_FLOAT;
     }
     case EXPR_INDEX: {
         /* a float field (note 26); in a float version, an int-or-float one
@@ -1131,6 +1129,217 @@ static void infer_fixpoint(CG *c, const ParseResult *pr) {
     }
 }
 
+/* --- Numeric direct-entry cloning (design note 28) ---
+ * For a small non-vararg function with mixed numeric parameters across direct
+ * call sites (e.g. frand, Vec:scale, Vec.__mul), collect up to CLONE_MAX
+ * concrete numeric parameter tuples and infer each clone's return type. */
+typedef struct {
+    int stmts;
+    int has_fn;
+} CloneSize;
+static void clone_expr_visit(const Expr *e, void *ctx) {
+    CloneSize *cs = ctx;
+    if (e->kind == EXPR_FUNCTION) cs->has_fn = 1;
+    else for_each_subexpr(e, clone_expr_visit, ctx);
+}
+static void clone_stmt_visit(const Stmt *s, void *ctx) {
+    CloneSize *cs = ctx;
+    cs->stmts++;
+    if (s->kind == STMT_LOCAL_FUNC) cs->has_fn = 1;
+    for_each_own_expr(s, clone_expr_visit, ctx);
+}
+static int fn_clone_eligible(const LuaFunc *fn) {
+    if (fn->is_vararg || fn->n_params < 1 || fn->n_params > CLONE_MAX_PARAMS) return 0;
+    CloneSize cs = {0, 0};
+    walk_stmts(&fn->body, clone_stmt_visit, &cs);
+    return !cs.has_fn && cs.stmts <= 12;
+}
+
+typedef struct {
+    CG *c;
+    const unsigned char *eligible;
+    unsigned char (*pinned)[CLONE_MAX_PARAMS];
+    int *added;
+} CloneCollect;
+
+static void clone_add_cand(CloneCollect *cc, int f, const NumTy *cand) {
+    FuncSig *sg = &cc->c->sigs[f];
+    if (sg->n_clones >= CLONE_MAX) return;
+    int stricter = 0;
+    for (int i = 0; i < sg->n_params; i++)
+        if (sg->param_ty[i] == NT_ANY && cand[i] != NT_ANY) stricter = 1;
+    if (!stricter) return;
+    for (int k = 0; k < sg->n_clones; k++) {
+        int same = 1;
+        for (int i = 0; i < sg->n_params; i++)
+            if (sg->clones[k].param_ty[i] != cand[i]) same = 0;
+        if (same) return;
+    }
+    FuncClone *cl = &sg->clones[sg->n_clones++];
+    memset(cl, 0, sizeof *cl);
+    cl->ret_ty = NT_ANY;
+    for (int i = 0; i < sg->n_params; i++) {
+        cl->param_ty[i] = cand[i];
+        cl->cell[i] = cand[i] == NT_ANY ? sg->cell[i] : 0;
+    }
+    *cc->added = 1;
+}
+
+static void clone_collect_visit(const Expr *e, void *ctx) {
+    CloneCollect *cc = ctx;
+    for_each_subexpr(e, clone_collect_visit, cc);
+    if (e->kind == EXPR_BINOP || e->kind == EXPR_UNOP) {
+        int f = layout_metamethod(cc->c, e, NULL, NULL);
+        if (f < 0 || f >= cc->c->n_sigs || !cc->eligible[f]) return;
+        const FuncSig *sg = &cc->c->sigs[f];
+        int unary = e->kind == EXPR_UNOP;
+        const Expr *op[2] = {unary ? e->as.unop.operand : e->as.binop.lhs,
+                             unary ? e->as.unop.operand : e->as.binop.rhs};
+        NumTy cand[CLONE_MAX_PARAMS] = {0};
+        for (int i = 0; i < sg->n_params; i++) {
+            if (sg->param_ty[i] != NT_ANY) cand[i] = sg->param_ty[i];
+            else if (cc->pinned[f][i] || i >= 2 || (unary && i == 1)) cand[i] = NT_ANY;
+            else cand[i] = expr_num_ty(cc->c, op[i]);
+        }
+        clone_add_cand(cc, f, cand);
+        return;
+    }
+    if (e->kind != EXPR_CALL && e->kind != EXPR_METHOD_CALL) return;
+    const LuaFunc *K = direct_call_target(cc->c, e);
+    if (!K || K->func_idx < 0 || K->func_idx >= cc->c->n_sigs || !cc->eligible[K->func_idx]) return;
+    int f = K->func_idx;
+    const FuncSig *sg = &cc->c->sigs[f];
+    NumTy cand[CLONE_MAX_PARAMS] = {0};
+    for (int i = 0; i < sg->n_params; i++) {
+        int receiver = e->kind == EXPR_METHOD_CALL && i == 0;
+        if (sg->param_ty[i] != NT_ANY) cand[i] = sg->param_ty[i];
+        else if (cc->pinned[f][i] || receiver) cand[i] = NT_ANY;
+        else cand[i] = expr_num_ty(cc->c, call_arg(e, (size_t)i));
+    }
+    clone_add_cand(cc, f, cand);
+}
+
+static void clone_collect_body(CG *c, const Block *body, int n_locals, int n_params, const unsigned char *captured,
+                               const NumTy *param_seed, int func_idx, CloneCollect *cc) {
+    const unsigned char *p_int = c->cur_is_int, *p_float = c->cur_is_float;
+    const LuaFunc **p_fs = c->cur_func_slot, **p_uv = c->cur_upval_func;
+    int p_nl = c->cur_n_locals, p_np = c->cur_n_params, p_fi = c->cur_func_idx;
+    unsigned char *isint = xcalloc(n_locals ? n_locals : 1, 1);
+    unsigned char *isfloat = xcalloc(n_locals ? n_locals : 1, 1);
+    int nn;
+    c->cur_func_slot = bind_slot_map(c, func_idx, &nn);
+    c->cur_upval_func = func_idx >= 0 ? c->bind_upval[func_idx] : NULL;
+    c->cur_func_idx = func_idx;
+    c->cur_n_locals = n_locals;
+    c->cur_n_params = n_params;
+    compute_int_slots(c, body, n_locals, n_params, captured, isint, param_seed);
+    c->cur_is_int = isint;
+    compute_float_slots(c, body, n_locals, n_params, captured, isfloat, param_seed);
+    c->cur_is_float = isfloat;
+    walk_block_exprs(body, clone_collect_visit, cc);
+    c->cur_is_int = p_int;
+    c->cur_is_float = p_float;
+    c->cur_func_slot = p_fs;
+    c->cur_upval_func = p_uv;
+    c->cur_n_locals = p_nl;
+    c->cur_n_params = p_np;
+    c->cur_func_idx = p_fi;
+    free(isint);
+    free(isfloat);
+}
+
+static NumTy clone_compute_ret(CG *c, const LuaFunc *fn, const NumTy *param_seed) {
+    const unsigned char *p_int = c->cur_is_int, *p_float = c->cur_is_float;
+    const LuaFunc **p_fs = c->cur_func_slot, **p_uv = c->cur_upval_func;
+    int p_nl = c->cur_n_locals, p_np = c->cur_n_params, p_fi = c->cur_func_idx;
+    unsigned char *isint = xcalloc(fn->n_locals ? fn->n_locals : 1, 1);
+    unsigned char *isfloat = xcalloc(fn->n_locals ? fn->n_locals : 1, 1);
+    int nn;
+    c->cur_func_slot = bind_slot_map(c, fn->func_idx, &nn);
+    c->cur_upval_func = c->bind_upval[fn->func_idx];
+    c->cur_func_idx = fn->func_idx;
+    c->cur_n_locals = fn->n_locals;
+    c->cur_n_params = fn->n_params;
+    compute_int_slots(c, &fn->body, fn->n_locals, fn->n_params, fn->captured, isint, param_seed);
+    c->cur_is_int = isint;
+    compute_float_slots(c, &fn->body, fn->n_locals, fn->n_params, fn->captured, isfloat, param_seed);
+    c->cur_is_float = isfloat;
+    NumTy r = compute_ret_ty(c, fn);
+    c->cur_is_int = p_int;
+    c->cur_is_float = p_float;
+    c->cur_func_slot = p_fs;
+    c->cur_upval_func = p_uv;
+    c->cur_n_locals = p_nl;
+    c->cur_n_params = p_np;
+    c->cur_func_idx = p_fi;
+    free(isint);
+    free(isfloat);
+    return r;
+}
+
+static void infer_clones(CG *c, const ParseResult *pr) {
+    int n = c->n_sigs;
+    if (n <= 0) return;
+    unsigned char *eligible = xcalloc((size_t)n, 1);
+    unsigned char (*pinned)[CLONE_MAX_PARAMS] = xcalloc((size_t)n, sizeof *pinned);
+    int any = 0;
+    for (int f = 0; f < n; f++) {
+        FuncSig *sg = &c->sigs[f];
+        const LuaFunc *fn = pr->funcs.items[f];
+        if (!sg->has_site || !fn_clone_eligible(fn)) continue;
+        unsigned char *reassigned = xcalloc(fn->n_locals ? fn->n_locals : 1, 1);
+        walk_stmts(&fn->body, mark_reassigned_visit, &(Reassigned){reassigned, fn->n_locals});
+        int has_mixed = 0;
+        for (int p = 0; p < fn->n_params; p++) {
+            pinned[f][p] = reassigned[p] || (fn->captured && fn->captured[p]);
+            if (!pinned[f][p] && sg->param_ty[p] == NT_ANY) has_mixed = 1;
+        }
+        free(reassigned);
+        if (has_mixed) {
+            eligible[f] = 1;
+            any = 1;
+        }
+    }
+    if (!any) {
+        free(eligible);
+        free(pinned);
+        return;
+    }
+    for (int outer = 0; outer < 2; outer++) {
+        int added = 0;
+        CloneCollect cc = {c, eligible, pinned, &added};
+        clone_collect_body(c, &pr->main_body, pr->main_n_locals, 0, pr->main_captured, NULL, -1, &cc);
+        for (int f = 0; f < n; f++) {
+            const LuaFunc *fn = pr->funcs.items[f];
+            clone_collect_body(c, &fn->body, fn->n_locals, fn->n_params, fn->captured,
+                               c->sigs[f].has_site ? c->sigs[f].param_ty : NULL, f, &cc);
+            for (int k = 0; k < c->sigs[f].n_clones; k++)
+                clone_collect_body(c, &fn->body, fn->n_locals, fn->n_params, fn->captured,
+                                   c->sigs[f].clones[k].param_ty, f, &cc);
+        }
+        int ret_changed = 0;
+        for (int round = 0; round < 4; round++) {
+            int ch = 0;
+            for (int f = 0; f < n; f++) {
+                FuncSig *sg = &c->sigs[f];
+                const LuaFunc *fn = pr->funcs.items[f];
+                for (int k = 0; k < sg->n_clones; k++) {
+                    NumTy r = clone_compute_ret(c, fn, sg->clones[k].param_ty);
+                    if (r != sg->clones[k].ret_ty) {
+                        sg->clones[k].ret_ty = r;
+                        ch = 1;
+                        ret_changed = 1;
+                    }
+                }
+            }
+            if (!ch) break;
+        }
+        if (!added && !ret_changed) break;
+    }
+    free(eligible);
+    free(pinned);
+}
+
 void infer_signatures(CG *c, const ParseResult *pr) {
     int n = (int)pr->funcs.count;
     c->n_sigs = n;
@@ -1163,6 +1372,7 @@ void infer_signatures(CG *c, const ParseResult *pr) {
             sg->cell[p] = sg->cell[p] && sg->has_site && sg->param_ty[p] == NT_ANY && sg->num_hint[p] &&
                           param_num_use(c, fn, p);
     }
+    infer_clones(c, pr);
 }
 
 void free_signatures(CG *c) {
@@ -1341,9 +1551,13 @@ int ibox_settle(CG *c, const ParseResult *pr) {
         for (int f = 0; f < n; f++) {
             const LuaFunc *fn = pr->funcs.items[f];
             ibox_check_body(c, &fn->body, fn->n_locals, fn->n_params, fn->captured, NULL, f, &changed);
-            if (c->sigs && c->sigs[f].has_site)
+            if (c->sigs && c->sigs[f].has_site) {
                 ibox_check_body(c, &fn->body, fn->n_locals, fn->n_params, fn->captured, c->sigs[f].param_ty, f,
                                 &changed);
+                for (int k = 0; k < c->sigs[f].n_clones; k++)
+                    ibox_check_body(c, &fn->body, fn->n_locals, fn->n_params, fn->captured,
+                                    c->sigs[f].clones[k].param_ty, f, &changed);
+            }
         }
         dropped |= changed;
     }

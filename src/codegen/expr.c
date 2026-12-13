@@ -534,6 +534,28 @@ static void emit_concat_parts(CG *c, const Expr *const *parts, int k, int depth)
  * does. 0 (emitting nothing) when the handler's signature doesn't fit. */
 static int closure_known(CG *c, const Expr *e, const LuaFunc *K);
 
+static int metamethod_clone(CG *c, const LuaFunc *K, const Expr *const *ops, int n_ops, int unary) {
+    const FuncSig *sg = target_sig(c, K);
+    if (!sg || sg->n_clones == 0) return -1;
+    for (int ci = 0; ci < sg->n_clones; ci++) {
+        const FuncClone *cl = &sg->clones[ci];
+        if (unary && K->n_params >= 2 && cl->param_ty[1] != NT_ANY) continue;
+        int ok = 1;
+        for (int i = 0; i < K->n_params && ok; i++) {
+            NumTy pt = cl->param_ty[i];
+            if (i >= n_ops) {
+                if (pt != NT_ANY) ok = 0;
+            } else if (pt == NT_INT) {
+                if (!expr_is_int(c, ops[i])) ok = 0;
+            } else if (pt == NT_FLOAT) {
+                if (!expr_is_float(c, ops[i])) ok = 0;
+            }
+        }
+        if (ok) return ci;
+    }
+    return -1;
+}
+
 static int emit_direct_metamethod(CG *c, const Expr *e, int depth) {
     int rhs = 0, nilable = 0;
     int f = layout_metamethod(c, e, &rhs, &nilable);
@@ -544,19 +566,24 @@ static int emit_direct_metamethod(CG *c, const Expr *e, int depth) {
     int unary = e->kind == EXPR_UNOP;
     const Expr *ops[2] = {unary ? e->as.unop.operand : e->as.binop.lhs, unary ? NULL : e->as.binop.rhs};
     int n_ops = unary ? 1 : 2;
+    int ci = metamethod_clone(c, K, ops, n_ops, unary);
+    const NumTy *sig_pt = ci >= 0 ? sg->clones[ci].param_ty : sg->param_ty;
+    const unsigned char *cell = ci >= 0 ? sg->clones[ci].cell : sg->cell;
+    NumTy ret_ty = ci >= 0 ? sg->clones[ci].ret_ty : sg->ret_ty;
     /* argument i's operand: a unary operator passes its one operand twice */
     NumTy pt[2] = {NT_ANY, NT_ANY};
-    for (int i = 0; i < 2 && i < K->n_params; i++) pt[i] = sg->param_ty ? sg->param_ty[i] : NT_ANY;
+    for (int i = 0; i < 2 && i < K->n_params; i++) pt[i] = sig_pt ? sig_pt[i] : NT_ANY;
     if (unary && pt[1] != NT_ANY) return 0;
-    for (int i = 0; i < n_ops; i++) {
-        if (pt[i] == NT_INT && !expr_is_int(c, ops[i])) return 0;
-        if (pt[i] == NT_FLOAT && !expr_is_int(c, ops[i]) && !expr_is_float(c, ops[i])) return 0;
+    if (ci < 0) {
+        for (int i = 0; i < n_ops; i++) {
+            if (pt[i] == NT_INT && !expr_is_int(c, ops[i])) return 0;
+            if (pt[i] == NT_FLOAT && !expr_is_int(c, ops[i]) && !expr_is_float(c, ops[i])) return 0;
+        }
     }
     const char *event = unary ? (e->as.unop.op == UN_NEG ? "__unm" : "__len") : binop_event(e->as.binop.op);
     if (!unary || e->as.unop.op == UN_NEG) ex_op(c, e, OPC_GENERIC); /* as the generic path counts */
     int k = mt_alloc(c, 2);
     MCell t[2] = {mcell_tmp(k), mcell_tmp(k + 1)};
-    const unsigned char *cell = sg->cell;
     for (int i = 0; i < n_ops; i++) {
         if (cell && i < K->n_params && cell[i]) { /* the operand as a cell (FuncSig.cell) */
             emit_line(c, depth, "(block\n");      /* one folded instruction: this may be an operand */
@@ -572,9 +599,8 @@ static int emit_direct_metamethod(CG *c, const Expr *e, int depth) {
         else emit_expr(c, ops[i], depth + 1);
         emit_line(c, depth, ")\n");
     }
-    const char *rt = da1_result_type(c, K);
-    const char *box = strcmp(rt, "i64") == 0 ? "(call $make_int\n" : strcmp(rt, "f64") == 0 ? "(call $make_float\n"
-                                                                                            : NULL;
+    const char *box = ret_ty == NT_INT ? "(call $make_int\n" : ret_ty == NT_FLOAT ? "(call $make_float\n"
+                                                                                  : NULL;
     char icb[48], kb[160];
     const char *ic = ic_new(c, icb, sizeof icb);
     if (nilable) { /* a nil table operand: the generic operator (raises, or the other operand's handler) */
@@ -593,7 +619,8 @@ static int emit_direct_metamethod(CG *c, const Expr *e, int depth) {
     }
     emit_line(c, depth, "(block (result anyref)\n");
     if (box) emit_line(c, depth + 1, box);
-    emit_linef(c, depth + 1, "(call $user_%d_da1\n", K->func_idx);
+    if (ci >= 0) emit_linef(c, depth + 1, "(call $user_%d_c%d_1\n", K->func_idx, ci);
+    else emit_linef(c, depth + 1, "(call $user_%d_da1\n", K->func_idx);
     int known = c->clo_once && c->clo_once[K->func_idx]; /* the handler's one closure, in $clo<f> */
     if (known && !c->check) {
         emit_linef(c, depth + 2, "(ref.as_non_null (global.get $clo%d))\n", K->func_idx);
@@ -839,6 +866,32 @@ int direct_args_typed_ok(CG *c, const Expr *e, const LuaFunc *K) {
     return 1;
 }
 
+int direct_call_clone(CG *c, const Expr *e, const LuaFunc *K) {
+    const FuncSig *sg = target_sig(c, K);
+    if (!sg || sg->n_clones == 0) return -1;
+    for (int ci = 0; ci < sg->n_clones; ci++) {
+        const FuncClone *cl = &sg->clones[ci];
+        int ok = 1;
+        for (size_t i = 0; i < call_argc(e) && ok; i++) {
+            NumTy pt = cl->param_ty[i];
+            const Expr *a = call_arg(e, i);
+            if (e->kind == EXPR_METHOD_CALL && i == 0 && pt != NT_ANY) ok = 0;
+            else if (pt == NT_INT && !expr_is_int(c, a)) ok = 0;
+            else if (pt == NT_FLOAT && !expr_is_float(c, a)) ok = 0;
+        }
+        if (ok) return ci;
+    }
+    return -1;
+}
+
+NumTy direct_call_ret_ty(CG *c, const Expr *e, const LuaFunc *K) {
+    const FuncSig *sg = target_sig(c, K);
+    if (!sg) return NT_ANY;
+    int ci = direct_call_clone(c, e, K);
+    if (ci >= 0) return sg->clones[ci].ret_ty;
+    return direct_args_typed_ok(c, e, K) ? sg->ret_ty : NT_ANY;
+}
+
 /* `a` as a maybe cell, the four values a cell parameter takes (FuncSig.cell):
  * a typed number unboxed, a maybe-typed expression through its lowering,
  * anything else evaluated and classified ($unbox_num). `parked`: the value
@@ -882,11 +935,11 @@ static void emit_cell_arg(CG *c, const Expr *a, int parked, int depth) {
 /* Emit each argument of a direct call at its parameter's declared numeric type:
  * a raw i64 for NT_INT, a raw f64 for NT_FLOAT, a cell for a cell parameter,
  * else a boxed anyref. */
-static void emit_typed_args(CG *c, const Expr *e, const FuncSig *sg, int depth) {
+static void emit_typed_args(CG *c, const Expr *e, const NumTy *param_ty, const unsigned char *cell, int depth) {
     for (size_t i = 0; i < call_argc(e); i++) {
-        NumTy pt = (sg && sg->param_ty) ? sg->param_ty[i] : NT_ANY;
+        NumTy pt = param_ty ? param_ty[i] : NT_ANY;
         const Expr *a = call_arg(e, i);
-        if (sg && sg->cell && sg->cell[i]) emit_cell_arg(c, a, e->kind == EXPR_METHOD_CALL && i == 0, depth);
+        if (cell && cell[i]) emit_cell_arg(c, a, e->kind == EXPR_METHOD_CALL && i == 0, depth);
         else if (e->kind == EXPR_METHOD_CALL && i == 0) emit_line(c, depth, "(local.get $tmp_any)\n");
         else if (pt == NT_INT) emit_int_expr(c, a, depth);
         else if (pt == NT_FLOAT) emit_num_as_f64(c, a, depth);
@@ -908,10 +961,25 @@ const char *da1_result_type(CG *c, const LuaFunc *K) {
                                                                  : "anyref";
 }
 
+const char *da1_call_result_type(CG *c, const Expr *e, const LuaFunc *K) {
+    NumTy r = direct_call_ret_ty(c, e, K);
+    return r == NT_INT ? "i64" : r == NT_FLOAT ? "f64"
+                                               : "anyref";
+}
+
 /* Emit a direct call; `tail`: as `return_call $user_K_da1` (a proper tail
  * call from a single-value entry whose result type is the callee's). */
 static void emit_direct_call_as(CG *c, const Expr *e, const LuaFunc *K, const char *entry, int tail, int depth) {
     ex_call(c, e, CALL_DIRECT);
+    const FuncSig *sg = target_sig(c, K);
+    int ci = direct_call_clone(c, e, K);
+    int is_da1 = strcmp(entry, "da1") == 0;
+    const NumTy *param_ty = ci >= 0 ? sg->clones[ci].param_ty : (sg ? sg->param_ty : NULL);
+    const unsigned char *cell = ci >= 0 ? sg->clones[ci].cell : (sg ? sg->cell : NULL);
+    NumTy ret_ty = ci >= 0 ? sg->clones[ci].ret_ty : (sg ? sg->ret_ty : NT_ANY);
+    char ename[32];
+    if (ci >= 0) snprintf(ename, sizeof ename, is_da1 ? "c%d_1" : "c%d", ci);
+    else snprintf(ename, sizeof ename, "%s", entry);
     int maybe_nil = 0;
     /* A call the layout analysis pinned keeps the call frame the generic path
      * pushes (the depth guard behind "stack overflow", and the positions
@@ -925,17 +993,16 @@ static void emit_direct_call_as(CG *c, const Expr *e, const LuaFunc *K, const ch
     if (frame) layout_target(c, e, &maybe_nil);
     if (e->kind == EXPR_METHOD_CALL) emit_park_receiver(c, e, depth);
     if (tail) {
-        emit_linef(c, depth, "(return_call $user_%d_%s\n", K->func_idx, entry);
+        emit_linef(c, depth, "(return_call $user_%d_%s\n", K->func_idx, ename);
     } else if (frame) {
-        const FuncSig *sg = target_sig(c, K);
-        const char *rt = strcmp(entry, "da") == 0 ? "(ref $ArgArr)"
-                         : sg->ret_ty == NT_INT   ? "i64"
-                         : sg->ret_ty == NT_FLOAT ? "f64"
-                                                  : "anyref";
+        const char *rt = !is_da1              ? "(ref $ArgArr)"
+                         : ret_ty == NT_INT   ? "i64"
+                         : ret_ty == NT_FLOAT ? "f64"
+                                              : "anyref";
         emit_linef(c, depth, "(block (result %s)\n", rt);
         depth++;
     }
-    if (!tail) emit_linef(c, depth, "(call $user_%d_%s\n", K->func_idx, entry);
+    if (!tail) emit_linef(c, depth, "(call $user_%d_%s\n", K->func_idx, ename);
     if (closure_known(c, e, K) && !c->check) {
         if (e->kind == EXPR_METHOD_CALL) {
             emit_line(c, depth + 1, "(if (result (ref $LuaClosure)) (ref.is_null (local.get $tmp_any))\n");
@@ -956,7 +1023,7 @@ static void emit_direct_call_as(CG *c, const Expr *e, const LuaFunc *K, const ch
         if (c->check && closure_known(c, e, K)) pc_clo_close(c, e->line, K, depth + 1);
         if (c->check) pc_fid_close(c, e->line, K, depth + 1);
     }
-    emit_typed_args(c, e, target_sig(c, K), depth + 1);
+    emit_typed_args(c, e, param_ty, cell, depth + 1);
     if (frame)
         emit_linef(c, depth + 1, "(call %s (i32.const %d) (i32.const %d))\n",
                    tail ? "$replace_top_call_frame" : "$push_call_frame", e->line, fn_frame_weight(c, K));
@@ -980,7 +1047,7 @@ int emit_direct_tail_call(CG *c, const Expr *e, const char *ret_type, int depth)
         emit_direct_call_as(c, e, K, "da", 1, depth);
         return 1;
     }
-    if (strcmp(da1_result_type(c, K), ret_type) != 0) return 0;
+    if (strcmp(da1_call_result_type(c, e, K), ret_type) != 0) return 0;
     emit_direct_call_as(c, e, K, "da1", 1, depth);
     return 1;
 }

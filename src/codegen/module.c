@@ -217,27 +217,40 @@ int fn_frame_weight(CG *c, const LuaFunc *fn) {
     return 8 * locals + 300;
 }
 
-/* Emit one wasm entry (FnEntry) of Lua function `fn`. */
-static void emit_user_function(CG *c, const LuaFunc *fn, FnEntry entry) {
+/* Emit one wasm entry (FnEntry) of Lua function `fn`. `clone_idx >= 0` selects
+ * a specialized numeric direct-entry clone (`$user_<f>_c<k>` / `_c<k>_1`). */
+static void emit_user_function(CG *c, const LuaFunc *fn, FnEntry entry, int clone_idx) {
     WatBuilder *w = c->w;
     int direct = entry == ENTRY_DIRECT || entry == ENTRY_DIRECT1;
     int fast = entry == ENTRY_FAST;
     const FuncSig *sg = (c->opt_int && fn->func_idx >= 0 && fn->func_idx < c->n_sigs)
                             ? &c->sigs[fn->func_idx]
                             : NULL;
-    /* Typed direct entries seed their parameter slots from the signature; the
-     * generic entry and the main chunk leave parameters boxed. */
-    const NumTy *param_seed = (direct && sg) ? sg->param_ty : NULL;
-    NumTy ret_ty = (entry == ENTRY_DIRECT1 && sg) ? sg->ret_ty : NT_ANY;
+    const FuncClone *cl = (direct && sg && clone_idx >= 0 && clone_idx < sg->n_clones)
+                              ? &sg->clones[clone_idx]
+                              : NULL;
+    /* Typed direct entries seed their parameter slots from the signature (or
+     * clone); the generic entry and the main chunk leave parameters boxed. */
+    const NumTy *param_seed = cl ? cl->param_ty : (direct && sg) ? sg->param_ty
+                                                                 : NULL;
+    const unsigned char *sig_cell = cl ? cl->cell : (direct && sg) ? sg->cell
+                                                                   : NULL;
+    NumTy ret_ty = (entry == ENTRY_DIRECT1) ? (cl ? cl->ret_ty : sg ? sg->ret_ty
+                                                                    : NT_ANY)
+                                            : NT_ANY;
     if (direct) {
         /* Direct-args entry: closure + one (typed) param per declared parameter,
          * no $args/$ArgArr. $user_N_da1 returns a single value of
          * the inferred result type; otherwise ($user_N_da) the array-based
          * return. Same body as $user_N either way. */
-        wat_appendf(w, "  (func $user_%d_%s (param $closure (ref $LuaClosure))",
-                    fn->func_idx, entry == ENTRY_DIRECT1 ? "da1" : "da");
+        if (cl)
+            wat_appendf(w, "  (func $user_%d_c%d%s (param $closure (ref $LuaClosure))",
+                        fn->func_idx, clone_idx, entry == ENTRY_DIRECT1 ? "_1" : "");
+        else
+            wat_appendf(w, "  (func $user_%d_%s (param $closure (ref $LuaClosure))",
+                        fn->func_idx, entry == ENTRY_DIRECT1 ? "da1" : "da");
         for (int i = 0; i < fn->n_params; i++) {
-            if (sg && sg->cell[i]) /* a maybe cell (FuncSig.cell) */
+            if (sig_cell && sig_cell[i]) /* a maybe cell (FuncSig.cell) */
                 wat_appendf(w, " (param $pt%d i32) (param $pi%d i64) (param $pf%d f64) (param $p%d anyref)", i, i, i, i);
             else wat_appendf(w, " (param $p%d %s)", i, num_wat_ty(param_seed ? param_seed[i] : NT_ANY));
         }
@@ -266,7 +279,7 @@ static void emit_user_function(CG *c, const LuaFunc *fn, FnEntry entry) {
     body_begin(c, &b, param_seed);
     /* a cell parameter is a maybe slot, set from its cell (fewer temporaries
      * than body_begin sized for: its reads become immediate) */
-    const unsigned char *cell = direct && sg && b.ismaybe ? sg->cell : NULL;
+    const unsigned char *cell = direct && sig_cell && b.ismaybe ? sig_cell : NULL;
     for (int i = 0; cell && i < fn->n_params; i++)
         if (cell[i]) b.ismaybe[i] = 1;
     body_declare_locals(c, &b, fast, fn->is_vararg);
@@ -1209,16 +1222,20 @@ static void emit_user_functions(CG *c) {
     const ParseResult *pr = c->pr;
     wat_append(c->w, "  ;; --- user functions ---\n");
     for (size_t i = 0; i < pr->funcs.count; i++) {
-        emit_user_function(c, pr->funcs.items[i], ENTRY_GENERIC);
-        if (fn_has_fast_entry(c, pr->funcs.items[i])) emit_user_function(c, pr->funcs.items[i], ENTRY_FAST);
+        emit_user_function(c, pr->funcs.items[i], ENTRY_GENERIC, -1);
+        if (fn_has_fast_entry(c, pr->funcs.items[i])) emit_user_function(c, pr->funcs.items[i], ENTRY_FAST, -1);
         /* Direct-call fast entries (non-vararg only): _da returns the result
          * array (multi-value call contexts), _da1 returns a single value
          * (single-value contexts — no result-array allocation). Emitted only
          * when some direct-call site actually targets this function (has_site),
          * otherwise they would be dead code. */
         if (c->opt_int && !pr->funcs.items[i]->is_vararg && c->sigs[i].has_site) {
-            emit_user_function(c, pr->funcs.items[i], ENTRY_DIRECT);
-            emit_user_function(c, pr->funcs.items[i], ENTRY_DIRECT1);
+            emit_user_function(c, pr->funcs.items[i], ENTRY_DIRECT, -1);
+            emit_user_function(c, pr->funcs.items[i], ENTRY_DIRECT1, -1);
+            for (int k = 0; k < c->sigs[i].n_clones; k++) {
+                emit_user_function(c, pr->funcs.items[i], ENTRY_DIRECT, k);
+                emit_user_function(c, pr->funcs.items[i], ENTRY_DIRECT1, k);
+            }
         }
         if (!c->ok) break;
     }

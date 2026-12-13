@@ -205,3 +205,4 @@ pass	hoist_array_bounds	loop-invariant backing-array and bounds hoisting, per-it
 pass	float_func_lnum	function-level $lnum == 0 fast path and mixed->float->mixed transitions
 pass	table_sort_spec	specialized table.sort(t, cmp) for statically known comparators
 pass	string_fast_spec	string method direct lowering (s:byte) and compiled constant string.format
+pass	direct_clone_num	numeric direct-entry cloning for mixed int/float calls, methods, metamethods, and tail calls

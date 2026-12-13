@@ -104,6 +104,15 @@ typedef enum { NT_ANY = 0,
                NT_INT,
                NT_FLOAT,
                NT_UNSET } NumTy;
+#define CLONE_MAX        4
+#define CLONE_MAX_PARAMS 4
+
+typedef struct {
+    NumTy param_ty[CLONE_MAX_PARAMS];
+    NumTy ret_ty;
+    unsigned char cell[CLONE_MAX_PARAMS];
+} FuncClone;
+
 typedef struct {
     NumTy *param_ty; /* [n_params]; NULL when n_params == 0 */
     int n_params;
@@ -117,6 +126,8 @@ typedef struct {
      * captured) that some site has passed a number. */
     unsigned char *cell;
     unsigned char *num_hint; /* inference only: a site passed a number or arithmetic */
+    int n_clones;
+    FuncClone clones[CLONE_MAX];
 } FuncSig;
 
 /* --explain: why a slot analysis dropped a local (the first store that
@@ -546,8 +557,11 @@ void sfmt_emit_module(CG *c);
 const FuncSig *target_sig(CG *c, const LuaFunc *K);
 NumTy expr_num_ty(CG *c, const Expr *e);
 int direct_args_typed_ok(CG *c, const Expr *e, const LuaFunc *K);
+int direct_call_clone(CG *c, const Expr *e, const LuaFunc *K);
+NumTy direct_call_ret_ty(CG *c, const Expr *e, const LuaFunc *K);
 void emit_typed_direct_call1(CG *c, const Expr *e, const LuaFunc *K, int depth);
 const char *da1_result_type(CG *c, const LuaFunc *K);
+const char *da1_call_result_type(CG *c, const Expr *e, const LuaFunc *K);
 int emit_direct_tail_call(CG *c, const Expr *e, const char *ret_type, int depth);
 int fn_has_fast_entry(const CG *c, const LuaFunc *fn);
 int fast_call_nargs(const CG *c, const Expr *e);
