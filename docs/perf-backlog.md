@@ -225,6 +225,19 @@ see Done): cost fannkuch / particles 2% and up to 13% module size.
 
 ## Done
 
+**Integers tagged in float array parts; integer accumulators enter float
+versions** (2026-12, design note 31). A dense float part holds integers
+as signalling NaNs. A per-table flag (`$iarr == $g_ftag_mark`) lets loops
+that rehoist a table every iteration skip the per-element check. A float
+version converts an integer accumulator (`local a = 0`) on entry when its
+loop starts `a = a + <float>`. `table.sort` with an integer comparator
+sorts an all-integer mixed part through a copy. Wall clock, best of 7 A/B:
+particles 0.175 -> 0.123 s, spectralnorm 0.043 -> 0.039, nbody_arr
+0.045 -> 0.044; the rest within noise. LuaJIT: 0.102 / 0.033 / 0.034.
+What's left on particles: its depth sort's comparator (12%, a call per
+compare that returns a boxed boolean), the `alive` reads through a mixed
+`$TArr` (it gets nil stores), and `y = 600` making `py` keep tags.
+
 **Read-only stdlib** (2026-11-22). In a globally closed program that never
 stores into the stdlib, `math.max(...)` and `print(...)` read the builtin's
 closure global (`$g_builtin_math_max`) instead of probing `_G` and then the

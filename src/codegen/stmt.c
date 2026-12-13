@@ -265,9 +265,23 @@ static void emit_store_value_cell(CG *c, const Expr *v, MCell *vc, int depth) {
                 emit_line(c, depth + 2, ")\n");
                 pc_hoist_check(c, h->akind, "(local.get $ix_t)", ab, "(local.get $ix_i)", v->line, depth + 2);
             }
-            emit_linef(c, depth + 2, "(local.set %s (array.get %s (local.get %s%d) (local.get $ix_i)))\n",
-                       flt ? vc->sf : vc->si, aty, aloc, h->slot);
-            emit_linef(c, depth + 2, "(local.set %s (i32.const %d)))\n", vc->st, flt ? TAG_FLOAT : TAG_INT);
+            if (flt && h->no_ints && c->check) {
+                emit_linef(c, depth + 2, "(local.set %s\n", vc->sf);
+                pc_ftag_free_open(c, depth + 3);
+                emit_linef(c, depth + 4, "(array.get $FArr (local.get %s%d) (local.get $ix_i))\n", aloc, h->slot);
+                pc_ftag_free_close(c, v->line, depth + 3);
+                emit_line(c, depth + 2, ")\n");
+            } else {
+                emit_linef(c, depth + 2, "(local.set %s (array.get %s (local.get %s%d) (local.get $ix_i)))\n",
+                           flt ? vc->sf : vc->si, aty, aloc, h->slot);
+            }
+            emit_linef(c, depth + 2, "(local.set %s (i32.const %d))\n", vc->st, flt ? TAG_FLOAT : TAG_INT);
+            if (flt && !h->no_ints) /* an integer tagged in the float part (note 31) */
+                emit_linef(c, depth + 2,
+                           "(if (f64.ne %s %s) (then (if (call $ftag_is %s)"
+                           " (then (local.set %s (call $ftag_dec %s)) (local.set %s (i32.const %d))))))\n",
+                           vc->f, vc->f, vc->f, vc->si, vc->f, vc->st, TAG_INT);
+            emit_line(c, depth + 2, ")\n");
             emit_line(c, depth + 1, "(else\n");
             emit_line(c, depth + 2, "(call $lua_index_ik_cell\n");
             emit_expr(c, v->as.index.table, depth + 3);
@@ -348,6 +362,37 @@ static void emit_index_store_from(CG *c, const AssignTarget *tgt, const char *tb
                 emit_line(c, depth + 1, "))\n");
                 return;
             }
+            if (flt) {
+                /* A float, or an integer tagged in the float part (note 31);
+                 * anything else leaves the hoisted part. */
+                emit_linef(c, depth,
+                           "(if (i64.lt_u (i64.sub %s (i64.const 1)) (i64.extend_i32_u (local.get $hal%d)))\n", kc->i,
+                           h->slot);
+                emit_line(c, depth + 1, "(then\n");
+                emit_linef(c, depth + 2, "(local.set $ix_i (i32.wrap_i64 (i64.sub %s (i64.const 1))))\n", kc->i);
+                pc_hoist_check(c, h->akind, tb, ab, "(local.get $ix_i)", ke->line, depth + 2);
+                emit_linef(c, depth + 2, "(if (i32.eq %s (i32.const %d))\n", vc->t, TAG_FLOAT);
+                emit_linef(c, depth + 3, "(then (array.set $FArr %s (local.get $ix_i) %s))\n", ab, vc->f);
+                /* an integer is tagged, unless the loop's reads trust there is none */
+                if (h->no_ints)
+                    emit_linef(c, depth + 3, "(else (if (i32.const 0)\n");
+                else
+                    emit_linef(c, depth + 3, "(else (if (i32.and (i32.eq %s (i32.const %d)) (call $ftag_fits %s))\n",
+                               vc->t, TAG_INT, vc->i);
+                emit_linef(c, depth + 4,
+                           "(then (struct.set $LuaTable $iarr (ref.cast (ref $LuaTable) %s) (global.get $g_ftag_mark))"
+                           " (array.set $FArr %s (local.get $ix_i) (call $ftag_enc %s)))\n",
+                           tb, ab, vc->i);
+                emit_linef(c, depth + 4, "(else (call $lua_tabset_ik_miss %s %s %s) (local.set $hal%d (i32.const 0))\n",
+                           tb, kc->i, box, h->slot);
+                emit_hoist_inval_alias(c, tgt->as.index.table, h, depth + 5);
+                emit_line(c, depth + 4, ")))))\n");
+                emit_linef(c, depth + 1, "(else (call $lua_tabset_ik_miss %s %s %s) (local.set $hal%d (i32.const 0))\n",
+                           tb, kc->i, box, h->slot);
+                emit_hoist_inval_alias(c, tgt->as.index.table, h, depth + 2);
+                emit_line(c, depth + 1, "))\n");
+                return;
+            }
             /* Dynamic lowered cell (e.g. q[i] = q[j] inside a swap loop) */
             emit_linef(c, depth,
                        "(if (i32.and (i32.eq %s (i32.const %d))"
@@ -361,81 +406,6 @@ static void emit_index_store_from(CG *c, const AssignTarget *tgt, const char *tb
                        tb, kc->i, box, h->slot);
             emit_hoist_inval_alias(c, tgt->as.index.table, h, depth + 2);
             emit_line(c, depth + 1, "))\n");
-            return;
-        }
-        if (h && h->akind == 3) {
-            const Expr *ke = tgt->as.index.key;
-            char tabb[32];
-            snprintf(tabb, sizeof tabb, "(local.get $hta%d)", h->slot);
-            if (vc->static_tag == TAG_FLOAT) {
-                emit_linef(c, depth,
-                           "(if (i64.lt_u (i64.sub %s (i64.const 1)) (i64.extend_i32_u (local.get $hal%d)))\n", kc->i,
-                           h->slot);
-                emit_line(c, depth + 1, "(then\n");
-                emit_linef(c, depth + 2, "(local.set $ix_i (i32.wrap_i64 (i64.sub %s (i64.const 1))))\n", kc->i);
-                pc_hoist_check(c, 3, tb, tabb, "(local.get $ix_i)", ke->line, depth + 2);
-                emit_linef(c, depth + 2, "(local.set $ix_v (array.get $TArr %s (local.get $ix_i)))\n", tabb);
-                emit_line(c, depth + 2, "(if (ref.test (ref $FMark) (local.get $ix_v))\n");
-                emit_linef(c, depth + 3, "(then (array.set $FArr (local.get $hfa%d) (local.get $ix_i) %s))\n", h->slot,
-                           vc->f);
-                emit_line(c, depth + 3, "(else (if (ref.is_null (local.get $ix_v))\n");
-                emit_linef(c, depth + 4, "(then (call $lua_tabset_ik_f %s %s %s) (local.set $hal%d (i32.const 0)))\n",
-                           tb, kc->i, vc->f, h->slot);
-                emit_linef(c, depth + 4,
-                           "(else (array.set $TArr %s (local.get $ix_i) (global.get $g_fmark))"
-                           " (array.set $FArr (local.get $hfa%d) (local.get $ix_i) %s))))))\n",
-                           tabb, h->slot, vc->f);
-                emit_linef(c, depth + 1, "(else (call $lua_tabset_ik_f %s %s %s) (local.set $hal%d (i32.const 0))))\n",
-                           tb, kc->i, vc->f, h->slot);
-                return;
-            }
-            if (vc->static_tag == TAG_INT) {
-                emit_linef(c, depth,
-                           "(if (i32.and (i64.lt_u (i64.sub %s (i64.const 1)) (i64.extend_i32_u (local.get $hal%d)))"
-                           " (i64.le_u (i64.add %s (i64.const 1073741824)) (i64.const 2147483647)))\n",
-                           kc->i, h->slot, vc->i);
-                emit_line(c, depth + 1, "(then\n");
-                emit_linef(c, depth + 2, "(local.set $ix_i (i32.wrap_i64 (i64.sub %s (i64.const 1))))\n", kc->i);
-                pc_hoist_check(c, 3, tb, tabb, "(local.get $ix_i)", ke->line, depth + 2);
-                emit_linef(c, depth + 2, "(if (ref.is_null (array.get $TArr %s (local.get $ix_i)))\n", tabb);
-                emit_linef(c, depth + 3, "(then (call $lua_tabset_ik_i %s %s %s) (local.set $hal%d (i32.const 0)))\n",
-                           tb, kc->i, vc->i, h->slot);
-                emit_linef(c, depth + 3, "(else (array.set $TArr %s (local.get $ix_i) (ref.i31 (i32.wrap_i64 %s))))))\n",
-                           tabb, vc->i);
-                emit_linef(c, depth + 1, "(else (call $lua_tabset_ik_i %s %s %s) (local.set $hal%d (i32.const 0))))\n",
-                           tb, kc->i, vc->i, h->slot);
-                return;
-            }
-            /* Dynamic lowered cell (e.g. py[id] = y where y is float or int 600) */
-            emit_linef(c, depth,
-                       "(if (i64.lt_u (i64.sub %s (i64.const 1)) (i64.extend_i32_u (local.get $hal%d)))\n", kc->i,
-                       h->slot);
-            emit_line(c, depth + 1, "(then\n");
-            emit_linef(c, depth + 2, "(local.set $ix_i (i32.wrap_i64 (i64.sub %s (i64.const 1))))\n", kc->i);
-            pc_hoist_check(c, 3, tb, tabb, "(local.get $ix_i)", ke->line, depth + 2);
-            emit_linef(c, depth + 2, "(local.set $ix_v (array.get $TArr %s (local.get $ix_i)))\n", tabb);
-            emit_linef(c, depth + 2, "(if (i32.eq %s (i32.const %d))\n", vc->t, TAG_FLOAT);
-            emit_line(c, depth + 3, "(then (if (ref.test (ref $FMark) (local.get $ix_v))\n");
-            emit_linef(c, depth + 4, "(then (array.set $FArr (local.get $hfa%d) (local.get $ix_i) %s))\n", h->slot,
-                       vc->f);
-            emit_line(c, depth + 4, "(else (if (ref.is_null (local.get $ix_v))\n");
-            emit_linef(c, depth + 5, "(then (call $lua_tabset_ik_f %s %s %s) (local.set $hal%d (i32.const 0)))\n", tb,
-                       kc->i, vc->f, h->slot);
-            emit_linef(c, depth + 5,
-                       "(else (array.set $TArr %s (local.get $ix_i) (global.get $g_fmark))"
-                       " (array.set $FArr (local.get $hfa%d) (local.get $ix_i) %s))))))\n",
-                       tabb, h->slot, vc->f);
-            emit_linef(c, depth + 3,
-                       "(else (if (i32.and (i32.eq %s (i32.const %d))"
-                       " (i32.and (i32.eqz (ref.is_null (local.get $ix_v)))"
-                       " (i64.le_u (i64.add %s (i64.const 1073741824)) (i64.const 2147483647))))\n",
-                       vc->t, TAG_INT, vc->i);
-            emit_linef(c, depth + 4, "(then (array.set $TArr %s (local.get $ix_i) (ref.i31 (i32.wrap_i64 %s))))\n",
-                       tabb, vc->i);
-            emit_linef(c, depth + 4, "(else (call $lua_tabset_ik_miss %s %s %s) (local.set $hal%d (i32.const 0)))))))\n",
-                       tb, kc->i, box, h->slot);
-            emit_linef(c, depth + 1, "(else (call $lua_tabset_ik_miss %s %s %s) (local.set $hal%d (i32.const 0))))\n",
-                       tb, kc->i, box, h->slot);
             return;
         }
         if (h && h->akind == 4) {
@@ -1428,6 +1398,8 @@ typedef struct {
     int seq;              /* the statement being scanned, in preorder */
     const Expr **lenient; /* float reads an integer element may also satisfy */
     int n_len, cap_len;
+    int *uses;              /* [nl]: reads of each local in the loop */
+    const Expr **init_read; /* [nl]: the float read `local v = t[k]` binds v to */
 } SpecScan;
 
 /* Does `e` read an element a float version could speculate on? */
@@ -1494,7 +1466,24 @@ static void spec_lenient(SpecScan *x, const Expr *e) {
         const Expr *other = side[1 - i];
         int is_arr_f = spec_qualifies(x->c, side[i]) == FV_FLOAT;
         int is_fld_num = !is_arr_f && side[i]->kind == EXPR_INDEX && layout_read(x->c, side[i], NULL, NULL) == LK_NUM;
-        if (!is_arr_f && !is_fld_num) continue;
+        if (!is_arr_f && !is_fld_num) {
+            /* `local v = t[k]` read once, here (the inliner binds an operand
+             * so to keep evaluation order): converting at the read is the
+             * conversion this operator makes */
+            const Expr *v = side[i];
+            if (cmp || v->kind != EXPR_VAR || v->as.var.kind != VAR_LOCAL || v->as.var.idx < 0 ||
+                v->as.var.idx >= x->nl)
+                continue;
+            int slot = v->as.var.idx;
+            const Expr *r = x->init_read[slot];
+            if (!r || x->uses[slot] != 1 || x->reassigned[slot] || (x->c->cur_captured && x->c->cur_captured[slot]))
+                continue;
+            if (!(op == BIN_DIV || op == BIN_POW || (expr_is_float(x->c, other) && !spec_reads_in(x->c, other))))
+                continue;
+            for (int k = 0; k < x->sp->n_reads; k++)
+                if (x->sp->reads[k] == r && x->sp->kind[k] == FV_FLOAT && !x->sp->is_field[k]) x->sp->lenient[k] = 1;
+            continue;
+        }
         if (is_arr_f && cmp) continue;
         int ok = cmp || op == BIN_DIV || op == BIN_POW || (expr_is_float(x->c, other) && !spec_reads_in(x->c, other));
         if (!ok) continue;
@@ -1631,6 +1620,12 @@ static void spec_scan_stmt(const Stmt *s, SpecScan *x) {
     x->seq++;
     x->loops += loop;
     for_each_own_expr(s, spec_expr, x);
+    if (s->kind == STMT_LOCAL && s->as.local.n_names == 1 && s->as.local.n_values == 1 && !s->as.local.attribs &&
+        x->loops == 0) {
+        int slot = s->as.local.local_idxs[0];
+        if (slot >= 0 && slot < x->nl && spec_qualifies(x->c, s->as.local.values[0]) == FV_FLOAT)
+            x->init_read[slot] = s->as.local.values[0];
+    }
     for_each_nested_block(s, spec_scan_block, x);
     x->loops -= loop;
 }
@@ -1651,6 +1646,18 @@ static void spec_free(SpecLoop *sp) {
     free(sp->cache);
 }
 
+typedef struct {
+    int *uses;
+    int nl;
+} SpecUses;
+static void spec_use_expr(const Expr *e, void *ctx) {
+    SpecUses *u = ctx;
+    if (e->kind == EXPR_VAR && e->as.var.kind == VAR_LOCAL && e->as.var.idx >= 0 && e->as.var.idx < u->nl)
+        u->uses[e->as.var.idx]++;
+    for_each_subexpr(e, spec_use_expr, ctx);
+}
+static void spec_use_stmt(const Stmt *s, void *ctx) { for_each_own_expr(s, spec_use_expr, ctx); }
+
 /* The speculated reads of loop `s` (a numeric for), into *sp; 0 when none. */
 static int spec_build(CG *c, const Stmt *s, const unsigned char *decl, SpecLoop *sp) {
     const Block *body = fv_body(s);
@@ -1667,7 +1674,10 @@ static int spec_build(CG *c, const Stmt *s, const unsigned char *decl, SpecLoop 
                   .late = xcalloc((size_t)nl + 1, 1),
                   .reassigned = xcalloc((size_t)nl + 1, 1),
                   .late_alias = xcalloc((size_t)nl + 1, sizeof(Expr *)),
+                  .uses = xcalloc((size_t)nl + 1, sizeof(int)),
+                  .init_read = xcalloc((size_t)nl + 1, sizeof(Expr *)),
                   .nl = nl};
+    walk_stmts(body, spec_use_stmt, &(SpecUses){x.uses, nl});
     x.n_up = c->cur_func_idx >= 0 ? c->pr->funcs.items[c->cur_func_idx]->n_upvalues : 0;
     x.late_up = xcalloc((size_t)x.n_up + 1, 1);
     for (size_t i = b; i < body->count; i++) /* the statement and those nested in it */
@@ -1680,6 +1690,8 @@ static int spec_build(CG *c, const Stmt *s, const unsigned char *decl, SpecLoop 
     free(x.late_up);
     free(x.reassigned);
     free(x.late_alias);
+    free(x.uses);
+    free(x.init_read);
     free(x.lenient);
     if (!sp->n_reads) {
         spec_free(sp);
@@ -1791,6 +1803,27 @@ int spec_read(const CG *c, const Expr *e) {
     return 0;
 }
 
+/* The f64 of hoisted float part `arr` at `idx`: an integer tagged there
+ * (design note 31) converts when `lenient` (the consumer makes a float of it
+ * anyway), else fails the speculation. No check when the analysis proves
+ * the part never holds an integer. */
+static void emit_hoisted_fread(CG *c, const HoistArr *h, const char *arr, const char *idx, int lenient, int label,
+                               int depth) {
+    if (h->no_ints) {
+        if (c->check) pc_ftag_free_open(c, depth);
+        emit_linef(c, depth + c->check, "(array.get $FArr %s %s)\n", arr, idx);
+        if (c->check) pc_ftag_free_close(c, h->sample->line, depth);
+        return;
+    }
+    int n = c->next_label++;
+    emit_linef(c, depth, "(block $fr%d (result f64)\n", n);
+    emit_linef(c, depth + 1, "(local.set $ix_f (array.get $FArr %s %s))\n", arr, idx);
+    emit_linef(c, depth + 1, "(drop (br_if $fr%d (local.get $ix_f) (f64.eq (local.get $ix_f) (local.get $ix_f))))\n",
+               n);
+    if (lenient) emit_line(c, depth + 1, "(call $fslot_num (local.get $ix_f)))\n");
+    else emit_linef(c, depth + 1, "(br_if $sr_%d (call $ftag_is (local.get $ix_f))) (local.get $ix_f))\n", label);
+}
+
 /* Inline speculated array read into an f64 or i64, branching to $sr_<label>
  * on any failure (non-table, out of range, wrong kind). Evaluates table and
  * key onto the stack first so nested index expressions don't clobber $ix_*. */
@@ -1811,9 +1844,13 @@ static void emit_spec_probe(CG *c, const Expr *e, int ints, int lenient, int lab
                 emit_expr(c, e->as.index.table, depth + 2);
                 emit_line(c, depth + 1, ")\n");
                 pc_hoist_check(c, h->akind, "(local.get $ix_t)", ab, ib, e->line, depth + 1);
-                emit_linef(c, depth + 1, "(array.get %s %s %s))\n", aty, ab, ib);
-            } else {
+                if (ints) emit_linef(c, depth + 1, "(array.get %s %s %s)\n", aty, ab, ib);
+                else emit_hoisted_fread(c, h, ab, ib, lenient, label, depth + 1);
+                emit_line(c, depth, ")\n");
+            } else if (ints) {
                 emit_linef(c, depth, "(array.get %s %s %s)\n", aty, ab, ib);
+            } else {
+                emit_hoisted_fread(c, h, ab, ib, lenient, label, depth);
             }
             return;
         }
@@ -1827,10 +1864,14 @@ static void emit_spec_probe(CG *c, const Expr *e, int ints, int lenient, int lab
                 emit_linef(c, depth + 1, "(local.set $ix_i (i32.wrap_i64 (i64.sub (local.get $L%d) (i64.const 1))))\n",
                            h->counter_slot);
                 pc_hoist_check(c, h->akind, "(local.get $ix_t)", ab, "(local.get $ix_i)", e->line, depth + 1);
-                emit_linef(c, depth + 1, "(array.get %s %s (local.get $ix_i)))\n", aty, ab);
+                if (ints) emit_linef(c, depth + 1, "(array.get %s %s (local.get $ix_i))\n", aty, ab);
+                else emit_hoisted_fread(c, h, ab, "(local.get $ix_i)", lenient, label, depth + 1);
+                emit_line(c, depth, ")\n");
             } else {
-                emit_linef(c, depth, "(array.get %s %s (i32.wrap_i64 (i64.sub (local.get $L%d) (i64.const 1))))\n",
-                           aty, ab, h->counter_slot);
+                char ib[96];
+                snprintf(ib, sizeof ib, "(i32.wrap_i64 (i64.sub (local.get $L%d) (i64.const 1)))", h->counter_slot);
+                if (ints) emit_linef(c, depth, "(array.get %s %s %s)\n", aty, ab, ib);
+                else emit_hoisted_fread(c, h, ab, ib, lenient, label, depth);
             }
             return;
         }
@@ -1850,15 +1891,17 @@ static void emit_spec_probe(CG *c, const Expr *e, int ints, int lenient, int lab
             emit_line(c, depth + 1, ")\n");
             pc_hoist_check(c, h->akind, "(local.get $ix_t)", ab, "(local.get $ix_i)", e->line, depth + 1);
         }
-        emit_linef(c, depth + 1, "(array.get %s %s (local.get $ix_i)))\n", aty, ab);
+        if (ints) emit_linef(c, depth + 1, "(array.get %s %s (local.get $ix_i))\n", aty, ab);
+        else emit_hoisted_fread(c, h, ab, "(local.get $ix_i)", lenient, label, depth + 1);
+        emit_line(c, depth, ")\n");
         return;
     }
-    if (h && ((!ints && h->akind == 3) || (ints && h->akind == 4))) {
+    if (h && ints && h->akind == 4) {
         const Expr *ke = e->as.index.key;
         int n = c->next_label++;
         char tabb[32], ib[64];
         snprintf(tabb, sizeof tabb, "(local.get $hta%d)", h->slot);
-        emit_linef(c, depth, "(block $spd%d (result %s)\n", n, ints ? "i64" : "f64");
+        emit_linef(c, depth, "(block $spd%d (result i64)\n", n);
         if (codegen_spec_fail > 0) emit_linef(c, depth + 1, "(br_if $sr_%d (call $spec_inject))\n", label);
         if (h->min_alen > 0 && ke->kind == EXPR_INT && ke->as.i_val >= 1 && ke->as.i_val <= h->min_alen) {
             snprintf(ib, sizeof ib, "(i32.const %d)", (int)(ke->as.i_val - 1));
@@ -1884,35 +1927,12 @@ static void emit_spec_probe(CG *c, const Expr *e, int ints, int lenient, int lab
             pc_hoist_check(c, h->akind, "(local.get $ix_t)", tabb, ib, e->line, depth + 1);
         }
         emit_linef(c, depth + 1, "(local.set $ix_v (array.get $TArr %s %s))\n", tabb, ib);
-        if (ints) {
-            emit_line(c, depth + 1, "(if (ref.test (ref i31) (local.get $ix_v))\n");
-            emit_linef(c, depth + 2,
-                       "(then (br $spd%d (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (local.get $ix_v)))))))\n",
-                       n);
-            emit_line(c, depth + 1, "(if (ref.test (ref $LuaInt) (local.get $ix_v))\n");
-            emit_linef(c, depth + 2, "(then (br $spd%d (struct.get $LuaInt $v (ref.cast (ref $LuaInt) (local.get $ix_v))))))\n",
-                       n);
-        } else {
-            emit_line(c, depth + 1, "(if (ref.test (ref $FMark) (local.get $ix_v))\n");
-            emit_linef(c, depth + 2, "(then (br $spd%d (array.get $FArr (local.get $hfa%d) %s))))\n", n, h->slot, ib);
-            if (lenient) {
-                emit_line(c, depth + 1, "(if (ref.test (ref i31) (local.get $ix_v))\n");
-                emit_linef(c, depth + 2,
-                           "(then (br $spd%d (f64.convert_i32_s (i31.get_s (ref.cast (ref i31) (local.get $ix_v)))))))\n",
-                           n);
-                emit_line(c, depth + 1, "(if (ref.test (ref $LuaInt) (local.get $ix_v))\n");
-                emit_line(c, depth + 2,
-                          "(then (local.set $ix_k (struct.get $LuaInt $v (ref.cast (ref $LuaInt) (local.get $ix_v))))\n");
-                emit_linef(c, depth + 3,
-                           "(br_if $sr_%d (i64.gt_u (i64.add (local.get $ix_k) (i64.const 9007199254740992))"
-                           " (i64.const 18014398509481984)))\n",
-                           label);
-                emit_linef(c, depth + 3, "(br $spd%d (f64.convert_i64_s (local.get $ix_k)))))\n", n);
-            }
-            emit_line(c, depth + 1, "(if (ref.test (ref $LuaFloat) (local.get $ix_v))\n");
-            emit_linef(c, depth + 2, "(then (br $spd%d (struct.get $LuaFloat $v (ref.cast (ref $LuaFloat) (local.get $ix_v))))))\n",
-                       n);
-        }
+        emit_line(c, depth + 1, "(if (ref.test (ref i31) (local.get $ix_v))\n");
+        emit_linef(c, depth + 2,
+                   "(then (br $spd%d (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (local.get $ix_v)))))))\n", n);
+        emit_line(c, depth + 1, "(if (ref.test (ref $LuaInt) (local.get $ix_v))\n");
+        emit_linef(c, depth + 2, "(then (br $spd%d (struct.get $LuaInt $v (ref.cast (ref $LuaInt) (local.get $ix_v))))))\n",
+                   n);
         emit_linef(c, depth + 1, "(br $sr_%d))\n", label);
         return;
     }
@@ -1936,6 +1956,13 @@ static void emit_spec_probe(CG *c, const Expr *e, int ints, int lenient, int lab
                    "(then (br $spd%d (array.get $I64Arr"
                    " (ref.as_non_null (struct.get $LuaTable $iarr (local.get $ix_tt))) (local.get $ix_i)))))\n",
                    n);
+        /* an integer tagged in a float part (note 31) */
+        emit_line(c, depth + 1, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 1))\n");
+        emit_line(c, depth + 2,
+                  "(then (local.set $ix_f (array.get $FArr"
+                  " (ref.as_non_null (struct.get $LuaTable $farr (local.get $ix_tt))) (local.get $ix_i)))\n");
+        emit_linef(c, depth + 3, "(br_if $sr_%d (i32.eqz (call $ftag_is (local.get $ix_f))))\n", label);
+        emit_linef(c, depth + 3, "(br $spd%d (call $ftag_dec (local.get $ix_f)))))\n", n);
         emit_linef(c, depth + 1, "(br_if $sr_%d (struct.get $LuaTable $akind (local.get $ix_tt)))\n", label);
         emit_line(c, depth + 1,
                   "(local.set $ix_v (array.get $TArr (ref.as_non_null (struct.get $LuaTable $arr (local.get $ix_tt)))"
@@ -1947,10 +1974,15 @@ static void emit_spec_probe(CG *c, const Expr *e, int ints, int lenient, int lab
         emit_line(c, depth + 1, "(struct.get $LuaInt $v (ref.cast (ref $LuaInt) (local.get $ix_v))))\n");
     } else {
         emit_line(c, depth + 1, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 1))\n");
-        emit_linef(c, depth + 2,
-                   "(then (br $spd%d (array.get $FArr"
-                   " (ref.as_non_null (struct.get $LuaTable $farr (local.get $ix_tt))) (local.get $ix_i)))))\n",
+        emit_line(c, depth + 2,
+                  "(then (local.set $ix_f (array.get $FArr"
+                  " (ref.as_non_null (struct.get $LuaTable $farr (local.get $ix_tt))) (local.get $ix_i)))\n");
+        emit_linef(c, depth + 3, "(drop (br_if $spd%d (local.get $ix_f) (f64.eq (local.get $ix_f) (local.get $ix_f))))\n",
                    n);
+        if (lenient) emit_linef(c, depth + 3, "(br $spd%d (call $fslot_num (local.get $ix_f)))))\n", n);
+        else
+            emit_linef(c, depth + 3, "(br_if $sr_%d (call $ftag_is (local.get $ix_f))) (br $spd%d (local.get $ix_f))))\n",
+                       label, n);
         if (lenient) {
             emit_line(c, depth + 1, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 2))\n");
             emit_line(c, depth + 2,
@@ -2459,12 +2491,13 @@ static void spec_build_hoists(CG *c, const Stmt *loop, const unsigned char *decl
             ha.min_alen = 0;
             ha.counter_ok = 0;
         }
-        /* Unpromoted mixed int+float tables hoist as AK_FLOAT when per-iter
-         * (e.g. bodies[i]) or read-only with a hoisted counter bound,
-         * else as AK_MIXED ($hta+$hfa, akind 3). Int-only tables with nil
-         * stores hoist as AK_MIXED ($hta, akind 4). */
+        /* Unpromoted mixed int+float tables hoist as AK_FLOAT too: their
+         * integers live tagged in the float part (design note 31). A store
+         * that doesn't fit leaves the float part, so with stores every
+         * access checks the hoisted bound. Int-only tables with nil stores
+         * hoist as AK_MIXED ($hta, akind 4). */
         if (h->dense == 3 && !h->per_iter && !(h->stores == 0 && ha.counter_ok)) {
-            ha.akind = 3;
+            ha.akind = 1;
             if (h->stores > 0) {
                 ha.has_dyn_store = 1;
                 ha.min_alen = 0;
@@ -2478,10 +2511,83 @@ static void spec_build_hoists(CG *c, const Stmt *loop, const unsigned char *decl
                 ha.counter_ok = 0;
             }
         }
+        if (ha.akind == 1) {
+            ha.no_ints = layout_elems_float_only(c, h->sample);
+            /* rehoisted every iteration: one check of the table's flag
+             * beats one per element read */
+            if (!ha.no_ints && ha.per_iter) ha.no_ints = ha.ftag_guard = 1;
+        }
         next_slot++;
         sp->hoists[sp->n_hoists++] = ha;
     }
     free(hs.cs);
+}
+
+/* Every read of local `slot` in `e` is an operand that arithmetic converts
+ * to a float anyway: of `/` or `^`, or of `+ - * % //` with a float other
+ * operand (comparisons compare an integer exactly, so they don't count). */
+typedef struct {
+    CG *c;
+    int slot, ok;
+} ConvScan;
+static int conv_is_slot(const Expr *e, int slot) {
+    return e->kind == EXPR_VAR && e->as.var.kind == VAR_LOCAL && e->as.var.idx == slot;
+}
+/* A speculated read that converts an integer element because its other
+ * operand is a float: when that operand is the converted local, both were
+ * integers and Lua adds them as integers. */
+static int conv_lenient_read(const CG *c, const Expr *e) {
+    const SpecLoop *sp = c->spec;
+    for (int i = 0; sp && i < sp->n_reads; i++)
+        if (sp->reads[i] == e && sp->lenient[i]) return 1;
+    return 0;
+}
+static void conv_scan(const Expr *e, void *ctx) {
+    ConvScan *x = ctx;
+    if (!x->ok) return;
+    if (conv_is_slot(e, x->slot)) {
+        x->ok = 0;
+        return;
+    }
+    if (e->kind == EXPR_BINOP) {
+        BinOp op = e->as.binop.op;
+        const Expr *l = e->as.binop.lhs, *r = e->as.binop.rhs;
+        int arith = op == BIN_ADD || op == BIN_SUB || op == BIN_MUL || op == BIN_MOD || op == BIN_FDIV;
+        int any = op == BIN_DIV || op == BIN_POW;
+        if (conv_is_slot(l, x->slot) || conv_is_slot(r, x->slot)) {
+            const Expr *other = conv_is_slot(l, x->slot) ? r : l;
+            if (conv_is_slot(other, x->slot) || conv_lenient_read(x->c, other) ||
+                !(any || (arith && expr_is_float(x->c, other)))) {
+                x->ok = 0;
+                return;
+            }
+            conv_scan(other, ctx);
+            return;
+        }
+    }
+    for_each_subexpr(e, conv_scan, ctx);
+}
+/* The live-in float-view local an integer may enter the version of loop `s`
+ * as: its body starts `a = <expr>` reading `a` only where arithmetic makes
+ * a float of it, so converting on entry is the conversion Lua makes; -1 if
+ * none. Its first statement is *first. */
+static int fv_conv_slot(CG *c, const Stmt *s, const unsigned char *view, const unsigned char *decl,
+                        const unsigned char *prev_fview, const Stmt **first) {
+    const Block *body = fv_body(s);
+    if (!body->count) return -1;
+    const Stmt *f = body->items[0];
+    if (f->kind != STMT_ASSIGN || f->as.assign.n_targets != 1 || f->as.assign.n_values != 1) return -1;
+    const AssignTarget *t = &f->as.assign.targets[0];
+    if (t->kind != TGT_VAR || t->as.var.kind != VAR_LOCAL) return -1;
+    int slot = t->as.var.idx;
+    if (slot < 0 || slot >= c->cur_n_locals || view[slot] != FV_FLOAT || decl[slot] || (prev_fview && prev_fview[slot]))
+        return -1;
+    if (c->cur_captured && c->cur_captured[slot]) return -1;
+    ConvScan x = {c, slot, 1};
+    conv_scan(f->as.assign.values[0], &x);
+    if (!x.ok) return -1;
+    *first = f;
+    return slot;
 }
 
 static void emit_hoist_guard(CG *c, const HoistArr *h, int label, int counter_slot, int depth) {
@@ -2512,6 +2618,12 @@ static void emit_hoist_guard(CG *c, const HoistArr *h, int label, int counter_sl
         emit_linef(c, depth + 1,
                    "(then (br_if $sr_%d (i32.eqz (call $tab_try_promote_f (ref.as_non_null (local.get $ix_tt)))))))\n",
                    label);
+        if (h->ftag_guard) {
+            emit_line(c, depth, "(if (i32.eqz (ref.is_null (struct.get $LuaTable $iarr (local.get $ix_tt))))\n");
+            emit_linef(c, depth + 1,
+                       "(then (br_if $sr_%d (i32.eqz (call $tab_ftag_clear (ref.as_non_null (local.get $ix_tt)))))))\n",
+                       label);
+        }
         emit_linef(c, depth, "(local.set $hfa%d (ref.as_non_null (struct.get $LuaTable $farr (local.get $ix_tt))))\n",
                    h->slot);
     } else if (h->akind == 2) {
@@ -2526,9 +2638,6 @@ static void emit_hoist_guard(CG *c, const HoistArr *h, int label, int counter_sl
         emit_linef(c, depth, "(br_if $sr_%d (ref.is_null (struct.get $LuaTable $arr (local.get $ix_tt))))\n", label);
         emit_linef(c, depth, "(local.set $hta%d (ref.as_non_null (struct.get $LuaTable $arr (local.get $ix_tt))))\n",
                    h->slot);
-        if (h->akind == 3)
-            emit_linef(c, depth, "(local.set $hfa%d (call $farr_ensure (ref.as_non_null (local.get $ix_tt))))\n",
-                       h->slot);
     }
     emit_linef(c, depth, "(local.set $hal%d (struct.get $LuaTable $alen (local.get $ix_tt)))\n", h->slot);
     if (h->min_alen > 0)
@@ -2725,8 +2834,18 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
     } else {
         c->spec = prev_spec;
     }
+    const Stmt *conv_first = NULL;
+    int conv = reentry ? fv_conv_slot(c, s, view, decl, prev_fview, &conv_first) : -1;
+    const Stmt *prev_conv_stmt = c->fv_conv_stmt;
+    int prev_conv_depth = c->fv_conv_depth;
+    if (conv >= 0) {
+        c->fv_conv_stmt = conv_first;
+        c->fv_conv_depth = c->for_depth;
+    }
     c->for_resume = reentry && is_for; /* a while has no setup to skip */
     plain(c, s, depth + (reentry ? 6 : 2));
+    c->fv_conv_stmt = prev_conv_stmt;
+    c->fv_conv_depth = prev_conv_depth;
     int aborted = c->fv_abort || !c->ok;
     c->fview = prev_fview;
     c->spec = prev_spec;
@@ -2752,6 +2871,7 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
         emit_linef(c, depth + 3, "(block $sr_%d\n", vl);
         depth += 4;
     }
+    if (conv >= 0) emit_linef(c, depth, "(local.set $fvc_%d (i32.const 0))\n", c->for_depth);
     emit_line(c, depth, "(if (i32.and\n");
     emit_indent(c, depth + 1);
     /* no field holds an integer: (i32.or c1 (i32.or c2 ... 0)) is 0 */
@@ -2765,7 +2885,10 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
     int n_tags = 0;
     for (int i = 0; i < nl; i++)
         if (view[i] && !decl[i] && (!prev_fview || !prev_fview[i])) {
-            wat_appendf(c->w, "(i32.and (i32.eq (local.get $Lt%d) (i32.const %d)) ", i, view[i] == FV_INT ? 1 : 2);
+            if (i == conv) /* an integer too: converted below */
+                wat_appendf(c->w, "(i32.and (i32.lt_u (i32.sub (local.get $Lt%d) (i32.const 1)) (i32.const 2)) ", i);
+            else
+                wat_appendf(c->w, "(i32.and (i32.eq (local.get $Lt%d) (i32.const %d)) ", i, view[i] == FV_INT ? 1 : 2);
             n_tags++;
         }
     if (spec) {
@@ -2776,12 +2899,23 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
     for (int i = 0; i < n_tags; i++) wat_append(c->w, ")");
     wat_append(c->w, ")\n");
     emit_line(c, depth + 1, "(then\n");
+    if (conv >= 0) {
+        emit_linef(c, depth + 2, "(if (i32.eq (local.get $Lt%d) (i32.const 1))\n", conv);
+        emit_linef(c, depth + 3,
+                   "(then (local.set $fvc_%d (i32.const 1)) (local.set $Lf%d (f64.convert_i64_s (local.get $Li%d)))"
+                   " (local.set $Lt%d (i32.const 2))))\n",
+                   c->for_depth, conv, conv, conv);
+    }
     if (spec) {
         for (int i = 0; i < sp.n_hoists; i++)
             if (!sp.hoists[i].per_iter && !sp.hoists[i].inherited)
                 emit_hoist_guard(c, &sp.hoists[i], vl, sp.counter_slot, depth + 2);
     }
     wat_append(c->w, wat_cstr(&scratch));
+    /* no iteration got as far as assigning it: still an integer */
+    if (conv >= 0)
+        emit_linef(c, depth + 2, "(if (local.get $fvc_%d) (then (local.set $Lt%d (i32.const 1))))\n", c->for_depth,
+                   conv);
     if (reentry) emit_linef(c, depth + 2, "(br $sv_%d)\n", vl);
     emit_line(c, depth + 1, ")\n");
     if (reentry) {
@@ -2792,6 +2926,9 @@ static int emit_float_version(CG *c, const Stmt *s, int depth, void (*plain)(CG 
             emit_linef(c, depth - 1, "(local.set $for_rs_%d (i32.add (local.get $for_rs_%d) (i32.const 1)))\n",
                        c->for_depth, c->for_depth);
         emit_line(c, depth - 2, ")\n"); /* $gen: one generic iteration, then the checks again */
+        if (conv >= 0)                  /* left before assigning it: still an integer */
+            emit_linef(c, depth - 2, "(if (local.get $fvc_%d) (then (local.set $Lt%d (i32.const 1))))\n", c->for_depth,
+                       conv);
         if (prev_spec) {
             for (int i = 0; i < prev_spec->n_hoists; i++)
                 if (prev_spec->hoists[i].active && prev_spec->hoists[i].has_dyn_store)
@@ -3257,7 +3394,10 @@ void emit_stmt(CG *c, const Stmt *s, int depth) {
     if (stmt_is_loop(s) && emit_outlined_loop(c, s, depth)) return;
     switch (s->kind) {
     case STMT_LOCAL: emit_local_stmt(c, s, depth); break;
-    case STMT_ASSIGN: emit_assign(c, s, depth); break;
+    case STMT_ASSIGN:
+        emit_assign(c, s, depth);
+        if (s == c->fv_conv_stmt) emit_linef(c, depth, "(local.set $fvc_%d (i32.const 0))\n", c->fv_conv_depth);
+        break;
     case STMT_EXPR: emit_call_stmt(c, s, depth); break;
     case STMT_DO: emit_block(c, &s->as.do_stmt.body, depth); break;
     case STMT_RETURN: emit_return(c, s, depth); break;
@@ -3841,7 +3981,7 @@ void body_declare_locals_of(CG *c, const Body *b, const unsigned char *slots, in
                         d, d, d);
         /* a restartable version's restart count, by the for loops around it
          * (a while inside lv of them uses $for_rs_<lv>) */
-        for (int d = 0; d <= lv; d++) wat_appendf(w, "    (local $for_rs_%d i32)\n", d);
+        for (int d = 0; d <= lv; d++) wat_appendf(w, "    (local $for_rs_%d i32) (local $fvc_%d i32)\n", d, d);
     }
     /* Non-null: the prologue always writes $varargs before first use. */
     if (vararg) wat_append(w, "    (local $varargs (ref $ArgArr))\n");

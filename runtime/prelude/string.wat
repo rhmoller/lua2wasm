@@ -1720,7 +1720,12 @@
           (if (i32.eq (local.get $sz) (i32.const 4))
             (then (local.set $fval (f64.promote_f32
               (f32.reinterpret_i32 (i32.wrap_i64 (local.get $val))))))
-            (else (local.set $fval (f64.reinterpret_i64 (local.get $val)))))
+            ;; a signalling NaN shaped like a tagged integer gets its quiet
+            ;; bit: no float may look like one (docs/design/31-tagged-float-arrays.md)
+            (else (local.set $fval (f64.reinterpret_i64
+              (if (result i64) (i64.eq (i64.shr_u (local.get $val) (i64.const 50)) (i64.const 0x1FFD))
+                (then (i64.or (local.get $val) (i64.const 0x0008000000000000)))
+                (else (local.get $val)))))))
           (array.set $ArgArr (local.get $out) (local.get $out_idx)
             (call $make_float (local.get $fval)))
           (local.set $out_idx (i32.add (local.get $out_idx) (i32.const 1)))

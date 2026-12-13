@@ -212,3 +212,5 @@ pass	typed_map_spec	Stage 5 specialized $IMap and dense $SMap hash tables and Lu
 pass	wasmgc_polish_spec	WasmGC polish: non-final direct calls, lenient LK_NUM, AK_MIXED/RO-TArr hoisting, nested float versions, leaf inlining
 pass	table_key_map	table-keyed $OMap maps: value kinds, delete/rehash, next, demotion, array part, metatables
 pass	str_int_key	"lit" .. int keys: one-pass $str_concat_si hash and zero-alloc $lua_index_cell_si lookups with fallbacks
+pass	float_array_ints	integers in dense float array parts (note 31): subtypes, range edges, generic readers, demotion, hoisted loops, accumulators past 2^53, colliding sNaN
+pass	float_version_int_entry	an integer accumulator converted on entry to a float version stays an integer on every way out before its first assignment

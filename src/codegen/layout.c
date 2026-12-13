@@ -4269,6 +4269,26 @@ int layout_elems_dense(const CG *c, const Expr *t) {
     return 0;
 }
 
+int layout_elems_float_only(const CG *c, const Expr *t) {
+    AV v;
+    if (!tables_only(c, t, &v)) return 0;
+    A *a = &c->lay->a;
+    int any = 0, ok = 1;
+    for (int s = 0; s < a->ns && ok; s++) {
+        if (!bit(&v, s)) continue;
+        const Site *st = &a->sites[s];
+        AV el = node(a, st->elems);
+        AV dy = node(a, st->dyn);
+        /* a promoted site (note 27) stores every integer as a float */
+        int pf = a->site_promote_f && a->site_promote_f[s];
+        int prims = pf ? P_NUM | P_NIL : P_FLOAT | P_NIL;
+        if (st->escaped || (el.prim & ~prims) || av_has_bits(a, el) || (dy.prim & P_INT)) ok = 0;
+        any = 1;
+    }
+    arena_reset(a);
+    return any && ok;
+}
+
 int layout_call_builtin(const CG *c, const Expr *call) {
     const Layouts *L = c->lay;
     if (!L || !L->analyzed) return -1;

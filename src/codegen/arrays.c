@@ -18,7 +18,7 @@
 
 void emit_ix_locals(WatBuilder *w) {
     wat_append(w, "    (local $ix_t anyref) (local $ix_k i64) (local $ix_v anyref)"
-                  " (local $ix_tt (ref null $LuaTable)) (local $ix_i i32)\n");
+                  " (local $ix_tt (ref null $LuaTable)) (local $ix_i i32) (local $ix_f f64)\n");
 }
 
 /* The key's i64 (a cell's int part; its tag is checked by the probe). */
@@ -48,6 +48,16 @@ static void emit_ix_probe(CG *c, const char *tv, IxKey k, int n, int depth) {
 #define IX_FSLOT "(array.get $FArr (struct.get $LuaTable $farr (local.get $ix_tt)) (local.get $ix_i))"
 #define IX_ISLOT "(array.get $I64Arr (struct.get $LuaTable $iarr (local.get $ix_tt)) (local.get $ix_i))"
 
+/* A dense float slot just read into `d`'s f64: an integer tagged there
+ * (docs/design/31-tagged-float-arrays.md) becomes the int cell instead, and
+ * leaves through $ixd<n>. */
+void emit_ix_ftag_cell(CG *c, const MCell *d, int n, int depth) {
+    emit_linef(c, depth, "(if (f64.ne %s %s)\n", d->f, d->f);
+    emit_linef(c, depth + 1, "(then (if (call $ftag_is %s)\n", d->f);
+    emit_linef(c, depth + 2, "(then (local.set %s (call $ftag_dec %s)) (local.set %s (i32.const %d)) (br $ixd%d)))))\n",
+               d->si, d->f, d->st, TAG_INT, n);
+}
+
 /* The tail of a read site's slow path: the generic read of `tv`[key]. */
 static void emit_ix_slow_read(CG *c, const char *helper_ik, const char *helper_mk, const char *tv, IxKey k,
                               int line, int depth) {
@@ -72,7 +82,7 @@ void emit_ix_get_close(CG *c, int n, const MCell *cell, int line, int depth) {
     emit_linef(c, depth + 1, "(block $ixs%d\n", n);
     emit_ix_probe(c, "(local.get $ix_t)", k, n, depth + 2);
     emit_linef(c, depth + 2, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 1))\n");
-    emit_linef(c, depth + 3, "(then (br $ixd%d (struct.new $LuaFloat %s))))\n", n, IX_FSLOT);
+    emit_linef(c, depth + 3, "(then (br $ixd%d (call $fslot_val %s))))\n", n, IX_FSLOT);
     emit_linef(c, depth + 2, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 2))\n");
     emit_linef(c, depth + 3, "(then (br $ixd%d (call $make_int %s))))\n", n, IX_ISLOT);
     emit_linef(c, depth + 2, "(local.set $ix_v %s)\n", IX_SLOT);
@@ -98,8 +108,9 @@ void emit_ix_get_cell(CG *c, const MCell *cell, const MCell *d, int line, int de
     emit_linef(c, depth + 1, "(block $ixs%d\n", n);
     emit_ix_probe(c, "(local.get $ix_t)", k, n, depth + 2);
     emit_linef(c, depth + 2, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 1))\n");
-    emit_linef(c, depth + 3, "(then (local.set %s %s) (local.set %s (i32.const %d)) (br $ixd%d)))\n", d->sf, IX_FSLOT,
-               d->st, TAG_FLOAT, n);
+    emit_linef(c, depth + 3, "(then (local.set %s %s)\n", d->sf, IX_FSLOT);
+    emit_ix_ftag_cell(c, d, n, depth + 4);
+    emit_linef(c, depth + 4, "(local.set %s (i32.const %d)) (br $ixd%d)))\n", d->st, TAG_FLOAT, n);
     emit_linef(c, depth + 2, "(if (i32.eq (struct.get $LuaTable $akind (local.get $ix_tt)) (i32.const 2))\n");
     emit_linef(c, depth + 3, "(then (local.set %s %s) (local.set %s (i32.const %d)) (br $ixd%d)))\n", d->si, IX_ISLOT,
                d->st, TAG_INT, n);

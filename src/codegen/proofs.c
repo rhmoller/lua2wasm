@@ -313,11 +313,29 @@ const char *pc_exact_f64_expr(CG *c, const char *i64_expr, int line, char *buf, 
     return buf;
 }
 
+/* A float read that skips the tag check (design note 31: a table the layout
+ * analysis proves holds floats only, or a per-iteration hoist whose guard
+ * found its tag flag clear) reads no tagged integer. Wraps the read; the
+ * caller closes the call with `)`. */
+void pc_ftag_free_open(CG *c, int depth) {
+    if (!pc_once(c, "$pc_ftag_free"))
+        wat_append(&c->pc_defs, "  (func $pc_ftag_free (param $f f64) (param $msg anyref) (result f64)\n"
+                                "    (if (call $ftag_is (local.get $f)) (then (call $proof_failed (local.get $msg))))\n"
+                                "    (local.get $f))\n");
+    emit_line(c, depth, "(call $pc_ftag_free\n");
+}
+void pc_ftag_free_close(CG *c, int line, int depth) {
+    char what[160], mb[160];
+    snprintf(what, sizeof what, "lua2wasm --check-proofs: %s:%d: a float read that skips the tag check read an integer\n",
+             c->src_name, line);
+    pc_str(c, what, mb, sizeof mb);
+    emit_linef(c, depth, "%s)\n", mb);
+}
+
 void pc_hoist_check(CG *c, int akind, const char *tab_expr, const char *arr_local, const char *idx_i32, int line,
                     int depth) {
     if (!c->check) return;
     const char *name = akind == 1 ? "$pc_hoist_f" : akind == 2 ? "$pc_hoist_i"
-                                                : akind == 3   ? "$pc_hoist_mf"
                                                                : "$pc_hoist_mi";
     if (!pc_once(c, name)) {
         if (akind == 1 || akind == 2) {
@@ -347,14 +365,9 @@ void pc_hoist_check(CG *c, int akind, const char *tab_expr, const char *arr_loca
                         "      (then (call $proof_failed (local.get $msg))))\n"
                         "    (if (i32.eqz (ref.eq (struct.get $LuaTable $arr (local.get $t)) (local.get $a)))\n"
                         "      (then (call $proof_failed (local.get $msg))))\n"
-                        "    %s"
                         "    (if (i32.ge_u (local.get $i) (struct.get $LuaTable $alen (local.get $t)))\n"
                         "      (then (call $proof_failed (local.get $msg)))))\n",
-                        name,
-                        akind == 3
-                            ? "(if (ref.is_null (struct.get $LuaTable $farr (local.get $t)))\n"
-                              "      (then (call $proof_failed (local.get $msg))))\n"
-                            : "");
+                        name);
         }
     }
     char what[160], mb[160];

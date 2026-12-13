@@ -138,7 +138,7 @@
     (local.get $ni))
   ;; Demote a dense AK_FLOAT or AK_INT array part to AK_MIXED ($TArr).
   (func $arr_demote_to_mixed (param $t (ref $LuaTable))
-    (local $k i32) (local $alen i32) (local $i i32) (local $na (ref $TArr)) (local $ia (ref $I64Arr))
+    (local $k i32) (local $alen i32) (local $i i32) (local $na (ref $TArr)) (local $ia (ref $I64Arr)) (local $f f64)
     (local.set $k (struct.get $LuaTable $akind (local.get $t)))
     (if (i32.eqz (local.get $k)) (then (return)))
     (local.set $alen (struct.get $LuaTable $alen (local.get $t)))
@@ -148,7 +148,11 @@
           (array.len (ref.as_non_null (struct.get $LuaTable $farr (local.get $t))))))
         (block $done (loop $lp
           (br_if $done (i32.ge_u (local.get $i) (local.get $alen)))
-          (array.set $TArr (local.get $na) (local.get $i) (global.get $g_fmark))
+          (local.set $f (array.get $FArr (ref.as_non_null (struct.get $LuaTable $farr (local.get $t))) (local.get $i)))
+          (array.set $TArr (local.get $na) (local.get $i)
+            (if (result anyref) (call $ftag_is (local.get $f))
+              (then (call $make_int (call $ftag_dec (local.get $f))))
+              (else (global.get $g_fmark))))
           (local.set $i (i32.add (local.get $i) (i32.const 1)))
           (br $lp)))
         (struct.set $LuaTable $arr (local.get $t) (local.get $na))
@@ -164,11 +168,14 @@
     (struct.set $LuaTable $arr (local.get $t) (local.get $na))
     (struct.set $LuaTable $iarr (local.get $t) (ref.null $I64Arr))
     (struct.set $LuaTable $akind (local.get $t) (i32.const 0)))
-  ;; If $t is a non-empty mixed array whose slots 0..alen-1 are all floats
-  ;; ($FMark or boxed $LuaFloat), upgrade it in place to AK_FLOAT and return 1.
+  ;; If $t is a non-empty array part whose slots 0..alen-1 are all numbers,
+  ;; floats ($FMark or boxed) or integers that fit a tag, turn it in place
+  ;; into a dense float part (AK_FLOAT, integers tagged) and return 1.
   (func $tab_try_promote_f (param $t (ref $LuaTable)) (result i32)
     (local $alen i32) (local $a (ref null $TArr)) (local $fa (ref null $FArr))
-    (local $i i32) (local $v anyref)
+    (local $i i32) (local $v anyref) (local $iv i64)
+    (if (i32.eq (struct.get $LuaTable $akind (local.get $t)) (i32.const 2))
+      (then (return_call $arr_int_to_float (local.get $t))))
     (if (i32.ne (struct.get $LuaTable $akind (local.get $t)) (i32.const 0)) (then (return (i32.const 0))))
     (local.set $alen (struct.get $LuaTable $alen (local.get $t)))
     (if (i32.le_s (local.get $alen) (i32.const 0)) (then (return (i32.const 0))))
@@ -177,8 +184,12 @@
     (block $ok (loop $chk
       (br_if $ok (i32.ge_s (local.get $i) (local.get $alen)))
       (local.set $v (array.get $TArr (ref.as_non_null (local.get $a)) (local.get $i)))
-      (if (i32.eqz (i32.or (ref.test (ref $FMark) (local.get $v)) (ref.test (ref $LuaFloat) (local.get $v))))
-        (then (return (i32.const 0))))
+      (if (i32.eqz (i32.or (i32.or (ref.test (ref $FMark) (local.get $v)) (ref.test (ref $LuaFloat) (local.get $v)))
+                           (ref.test (ref i31) (local.get $v))))
+        (then
+          (if (i32.eqz (ref.test (ref $LuaInt) (local.get $v))) (then (return (i32.const 0))))
+          (if (i32.eqz (call $ftag_fits (struct.get $LuaInt $v (ref.cast (ref $LuaInt) (local.get $v)))))
+            (then (return (i32.const 0))))))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $chk)))
     (local.set $fa (call $farr_ensure (local.get $t)))
@@ -189,17 +200,133 @@
       (if (ref.test (ref $LuaFloat) (local.get $v))
         (then (array.set $FArr (ref.as_non_null (local.get $fa)) (local.get $i)
                 (struct.get $LuaFloat $v (ref.cast (ref $LuaFloat) (local.get $v))))))
+      (if (ref.test (ref i31) (local.get $v))
+        (then (struct.set $LuaTable $iarr (local.get $t) (global.get $g_ftag_mark))
+              (array.set $FArr (ref.as_non_null (local.get $fa)) (local.get $i)
+                (call $ftag_enc (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (local.get $v))))))))
+      (if (ref.test (ref $LuaInt) (local.get $v))
+        (then (struct.set $LuaTable $iarr (local.get $t) (global.get $g_ftag_mark))
+              (array.set $FArr (ref.as_non_null (local.get $fa)) (local.get $i)
+                (call $ftag_enc (struct.get $LuaInt $v (ref.cast (ref $LuaInt) (local.get $v)))))))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $cp)))
     (struct.set $LuaTable $arr (local.get $t) (ref.null $TArr))
     (struct.set $LuaTable $akind (local.get $t) (i32.const 1))
     (i32.const 1))
+  ;; Integers in a dense float part (docs/design/31-tagged-float-arrays.md):
+  ;; -2^49 <= v < 2^49 is stored in $farr as the signalling NaN with bits
+  ;; 0x7FF4000000000000 | (v + 2^49). Arithmetic never makes one, and
+  ;; string.unpack quiets a float that would look like one, so a slot of an
+  ;; $akind == 1 part is a float unless $ftag_is says otherwise. Any reader
+  ;; checks `f != f` first; only a NaN can be a tag.
+  (func $ftag_fits (param $v i64) (result i32)
+    (i64.lt_u (i64.add (local.get $v) (i64.const 0x2000000000000)) (i64.const 0x4000000000000)))
+  (func $ftag_enc (param $v i64) (result f64)
+    (f64.reinterpret_i64 (i64.or (i64.const 0x7FF4000000000000)
+                                 (i64.add (local.get $v) (i64.const 0x2000000000000)))))
+  (func $ftag_is (param $f f64) (result i32)
+    (i64.eq (i64.shr_u (i64.reinterpret_f64 (local.get $f)) (i64.const 50)) (i64.const 0x1FFD)))
+  (func $ftag_dec (param $f f64) (result i64)
+    (i64.sub (i64.and (i64.reinterpret_f64 (local.get $f)) (i64.const 0x3FFFFFFFFFFFF))
+             (i64.const 0x2000000000000)))
+  ;; A dense float slot as a Lua value.
+  (func $fslot_val (param $f f64) (result anyref)
+    (if (call $ftag_is (local.get $f)) (then (return (call $make_int (call $ftag_dec (local.get $f))))))
+    (struct.new $LuaFloat (local.get $f)))
+  ;; A dense float slot read by a consumer that makes a float of it anyway
+  ;; (exact: a tagged integer has |v| < 2^49).
+  (func $fslot_num (param $f f64) (result f64)
+    (if (call $ftag_is (local.get $f)) (then (return (f64.convert_i64_s (call $ftag_dec (local.get $f))))))
+    (local.get $f))
+  ;; A dense float slot where only a float will do: (f, 1), or (_, 0) for a
+  ;; tagged integer.
+  (func $fslot_strict (param $f f64) (result f64 i32)
+    (local.get $f) (i32.eqz (call $ftag_is (local.get $f))))
+  ;; A dense float slot as an unboxed cell (tag 1 int / 2 float).
+  (func $fslot_cell (param $f f64) (result i32 i64 f64 anyref)
+    (if (call $ftag_is (local.get $f))
+      (then (return (i32.const 1) (call $ftag_dec (local.get $f)) (f64.const 0) (ref.null any))))
+    (i32.const 2) (i64.const 0) (local.get $f) (ref.null any))
+  ;; Turn a dense int part into a dense float part holding the same
+  ;; integers tagged; 0 (nothing changed) when one doesn't fit.
+  (func $arr_int_to_float (param $t (ref $LuaTable)) (result i32)
+    (local $ia (ref $I64Arr)) (local $fa (ref $FArr)) (local $alen i32) (local $i i32)
+    (if (i32.ne (struct.get $LuaTable $akind (local.get $t)) (i32.const 2)) (then (return (i32.const 0))))
+    (local.set $ia (ref.as_non_null (struct.get $LuaTable $iarr (local.get $t))))
+    (local.set $alen (struct.get $LuaTable $alen (local.get $t)))
+    (block $done (loop $chk
+      (br_if $done (i32.ge_u (local.get $i) (local.get $alen)))
+      (if (i32.eqz (call $ftag_fits (array.get $I64Arr (local.get $ia) (local.get $i))))
+        (then (return (i32.const 0))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $chk)))
+    (local.set $fa (array.new_default $FArr (array.len (local.get $ia))))
+    (local.set $i (i32.const 0))
+    (block $done (loop $cp
+      (br_if $done (i32.ge_u (local.get $i) (local.get $alen)))
+      (array.set $FArr (local.get $fa) (local.get $i)
+        (call $ftag_enc (array.get $I64Arr (local.get $ia) (local.get $i))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $cp)))
+    (struct.set $LuaTable $farr (local.get $t) (local.get $fa))
+    (struct.set $LuaTable $iarr (local.get $t)
+      (if (result (ref null $I64Arr)) (local.get $alen) (then (global.get $g_ftag_mark)) (else (ref.null $I64Arr))))
+    (struct.set $LuaTable $akind (local.get $t) (i32.const 1))
+    (i32.const 1))
+  ;; Clear a dense float part's tag flag ($iarr = $g_ftag_mark) when no slot holds a tagged integer any
+  ;; more; 1 when clear. A loop that rehoists the table every iteration checks
+  ;; the flag instead of each element (src/codegen/stmt.c, emit_hoist_guard).
+  (global $g_ftag_mark (ref $I64Arr) (array.new_fixed $I64Arr 0))
+  (func $tab_ftag_clear (param $t (ref $LuaTable)) (result i32)
+    (local $fa (ref $FArr)) (local $n i32) (local $i i32)
+    (local.set $fa (ref.as_non_null (struct.get $LuaTable $farr (local.get $t))))
+    (local.set $n (struct.get $LuaTable $alen (local.get $t)))
+    (block $done (loop $lp
+      (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+      (if (call $ftag_is (array.get $FArr (local.get $fa) (local.get $i))) (then (return (i32.const 0))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $lp)))
+    (struct.set $LuaTable $iarr (local.get $t) (ref.null $I64Arr))
+    (i32.const 1))
+  ;; A mixed array part whose slots 0..$n-1 all hold integers, copied out
+  ;; unboxed (null when any slot holds something else, or $n != $alen).
+  ;; table.sort with an integer comparator sorts the copy and puts it back
+  ;; with $arr_ints_restore (src/codegen/expr.c, tsort_emit_module).
+  (func $arr_ints_snapshot (param $t (ref $LuaTable)) (param $n i32) (result (ref null $I64Arr))
+    (local $a (ref null $TArr)) (local $out (ref $I64Arr)) (local $i i32) (local $v anyref)
+    (if (struct.get $LuaTable $akind (local.get $t)) (then (return (ref.null $I64Arr))))
+    (if (i32.ne (struct.get $LuaTable $alen (local.get $t)) (local.get $n)) (then (return (ref.null $I64Arr))))
+    (local.set $a (struct.get $LuaTable $arr (local.get $t)))
+    (if (ref.is_null (local.get $a)) (then (return (ref.null $I64Arr))))
+    (local.set $out (array.new_default $I64Arr (local.get $n)))
+    (block $done (loop $lp
+      (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+      (local.set $v (array.get $TArr (ref.as_non_null (local.get $a)) (local.get $i)))
+      (if (ref.test (ref i31) (local.get $v))
+        (then (array.set $I64Arr (local.get $out) (local.get $i)
+                (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (local.get $v))))))
+        (else (if (ref.test (ref $LuaInt) (local.get $v))
+          (then (array.set $I64Arr (local.get $out) (local.get $i)
+                  (struct.get $LuaInt $v (ref.cast (ref $LuaInt) (local.get $v)))))
+          (else (return (ref.null $I64Arr))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $lp)))
+    (local.get $out))
+  (func $arr_ints_restore (param $t (ref $LuaTable)) (param $src (ref $I64Arr)) (param $n i32)
+    (local $a (ref $TArr)) (local $i i32)
+    (local.set $a (ref.as_non_null (struct.get $LuaTable $arr (local.get $t))))
+    (block $done (loop $lp
+      (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+      (array.set $TArr (local.get $a) (local.get $i)
+        (call $make_int (array.get $I64Arr (local.get $src) (local.get $i))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $lp))))
   ;; Read 0-based array slot $i (< $alen) as a Lua value, for any $akind.
   (func $arr_get_val (param $t (ref $LuaTable)) (param $i i32) (result anyref)
     (local $k i32)
     (local.set $k (struct.get $LuaTable $akind (local.get $t)))
     (if (i32.eq (local.get $k) (i32.const 1))
-      (then (return (struct.new $LuaFloat (array.get $FArr (ref.as_non_null (struct.get $LuaTable $farr (local.get $t))) (local.get $i))))))
+      (then (return_call $fslot_val (array.get $FArr (ref.as_non_null (struct.get $LuaTable $farr (local.get $t))) (local.get $i)))))
     (if (i32.eq (local.get $k) (i32.const 2))
       (then (return (call $make_int (array.get $I64Arr (ref.as_non_null (struct.get $LuaTable $iarr (local.get $t))) (local.get $i))))))
     (call $tval (array.get $TArr (ref.as_non_null (struct.get $LuaTable $arr (local.get $t))) (local.get $i))
@@ -1026,6 +1153,19 @@
                 (array.set $FArr (ref.as_non_null (struct.get $LuaTable $farr (local.get $t)))
                   (local.get $idx) (struct.get $LuaFloat $v (ref.cast (ref $LuaFloat) (local.get $v))))
                 (return (i32.const 1))))
+            (if (ref.test (ref i31) (local.get $v))
+              (then
+                (struct.set $LuaTable $iarr (local.get $t) (global.get $g_ftag_mark))
+                (array.set $FArr (ref.as_non_null (struct.get $LuaTable $farr (local.get $t)))
+                  (local.get $idx) (call $ftag_enc (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (local.get $v))))))
+                (return (i32.const 1))))
+            (if (ref.test (ref $LuaInt) (local.get $v))
+              (then (if (call $ftag_fits (struct.get $LuaInt $v (ref.cast (ref $LuaInt) (local.get $v))))
+                (then
+                  (struct.set $LuaTable $iarr (local.get $t) (global.get $g_ftag_mark))
+                  (array.set $FArr (ref.as_non_null (struct.get $LuaTable $farr (local.get $t)))
+                    (local.get $idx) (call $ftag_enc (struct.get $LuaInt $v (ref.cast (ref $LuaInt) (local.get $v)))))
+                  (return (i32.const 1))))))
             (if (i32.and (ref.is_null (local.get $v)) (i64.eq (local.get $val) (i64.extend_i32_s (local.get $alen))))
               (then
                 (struct.set $LuaTable $alen (local.get $t) (i32.sub (local.get $alen) (i32.const 1)))
@@ -1047,6 +1187,12 @@
               (then
                 (struct.set $LuaTable $alen (local.get $t) (i32.sub (local.get $alen) (i32.const 1)))
                 (return (i32.const 1))))
+            (if (ref.test (ref $LuaFloat) (local.get $v))
+              (then (if (call $arr_int_to_float (local.get $t))
+                (then
+                  (array.set $FArr (ref.as_non_null (struct.get $LuaTable $farr (local.get $t)))
+                    (local.get $idx) (struct.get $LuaFloat $v (ref.cast (ref $LuaFloat) (local.get $v))))
+                  (return (i32.const 1))))))
             (call $arr_demote_to_mixed (local.get $t))))
         (array.set $TArr (ref.as_non_null (struct.get $LuaTable $arr (local.get $t)))
           (local.get $idx) (local.get $v))
@@ -1067,6 +1213,8 @@
                  (i64.le_s (local.get $val) (i64.extend_i32_s (local.get $alen))))
       (then
         (local.set $idx (i32.wrap_i64 (i64.sub (local.get $val) (i64.const 1))))
+        (if (i32.eq (local.get $ak) (i32.const 2))
+          (then (if (call $arr_int_to_float (local.get $t)) (then (local.set $ak (i32.const 1))))))
         (if (i32.eq (local.get $ak) (i32.const 1))
           (then
             (array.set $FArr (ref.as_non_null (struct.get $LuaTable $farr (local.get $t))) (local.get $idx) (local.get $f))
@@ -1081,6 +1229,8 @@
                      (i32.and (i32.eqz (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))))
                               (i32.ne (struct.get $LuaTable $own (local.get $t)) (i32.const 2))))
           (then
+            (if (i32.eq (local.get $ak) (i32.const 2))
+              (then (if (call $arr_int_to_float (local.get $t)) (then (local.set $ak (i32.const 1))))))
             (if (i32.or (i32.eq (local.get $ak) (i32.const 1))
                         (i32.and (i32.eqz (local.get $alen))
                                  (i32.and (i32.eqz (local.get $ak)) (ref.is_null (struct.get $LuaTable $arr (local.get $t))))))
@@ -1109,6 +1259,12 @@
           (then
             (array.set $I64Arr (ref.as_non_null (struct.get $LuaTable $iarr (local.get $t))) (local.get $idx) (local.get $iv))
             (return (i32.const 1))))
+        (if (i32.and (i32.eq (local.get $ak) (i32.const 1)) (call $ftag_fits (local.get $iv)))
+          (then
+            (struct.set $LuaTable $iarr (local.get $t) (global.get $g_ftag_mark))
+            (array.set $FArr (ref.as_non_null (struct.get $LuaTable $farr (local.get $t))) (local.get $idx)
+              (call $ftag_enc (local.get $iv)))
+            (return (i32.const 1))))
         (if (local.get $ak) (then (call $arr_demote_to_mixed (local.get $t))))
         (array.set $TArr (ref.as_non_null (struct.get $LuaTable $arr (local.get $t)))
           (local.get $idx) (call $make_int (local.get $iv)))
@@ -1126,6 +1282,13 @@
                 (array.set $I64Arr (call $iarr_ensure_dense (local.get $t) (i32.add (local.get $alen) (i32.const 1)))
                   (local.get $alen) (local.get $iv))
                 (struct.set $LuaTable $akind (local.get $t) (i32.const 2))
+                (struct.set $LuaTable $alen (local.get $t) (i32.add (local.get $alen) (i32.const 1)))
+                (return (i32.const 1))))
+            (if (i32.and (i32.eq (local.get $ak) (i32.const 1)) (call $ftag_fits (local.get $iv)))
+              (then
+                (struct.set $LuaTable $iarr (local.get $t) (global.get $g_ftag_mark))
+                (array.set $FArr (call $farr_ensure_dense (local.get $t) (i32.add (local.get $alen) (i32.const 1)))
+                  (local.get $alen) (call $ftag_enc (local.get $iv)))
                 (struct.set $LuaTable $alen (local.get $t) (i32.add (local.get $alen) (i32.const 1)))
                 (return (i32.const 1))))))
         (return_call $arr_append (local.get $t) (call $make_int (local.get $iv)))))
@@ -1160,6 +1323,27 @@
     (if (i32.and (i32.eqz (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))))
                  (i32.ne (struct.get $LuaTable $own (local.get $t)) (i32.const 2)))
       (then
+        ;; an integer joins a float part tagged; a float turns an int part
+        ;; into a float part (docs/design/31-tagged-float-arrays.md)
+        (if (i32.and (i32.eq (local.get $ak) (i32.const 2)) (ref.test (ref $LuaFloat) (local.get $v)))
+          (then (if (call $arr_int_to_float (local.get $t)) (then (local.set $ak (i32.const 1))))))
+        (if (i32.eq (local.get $ak) (i32.const 1))
+          (then
+            (if (ref.test (ref i31) (local.get $v))
+              (then
+                (struct.set $LuaTable $iarr (local.get $t) (global.get $g_ftag_mark))
+                (array.set $FArr (call $farr_ensure_dense (local.get $t) (i32.add (local.get $alen) (i32.const 1)))
+                  (local.get $alen) (call $ftag_enc (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (local.get $v))))))
+                (struct.set $LuaTable $alen (local.get $t) (i32.add (local.get $alen) (i32.const 1)))
+                (return (i32.const 1))))
+            (if (ref.test (ref $LuaInt) (local.get $v))
+              (then (if (call $ftag_fits (struct.get $LuaInt $v (ref.cast (ref $LuaInt) (local.get $v))))
+                (then
+                  (struct.set $LuaTable $iarr (local.get $t) (global.get $g_ftag_mark))
+                  (array.set $FArr (call $farr_ensure_dense (local.get $t) (i32.add (local.get $alen) (i32.const 1)))
+                    (local.get $alen) (call $ftag_enc (struct.get $LuaInt $v (ref.cast (ref $LuaInt) (local.get $v)))))
+                  (struct.set $LuaTable $alen (local.get $t) (i32.add (local.get $alen) (i32.const 1)))
+                  (return (i32.const 1))))))))
         (if (i32.or (i32.eq (local.get $ak) (i32.const 1))
                     (i32.and (i32.eqz (local.get $alen))
                              (i32.and (i32.eqz (local.get $ak)) (ref.is_null (struct.get $LuaTable $arr (local.get $t))))))

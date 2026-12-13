@@ -1,0 +1,11 @@
+av	6.5544095868047672	0.29916883163994773	float
+zero	0	integer
+some	15.0	float
+mixed	15.0	4.0
+ints	18	integer	7.5	7.5
+fdiv	18	integer	6.0	7.0	float
+str	12.0	4.0
+brk	8.0	0	integer
+ops	13.125	-1.75	0.22857142857142859	0.5
+ops0	1	2	3	4
+ops1	210	-7.0	0.014285714285714285	4.0

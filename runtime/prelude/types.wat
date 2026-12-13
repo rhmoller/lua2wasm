@@ -205,6 +205,9 @@
       ;;   with $g_fmark and stored in $farr); last slot never nil.
       ;; $akind == 1 (AK_FLOAT): dense unboxed f64s in $farr[0..alen-1], no holes.
       ;; $akind == 2 (AK_INT):   dense unboxed i64s in $iarr[0..alen-1], no holes.
+      ;; When $akind == 1, $iarr holding $g_ftag_mark says an integer may be
+      ;; tagged in $farr (design note 31); sticky until $tab_ftag_clear finds
+      ;; none. (A field of its own made every table bigger: hashtab lost 10%.)
       (field $arr  (mut (ref null $TArr)))
       (field $alen (mut i32))
       ;; parallel f64 storage for slots marked $g_fmark, or dense store when $akind == 1

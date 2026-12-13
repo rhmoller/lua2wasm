@@ -327,6 +327,11 @@ typedef struct {
     const unsigned char *fview;
     int fv_abort;
     int fv_for_depth;
+    /* The version's first statement, `a = ...`, after which an integer `a`
+     * it converted on entry is a float in Lua too ($fvc_<fv_conv_depth>
+     * cleared); NULL when it converted none. */
+    const Stmt *fv_conv_stmt;
+    int fv_conv_depth;
     SlotWhy *why_target;
     const SlotWhy *cur_why_int, *cur_why_float, *cur_why_maybe;
     /* A forced tree-shake of a program that can reach builtins by name:
@@ -646,6 +651,7 @@ void emit_ix_get_cell(CG *c, const MCell *cell, const MCell *d, int line, int de
 void emit_ix_set(CG *c, const char *tb, IxKey k, const char *v, int depth);
 void emit_ix_set_f(CG *c, const char *tb, const char *ki, const char *f, int depth);
 void emit_ix_set_i(CG *c, const char *tb, const char *ki, const char *iv, int depth);
+void emit_ix_ftag_cell(CG *c, const MCell *d, int n, int depth);
 void emit_len_cell(CG *c, const MCell *d, int depth);
 
 /* ----- explain.c ----- */
@@ -711,7 +717,8 @@ enum { HOIST_MAX = 8 };
 typedef struct {
     VarKind vkind;      /* VAR_LOCAL or VAR_UPVAL */
     int vidx;           /* local slot or upval index */
-    int akind;          /* 1 = AK_FLOAT ($FArr), 2 = AK_INT ($I64Arr), 3 = AK_MIXED float ($TArr+$FArr), 4 = AK_MIXED int ($TArr), 5 = read-only anyref ($TArr) */
+    int akind;          /* 1 = AK_FLOAT ($FArr), 2 = AK_INT ($I64Arr), 4 = AK_MIXED int ($TArr), 5 = read-only anyref ($TArr);
+                           3 (mixed float) went with design note 31: such a part is dense float now */
     int per_iter;       /* 0 = hoisted at loop entry; 1 = hoisted at top-level STMT_LOCAL in body */
     const Stmt *decl;   /* for per_iter: the STMT_LOCAL binding vidx */
     const Expr *sample; /* representative VAR expr for layout_may_alias */
@@ -723,6 +730,10 @@ typedef struct {
     int slot;           /* 0..HOIST_MAX-1 ($hfa/$hia/$hta/$hal index) */
     int active;         /* 1 once its hoist guard has been emitted */
     int inherited;      /* 1 when inherited from an enclosing SpecLoop */
+    int no_ints;        /* akind 1: every site holds floats only, so no integer is tagged in
+                           its float part and reads skip the check (design note 31) */
+    int ftag_guard;     /* akind 1, per_iter: no_ints holds because the guard found the table's
+                           tag flag clear; a store that would tag an integer takes the slow path */
 } HoistArr;
 
 /* A restartable float version's speculated element and LK_NUM field reads (stmt.c). */
@@ -763,6 +774,9 @@ int layout_array_promote_float(const CG *c, const Expr *tab);
 /* Dense array eligibility of `t`'s elements (no nil/holes, unescaped):
  * 1 pure/promoted float, 2 pure int, 3 unpromoted mixed int+float, 0 else. */
 int layout_elems_dense(const CG *c, const Expr *t);
+/* `t`'s elements are floats (or nil) at every site it can be, with no
+ * integer ever stored: its dense float part holds no tagged integer. */
+int layout_elems_float_only(const CG *c, const Expr *t);
 /* Local `slot` of function fn (-1: the main chunk) never holds a number or
  * a string, by the layout analysis: tables, functions, booleans, nil. */
 int layout_never_number(const CG *c, int fn, int slot);
@@ -861,6 +875,8 @@ void pc_clo_close(CG *c, int line, const LuaFunc *K, int depth);
 void pc_spec_close(CG *c, int line, const char *fam, int ints, int depth);
 void pc_spec_cached_close(CG *c, int line, const char *fam, int ints, int depth);
 void pc_exact_f64_close(CG *c, int line, int depth);
+void pc_ftag_free_open(CG *c, int depth);
+void pc_ftag_free_close(CG *c, int line, int depth);
 const char *pc_exact_f64_expr(CG *c, const char *i64_expr, int line, char *buf, size_t cap);
 void pc_hoist_check(CG *c, int akind, const char *tab_expr, const char *arr_local, const char *idx_i32, int line,
                     int depth);

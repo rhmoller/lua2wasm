@@ -1401,7 +1401,7 @@ void tsort_emit_module(CG *c) {
                         "              (local.set $up (i32.sub (local.get $pi) (i32.const 1)))))\n"
                         "      (br $top))))\n"
                         "  (func $tsort_i_%d (param $tv anyref) (param $cmp (ref $LuaClosure))\n"
-                        "    (local $t (ref $LuaTable)) (local $n i32)\n"
+                        "    (local $t (ref $LuaTable)) (local $n i32) (local $ia (ref null $I64Arr))\n"
                         "    (local.set $t (call $arg_table (local.get $tv)))\n"
                         "    (local.set $n (call $tab_len (local.get $t)))\n"
                         "    (if (i32.le_s (local.get $n) (i32.const 1)) (then (return)))\n"
@@ -1410,8 +1410,14 @@ void tsort_emit_module(CG *c) {
                         "      (then (call $tqsort_i_%d (ref.as_non_null (struct.get $LuaTable $iarr (local.get $t)))\n"
                         "              (i32.const 0) (i32.sub (local.get $n) (i32.const 1)) (local.get $cmp))\n"
                         "            (return)))\n"
+                        "    (local.set $ia (call $arr_ints_snapshot (local.get $t) (local.get $n)))\n"
+                        "    (if (i32.eqz (ref.is_null (local.get $ia)))\n"
+                        "      (then (call $tqsort_i_%d (ref.as_non_null (local.get $ia))\n"
+                        "              (i32.const 0) (i32.sub (local.get $n) (i32.const 1)) (local.get $cmp))\n"
+                        "            (call $arr_ints_restore (local.get $t) (ref.as_non_null (local.get $ia)) (local.get $n))\n"
+                        "            (return)))\n"
                         "    (call $qsort (local.get $t) (i32.const 1) (local.get $n) (local.get $cmp)))\n",
-                        f, f, f, f, f);
+                        f, f, f, f, f, f);
         } else {
             wat_appendf(w,
                         "  (func $tpart_a_%d (param $t (ref $LuaTable)) (param $lo i32) (param $up i32)"
