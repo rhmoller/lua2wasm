@@ -726,6 +726,14 @@ static void emit_binop(CG *c, const Expr *e, int depth) {
         return;
     }
     if (op == BIN_CONCAT) {
+        if (c->opt_int && e->as.binop.lhs->kind == EXPR_STRING && e->as.binop.lhs->as.s.len <= 100 &&
+            expr_is_int(c, e->as.binop.rhs)) {
+            emit_line(c, depth, "(call $str_concat_si\n");
+            emit_string_literal(c, e->as.binop.lhs->as.s.bytes, e->as.binop.lhs->as.s.len, depth + 1);
+            emit_int_expr(c, e->as.binop.rhs, depth + 1);
+            emit_line(c, depth, ")\n");
+            return;
+        }
         /* `a .. b .. c ...` parses right-nested; flatten the unparenthesized
          * right spine so the whole chain is built in one allocation. (A
          * parenthesized `(a .. b) .. c` keeps its grouping: with __concat

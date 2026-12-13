@@ -1,0 +1,15 @@
+k0 2 true; k1 2 true; k-1 3 true; k9 2 true; k10 3 true; k2147483647 11 true; k2147483648 11 true; k-2147483648 12 true; k-2147483649 12 true; k9223372036854775807 20 true; k-9223372036854775808 21 true; k1234567890123 14 true; 
+empty_prefix	42	2
+literal	1	50	100	7	9
+format_built	1272
+arith	3999450	20	4002000
+float_val	2.5	13
+any_val	str	16
+meta	3	dflt:n99	1
+chain	10	nil
+small	1	2	nil
+mixed	x	nil
+string	true	nil
+nil_err	false
+int_map	nil
+delete	100	10100	9780

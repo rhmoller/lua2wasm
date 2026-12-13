@@ -520,6 +520,53 @@
       (then (return (call $str_of_bytes (call $int_to_bytes (call $as_int (local.get $v))) (i32.const 3)))))
     (struct.new $LuaString (local.get $bytes) (i32.const 0)))
 
+  ;; Scratch buffer for single-pass decimal formatting ($str_concat_si, $lua_index_cell_si).
+  (global $g_kbuf (ref $LuaArr) (array.new $LuaArr (i32.const 0) (i32.const 64)))
+
+  ;; Format $v into $g_kbuf ending at index 64; returns the start index $pos (so len = 64 - $pos).
+  (func $int_write_kbuf (param $v i64) (result i32)
+    (local $buf (ref $LuaArr)) (local $pos i32) (local $u32 i32) (local $u64 i64)
+    (local.set $buf (global.get $g_kbuf))
+    (local.set $pos (i32.const 64))
+    (if (i64.le_u (local.get $v) (i64.const 2147483647))
+      (then
+        (local.set $u32 (i32.wrap_i64 (local.get $v)))
+        (loop $lp32
+          (local.set $pos (i32.sub (local.get $pos) (i32.const 1)))
+          (array.set $LuaArr (local.get $buf) (local.get $pos)
+            (i32.add (i32.rem_u (local.get $u32) (i32.const 10)) (i32.const 48)))
+          (local.set $u32 (i32.div_u (local.get $u32) (i32.const 10)))
+          (br_if $lp32 (local.get $u32)))
+        (return (local.get $pos))))
+    (local.set $u64 (if (result i64) (i64.lt_s (local.get $v) (i64.const 0))
+      (then (i64.sub (i64.const 0) (local.get $v)))
+      (else (local.get $v))))
+    (loop $lp64
+      (local.set $pos (i32.sub (local.get $pos) (i32.const 1)))
+      (array.set $LuaArr (local.get $buf) (local.get $pos)
+        (i32.add (i32.wrap_i64 (i64.rem_u (local.get $u64) (i64.const 10))) (i32.const 48)))
+      (local.set $u64 (i64.div_u (local.get $u64) (i64.const 10)))
+      (br_if $lp64 (i64.ne (local.get $u64) (i64.const 0))))
+    (if (i64.lt_s (local.get $v) (i64.const 0))
+      (then
+        (local.set $pos (i32.sub (local.get $pos) (i32.const 1)))
+        (array.set $LuaArr (local.get $buf) (local.get $pos) (i32.const 45))))
+    (local.get $pos))
+
+  ;; Specialized `literal_str .. int`: one allocation with precomputed FNV-1a hash.
+  (func $str_concat_si (param $pre (ref $LuaString)) (param $v i64) (result anyref)
+    (local $pb (ref $LuaArr)) (local $np i32) (local $pos i32) (local $nd i32)
+    (local $out (ref $LuaArr)) (local $n i32)
+    (local.set $pb (ref.as_non_null (struct.get $LuaString $bytes (local.get $pre))))
+    (local.set $np (array.len (local.get $pb)))
+    (local.set $pos (call $int_write_kbuf (local.get $v)))
+    (local.set $nd (i32.sub (i32.const 64) (local.get $pos)))
+    (local.set $n (i32.add (local.get $np) (local.get $nd)))
+    (local.set $out (array.new $LuaArr (i32.const 0) (local.get $n)))
+    (array.copy $LuaArr $LuaArr (local.get $out) (i32.const 0) (local.get $pb) (i32.const 0) (local.get $np))
+    (array.copy $LuaArr $LuaArr (local.get $out) (local.get $np) (global.get $g_kbuf) (local.get $pos) (local.get $nd))
+    (struct.new $LuaString (local.get $out) (call $hash_range (local.get $out) (i32.const 0) (local.get $n))))
+
   (func $lua_concat (param $a anyref) (param $b anyref) (result anyref)
     (local $sa (ref null $LuaArr)) (local $sb (ref null $LuaArr)) (local $out (ref $LuaArr))
     (local $na i32) (local $nb i32)

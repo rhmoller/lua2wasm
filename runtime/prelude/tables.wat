@@ -846,6 +846,12 @@
             (return_call $smap_get_h (ref.cast (ref $SMap) (struct.get $LuaTable $shape (local.get $t)))
                                      (local.get $sk) (call $str_hash (local.get $sk)))))
         (return (ref.null any))))
+    (if (i32.eq (local.get $hk) (i32.const 4))
+      (then
+        (if (ref.test (ref $LuaTable) (local.get $k))
+          (then (return_call $omap_get (ref.cast (ref $OMap) (struct.get $LuaTable $shape (local.get $t)))
+                                       (ref.cast (ref $LuaTable) (local.get $k)))))
+        (return (ref.null any))))
     (local.set $i (call $tab_find (local.get $t) (local.get $k)))
     (if (i32.lt_s (local.get $i) (i32.const 0)) (then (return (ref.null any))))
     (call $hval (local.get $t) (local.get $i)))
@@ -957,7 +963,7 @@
             (local.set $sk (ref.cast (ref $LuaString) (local.get $k)))
             (return_call $smap_get_h (ref.cast (ref $SMap) (struct.get $LuaTable $shape (local.get $t)))
                                      (local.get $sk) (call $str_hash (local.get $sk)))))
-        (if (i32.eq (local.get $hk) (i32.const 2)) (then (return (ref.null any))))
+        (if (i32.ge_u (local.get $hk) (i32.const 2)) (then (return (ref.null any))))
         (return (call $tab_get_hash (local.get $t) (local.get $k)))))
     (local.set $alen (struct.get $LuaTable $alen (local.get $t)))
     (if (i32.or (local.get $alen) (i32.eq (local.get $hk) (i32.const 2)))
@@ -987,7 +993,7 @@
     (if (i32.eq (local.get $hk) (i32.const 3))
       (then (return_call $smap_get_h (ref.cast (ref $SMap) (struct.get $LuaTable $shape (local.get $t)))
                                      (local.get $k) (local.get $full))))
-    (if (i32.eq (local.get $hk) (i32.const 2)) (then (return (ref.null any))))
+    (if (i32.ge_u (local.get $hk) (i32.const 2)) (then (return (ref.null any))))
     (local.set $i (call $tab_find_str (local.get $t) (local.get $k) (local.get $full)))
     (if (i32.lt_s (local.get $i) (i32.const 0)) (then (return (ref.null any))))
     (call $hval (local.get $t) (local.get $i)))
@@ -1300,6 +1306,10 @@
           (then
             (if (ref.is_null (local.get $v)) (then (return)))
             (call $smap_demote (local.get $t))))
+        (if (i32.eq (local.get $hk) (i32.const 4))
+          (then
+            (if (ref.is_null (local.get $v)) (then (return)))
+            (call $omap_demote (local.get $t))))
         (call $tab_set_hash (local.get $t) (call $make_int (local.get $val)) (local.get $v))
         (return)))
     (call $tab_set_hash (local.get $t) (local.get $k) (local.get $v)))
@@ -1326,6 +1336,10 @@
       (then
         (if (ref.is_null (local.get $v)) (then (return)))
         (call $smap_demote (local.get $t))))
+    (if (i32.eq (local.get $hk) (i32.const 4))
+      (then
+        (if (ref.is_null (local.get $v)) (then (return)))
+        (call $omap_demote (local.get $t))))
     (call $tab_set_hash (local.get $t) (call $make_int (local.get $k)) (local.get $v)))
 
   ;; --- unboxed float stores (codegen entry points) ---
@@ -1340,6 +1354,7 @@
                             (local.get $k) (local.get $full) (local.get $f))
         (return)))
     (if (i32.eq (local.get $hk) (i32.const 2)) (then (call $imap_demote (local.get $t))))
+    (if (i32.eq (local.get $hk) (i32.const 4)) (then (call $omap_demote (local.get $t))))
     (local.set $i (call $tab_find_str (local.get $t) (local.get $k) (local.get $full)))
     (if (i32.lt_s (local.get $i) (i32.const 0))
       (then
@@ -1374,6 +1389,21 @@
                                 (local.get $sk) (call $str_hash (local.get $sk)) (local.get $f))
             (return)))
         (call $smap_demote (local.get $t))))
+    (if (i32.eq (local.get $hk) (i32.const 4))
+      (then
+        (if (ref.test (ref $LuaTable) (local.get $k))
+          (then
+            (call $omap_set_f (ref.cast (ref $OMap) (struct.get $LuaTable $shape (local.get $t)))
+                              (ref.cast (ref $LuaTable) (local.get $k)) (local.get $f))
+            (return)))
+        (call $omap_demote (local.get $t))))
+    (if (i32.and (i32.eqz (local.get $hk))
+                 (i32.and (i32.eqz (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))))
+                          (ref.test (ref $LuaTable) (local.get $k))))
+      (then
+        (call $omap_set_f (call $tab_ensure_omap (local.get $t) (i32.const 2))
+                          (ref.cast (ref $LuaTable) (local.get $k)) (local.get $f))
+        (return)))
     (local.set $full (call $lua_hash (local.get $k)))
     (local.set $i (if (result i32) (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t)))
       (then (call $tab_index_lookup_h (local.get $t) (local.get $k) (local.get $full)))
@@ -1416,10 +1446,25 @@
             (return)))
         (if (ref.is_null (local.get $v)) (then (return)))
         (call $smap_demote (local.get $t))))
+    (if (i32.eq (local.get $hk) (i32.const 4))
+      (then
+        (if (ref.test (ref $LuaTable) (local.get $k))
+          (then
+            (call $omap_set (ref.cast (ref $OMap) (struct.get $LuaTable $shape (local.get $t)))
+                            (ref.cast (ref $LuaTable) (local.get $k)) (local.get $v))
+            (return)))
+        (if (ref.is_null (local.get $v)) (then (return)))
+        (call $omap_demote (local.get $t))))
     (if (i32.and (i32.eqz (local.get $hk))
                  (i32.and (i32.eqz (struct.get $Shape $n (struct.get $LuaTable $shape (local.get $t))))
                           (i32.eqz (ref.test (ref $LuaString) (local.get $k)))))
       (then
+        (if (ref.test (ref $LuaTable) (local.get $k))
+          (then
+            (if (ref.is_null (local.get $v)) (then (return)))
+            (call $omap_set (call $tab_ensure_omap (local.get $t) (i32.const 4))
+                            (ref.cast (ref $LuaTable) (local.get $k)) (local.get $v))
+            (return)))
         (call $as_arr_key (local.get $k))
         (local.set $ok) (local.set $val)
         (if (local.get $ok)
@@ -1452,6 +1497,10 @@
       (then
         (if (ref.is_null (local.get $v)) (then (return)))
         (call $imap_demote (local.get $t))))
+    (if (i32.eq (local.get $hk) (i32.const 4))
+      (then
+        (if (ref.is_null (local.get $v)) (then (return)))
+        (call $omap_demote (local.get $t))))
     (local.set $i (call $tab_find_str (local.get $t) (local.get $k) (local.get $full)))
     (if (i32.ge_s (local.get $i) (i32.const 0))
       (then

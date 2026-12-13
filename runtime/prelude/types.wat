@@ -102,6 +102,8 @@
   (type $IArr (array (mut i32)))
   (type $FArr (array (mut f64)))
   (type $I64Arr (array (mut i64)))
+  ;; $OMap's keys: tables, compared by ref.eq
+  (type $EqArr (array (mut eqref)))
   (type $FMark (struct))
   (rec
     (type $Shape (sub (struct
@@ -117,7 +119,7 @@
     (type $ShapeArr (array (mut (ref null $Shape)))))
   ;; Flat open-addressed specialized hash maps (docs/design/30-stage5-typed-maps.md).
   ;; Stored directly in $LuaTable.$shape (subtypes of $Shape with $n = 0, $mask = 0,
-  ;; $idx = [0], and $LuaTable.$own = 2 for $IMap / 3 for $SMap) so $LuaTable
+  ;; $idx = [0], and $LuaTable.$own = 2 for $IMap / 3 for $SMap / 4 for $OMap) so $LuaTable
   ;; stays 11 fields with zero overhead on non-dictionary tables.
   ;; $state byte per slot: 0 = EMPTY, 1 = TOMBSTONE ($mkeys[slot] kept intact for
   ;; next() mid-delete), 0x80|(h>>25) = LIVE with 7-bit hash fingerprint.
@@ -167,11 +169,34 @@
     (field $live  (mut i32))
     (field $sused (mut i32))
     (field $vkind (mut i32)))))
+  (type $OMap (sub final $Shape (struct
+    (field $keys (mut (ref $TArr)))
+    (field $idx  (mut (ref $IArr)))
+    (field $mask (mut i32))
+    (field $n    (mut i32))
+    (field $used (mut i32))
+    (field $tkeys (mut (ref null $TArr)))
+    (field $tkids (mut (ref null $ShapeArr)))
+    ;; Dense compact table-keyed map ($own = 4): keyed by $LuaTable identity
+    ;; ($LuaTable.$id hash + ref.eq), primitive $sidx index table, typed values.
+    (field $sidx (mut (ref $IArr)))
+    (field $mkeys (mut (ref $EqArr)))
+    (field $dead (mut (ref null $LuaArr)))
+    (field $i32vals (mut (ref null $IArr)))
+    (field $ivals (mut (ref null $I64Arr)))
+    (field $fvals (mut (ref null $FArr)))
+    (field $avals (mut (ref null $TArr)))
+    (field $sn    (mut i32))
+    (field $mmask (mut i32))
+    (field $live  (mut i32))
+    (field $sused (mut i32))
+    (field $vkind (mut i32)))))
   (rec
     (type $LuaTable (sub (struct
-      (field $shape (mut (ref $Shape)))     ;; the hash part's key layout (or $IMap/$SMap)
+      (field $shape (mut (ref $Shape)))     ;; the hash part's key layout (or $IMap/$SMap/$OMap)
       (field $vals (mut (ref null $TArr)))  ;; hash values by key position
-      ;; Hash-part mode: 0 = shared $Shape, 1 = private $Shape, 2 = $IMap, 3 = $SMap
+      ;; Hash-part mode: 0 = shared $Shape, 1 = private $Shape, 2 = $IMap, 3 = $SMap,
+      ;; 4 = $OMap (table keys only; any other key demotes it to a private $Shape)
       (field $own  (mut i32))
       (field $meta (mut (ref null $LuaTable)))
       (field $id   i32)         ;; unique identity for hashing table keys

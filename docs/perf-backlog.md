@@ -84,6 +84,19 @@ single-threaded Lua. LuaJIT is there for scale.
   operation's third run, which can still start on baseline code if
   optimization finished late: `s:byte(i)` reads 16 or 31 ms depending on the
   build (16 alone).
+- One mechanism behind that: V8 scales every function's inlining budget by
+  the module's share of small functions (`BudgetScaleFactor` in
+  `src/wasm/inlining-tree.h`: the low budget at <= 25% small, the high one at
+  >= 50%, linear between; the cap runs 600–6000 wire bytes, the growth factor
+  2–5x the function's own size). So adding large runtime functions shrinks
+  the budget of unrelated hot code. The table-keyed `$OMap` maps added 19
+  functions (16 of them large) to every program that writes tables
+  generically: the share fell 40.2% -> 39.4% in entities, its hot loop's cap
+  3874 -> 3698, and the `lacc9`/`lacc2` setters stopped being inlined (+3%,
+  accepted); binarytrees' `ItemCheck` lost `$tab_get_raw` the same way,
+  fixed by answering the empty-hash miss in `$lua_index_ik_truthy` so it no
+  longer reaches the slow path. The `budget=min(A, B)` in an `INLINING=`
+  trace is (growth x size, cap); compare it across the two builds.
 
 ## Backlog
 

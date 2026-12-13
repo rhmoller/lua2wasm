@@ -441,10 +441,20 @@ void emit_maybe_lower(CG *c, const Expr *e, const MCell *d, int depth) {
             return;
         }
         if (c->opt_int) {
-            emit_line(c, depth, "(call $lua_index_cell\n");
-            emit_expr(c, e->as.index.table, depth + 1);
-            emit_expr(c, key, depth + 1);
-            emit_linef(c, depth + 1, "(i32.const %d))\n", e->line);
+            if (key->kind == EXPR_BINOP && key->as.binop.op == BIN_CONCAT &&
+                key->as.binop.lhs->kind == EXPR_STRING && key->as.binop.lhs->as.s.len <= 40 &&
+                expr_is_int(c, key->as.binop.rhs)) {
+                emit_line(c, depth, "(call $lua_index_cell_si\n");
+                emit_expr(c, e->as.index.table, depth + 1);
+                emit_string_literal(c, key->as.binop.lhs->as.s.bytes, key->as.binop.lhs->as.s.len, depth + 1);
+                emit_int_expr(c, key->as.binop.rhs, depth + 1);
+                emit_linef(c, depth + 1, "(i32.const %d))\n", e->line);
+            } else {
+                emit_line(c, depth, "(call $lua_index_cell\n");
+                emit_expr(c, e->as.index.table, depth + 1);
+                emit_expr(c, key, depth + 1);
+                emit_linef(c, depth + 1, "(i32.const %d))\n", e->line);
+            }
             emit_linef(c, depth, "local.set %s\n", d->sb);
             emit_linef(c, depth, "local.set %s\n", d->sf);
             emit_linef(c, depth, "local.set %s\n", d->si);

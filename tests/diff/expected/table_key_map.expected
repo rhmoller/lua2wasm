@@ -1,0 +1,28 @@
+basic	125250	nil	1	500
+deleted	250	62750
+reinserted	300	83200
+noop	300	83200
+i32	1	2147483647
+i64	1	2147483647	2147483648	integer
+min	-9223372036854775808	integer
+float	1.5	2147483647	2147483648	float	integer
+any	1.5	str	true	true	4	1.5
+ffirst	0.25	3	integer
+afirst	x	8
+counters	10	500	10	130.0
+rehash	true	1428	3570000
+traverse_delete	64	4160	nil
+next_one	true	1	nil
+bad_next	false
+manual_next	10	nil
+demote_str	10	20	n	3	30
+demote_num	1.5	2	seven	f	4	3.5
+demote_fn	1	2	3	3	6
+demote_after_delete	nil	2	t	2	2
+array	6	36	obj	6	obj
+raw	raw	99	nil
+arr_then_map	4	40
+meta	2	fallback	nil	1	1
+chain	own	inherited	nil
+late	5	late
+kinds	rec	arr	self	nil	4	0
